@@ -13,6 +13,8 @@ import os from "node:os";
 import path from "node:path";
 import { inspect } from "node:util";
 
+import { resolveProfilePilotDataDir } from "./profilepilot-home";
+
 export type DiagnosticLogLevel = "debug" | "info" | "warn" | "error";
 
 export interface DiagnosticLogEntry {
@@ -86,22 +88,22 @@ let runtimeStatePath: string | null = null;
 let runtimeHeartbeatTimer: NodeJS.Timeout | null = null;
 
 export function diagnosticLogRoot(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const override = String(env.PROFILEPILOT_LOG_ROOT || "").trim();
-  return override ? path.resolve(override) : path.join(homeDir, ".profilepilot", "logs");
+  return override ? path.resolve(override) : path.join(resolveProfilePilotDataDir(homeDir, env), "logs");
 }
 
 export function diagnosticLogPath(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   return path.join(diagnosticLogRoot(homeDir, env), LOG_FILE_NAME);
 }
 
 export function diagnosticRuntimeStatePath(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   return path.join(diagnosticLogRoot(homeDir, env), RUNTIME_STATE_FILE_NAME);

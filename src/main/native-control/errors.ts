@@ -1,20 +1,90 @@
 import { controlRecovery, parseControlRecovery, type ControlRecovery } from "../../shared/control-recovery";
+
+export const SANDBOX_SOCKET_EPERM_CODE = "SANDBOX_SOCKET_EPERM";
+export const SANDBOX_SOCKET_EPERM_EXIT_CODE = 69;
+export const SANDBOX_SOCKET_EPERM_NEXT_STEP = "Current process is sandboxed from local IPC; stop retrying ppilot and run outside sandbox.";
+
 export class NativeControlError extends Error {
   readonly recovery?: ControlRecovery;
   requestId?: string;
   sessionId?: string;
   partialResult?: unknown;
+  retryable?: boolean;
+  actionOutcome?: ControlRecovery["actionOutcome"];
+  nextStep?: string;
   constructor(readonly code: string, message: string, recovery?: unknown) {
     super(message); this.name = "NativeControlError"; this.recovery = parseControlRecovery(recovery);
   }
 }
+
+export function isSandboxSocketPermissionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") {
+    const text = String(error || "");
+    return /\bconnect\s+(?:EPERM|EACCES)\b/i.test(text) ||
+      /\b(?:EPERM|EACCES)\b.*(?:127\.0\.0\.1|localhost|control\.sock|native-control|socket|ipc)/i.test(text);
+  }
+  const candidate = error as { code?: unknown; errnoCode?: unknown; syscall?: unknown; message?: unknown; cause?: unknown };
+  if (candidate.code === SANDBOX_SOCKET_EPERM_CODE) return true;
+  const errno = candidate.code === "EPERM" || candidate.code === "EACCES"
+    ? candidate.code
+    : candidate.errnoCode === "EPERM" || candidate.errnoCode === "EACCES"
+      ? candidate.errnoCode
+      : undefined;
+  if (errno) return true;
+  if (candidate.cause && isSandboxSocketPermissionError(candidate.cause)) return true;
+  const message = typeof candidate.message === "string" ? candidate.message : "";
+  return /\bconnect\s+(?:EPERM|EACCES)\b/i.test(message) ||
+    /\b(?:EPERM|EACCES)\b.*(?:127\.0\.0\.1|localhost|control\.sock|native-control|socket|ipc)/i.test(message);
+}
+
+export function createSandboxSocketEpermError(cause: unknown, target?: string): NativeControlError {
+  if (cause instanceof NativeControlError && cause.code === SANDBOX_SOCKET_EPERM_CODE) return cause;
+  const detail = cause instanceof Error ? cause.message : String(cause || "");
+  const suffix = target ? ` (${target})` : "";
+  const message = detail
+    ? `当前进程受限于沙箱本地 Socket 权限，无法连接 ProfilePilot IPC${suffix}：${detail}`
+    : `当前进程受限于沙箱本地 Socket 权限，无法连接 ProfilePilot IPC${suffix}。`;
+  const error = new NativeControlError(SANDBOX_SOCKET_EPERM_CODE, message, controlRecovery(SANDBOX_SOCKET_EPERM_CODE));
+  error.retryable = false;
+  error.actionOutcome = "not-executed";
+  error.nextStep = SANDBOX_SOCKET_EPERM_NEXT_STEP;
+  (error as Error & { cause?: unknown }).cause = cause;
+  return error;
+}
+
 const legacyVisualTimeouts = new Set([
   "截图无响应，已停止等待。",
   "实时画面无响应，已停止等待。",
   "滚动已执行，但绘制尚未确认：截图无响应，已停止等待。 请先核查控制状态并读取结果，勿直接重放滚动。",
   "滚动已执行，但绘制尚未确认：实时画面无响应，已停止等待。 请先核查控制状态并读取结果，勿直接重放滚动。"
 ]);
-export function nativeControlError(error: unknown): { code: string; message: string; exitCode: number; recovery: ControlRecovery; requestId?: string; sessionId?: string; partialResult?: unknown } {
+export function nativeControlError(error: unknown): {
+  code: string;
+  message: string;
+  exitCode: number;
+  recovery: ControlRecovery;
+  retryable?: boolean;
+  actionOutcome?: ControlRecovery["actionOutcome"];
+  nextStep?: string;
+  requestId?: string;
+  sessionId?: string;
+  partialResult?: unknown;
+} {
+  if (isSandboxSocketPermissionError(error)) {
+    const wrapped = createSandboxSocketEpermError(error);
+    const detail = error as Partial<NativeControlError> | undefined;
+    return {
+      code: SANDBOX_SOCKET_EPERM_CODE,
+      message: wrapped.message,
+      exitCode: SANDBOX_SOCKET_EPERM_EXIT_CODE,
+      retryable: false,
+      actionOutcome: "not-executed",
+      nextStep: SANDBOX_SOCKET_EPERM_NEXT_STEP,
+      recovery: controlRecovery(SANDBOX_SOCKET_EPERM_CODE),
+      ...(detail?.requestId ? { requestId: detail.requestId } : {}),
+      ...(detail?.sessionId ? { sessionId: detail.sessionId } : {})
+    };
+  }
   const message = error instanceof Error ? error.message : String(error);
   const explicit = (error as { code?: unknown })?.code;
   const code = typeof explicit === "string" && explicit.startsWith("NATIVE_") ? explicit

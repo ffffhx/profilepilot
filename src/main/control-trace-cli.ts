@@ -10,7 +10,7 @@ import { parseBrowserCliRoute } from "./browser-cli";
 type IO = Pick<NodeJS.Process, "stdout" | "stderr">;
 interface Runtime { homeDir?: string; env?: NodeJS.ProcessEnv; request?: (...args: any[]) => Promise<any> }
 const traceFlags = new Set(["--task-kind", "--task-id", "--operation-id", "--recovery-of"]);
-const methods = new Set(("status list windows doctor inspect readiness claim start stop select observe wait snapshot screenshot read get action click dblclick double_click fill type press scroll eval cdp open newTab tabs switch close complete release handoff resume receipt connect disconnect configure install app exec host wireless-discover wireless-pair wireless-connect wireless-disconnect emulator-list emulator-connect iphone accessibility-repair wrap adb call profiles profile create rename delete service schema help network console errors debug pointer upload download logs history record").split(" "));
+const methods = new Set(("status list windows doctor inspect readiness claim start stop select observe wait snapshot screenshot read get action click dblclick double_click fill type press scroll eval cdp open newTab closeTab tabs switch close complete release handoff resume receipt connect disconnect configure install app exec host wireless-discover wireless-pair wireless-connect wireless-disconnect emulator-list emulator-connect iphone accessibility-repair wrap adb call profiles profile create rename delete service schema help network console errors debug pointer upload download logs history record").split(" "));
 
 export function parseTraceOptions(input: string[]) {
   const args: string[] = [], values = new Map<string, string>();
@@ -83,7 +83,7 @@ async function runTraceReport(args: string[], io: IO, runtime: Runtime): Promise
     const route = values.get("route"), taskKind = values.get("task-kind");
     if (route && !CONTROL_TRACE_ROUTES.includes(route as ControlTraceRoute)) throw new Error("未知 trace route。");
     if (taskKind && !["real", "verification", "unspecified"].includes(taskKind)) throw new Error("未知 task-kind。");
-    const root = profilePilotManagementRoot(runtime.homeDir || os.homedir(), runtime.env || process.env);
+    const root = profilePilotManagementRoot(runtime.homeDir, runtime.env || process.env);
     const { rows, ...coverage } = readControlTraceSamples(root, since, until);
     const filtered = rows.filter(row => (!route || row.route === route) && (!taskKind || row.taskKind === taskKind));
     const report = { ok: true, window: { since: new Date(since).toISOString(), until: new Date(until).toISOString() }, ...coverage, ...summarizeControlTraces(filtered) };
@@ -133,7 +133,7 @@ export async function runWithControlTrace<T extends Runtime>(args: string[], io:
       }
       buffers.clear();
       if (context.code && !context.recovery && exitCode !== 0) context.recovery = controlRecovery(context.code);
-      writeControlTrace(profilePilotManagementRoot(runtime.homeDir || os.homedir(), runtime.env || process.env), description.route,
+      writeControlTrace(profilePilotManagementRoot(runtime.homeDir, runtime.env || process.env), description.route,
         { ...context, scope: "cli", requestId: context.requestId!, method: description.method, durationMs: Date.now() - started, exitCode, ok: exitCode === 0 });
     }
   });

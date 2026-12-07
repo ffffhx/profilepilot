@@ -12,6 +12,7 @@ import type {
 } from "../shared/types";
 import { ProfileManagerError } from "./profile-manager-error";
 import { normalizeStoredBifrostProxy, normalizeStoredUpstreamProxy } from "./bifrost-proxy";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 
 export const execFileAsync = promisify(execFile);
 
@@ -21,9 +22,9 @@ export const POSIX_LOCALE_ENV: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C"
 export const APP_DATA_DIR_NAME = "ProfilePilot";
 export const LEGACY_APP_DATA_DIR_NAME = "Codex Chrome Profile Manager";
 
-export function defaultDataDir(): string {
-  const preferred = appDataDir(APP_DATA_DIR_NAME);
-  const legacy = appDataDir(LEGACY_APP_DATA_DIR_NAME);
+export function defaultDataDir(env: NodeJS.ProcessEnv = process.env): string {
+  const preferred = appDataDir(APP_DATA_DIR_NAME, env);
+  const legacy = appDataDir(LEGACY_APP_DATA_DIR_NAME, env);
   if (existsSync(path.join(legacy, "profiles.json"))) {
     return legacy;
   }
@@ -31,16 +32,17 @@ export function defaultDataDir(): string {
   return preferred;
 }
 
-export function appDataDir(name: string): string {
+export function appDataDir(name: string, env: NodeJS.ProcessEnv = process.env): string {
+  const homeDir = resolveProfilePilotHomeDir(undefined, env);
   if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Library", "Application Support", name);
+    return path.join(homeDir, "Library", "Application Support", name);
   }
 
   if (process.platform === "win32") {
-    return path.join(process.env.APPDATA || os.homedir(), name);
+    return path.join(env.APPDATA || homeDir, name);
   }
 
-  return path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), makeSlug(name));
+  return path.join(env.XDG_CONFIG_HOME || path.join(homeDir, ".config"), makeSlug(name));
 }
 
 export function makeSlug(name: string): string {

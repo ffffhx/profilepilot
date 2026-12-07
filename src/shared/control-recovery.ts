@@ -5,7 +5,7 @@ export interface ControlRecovery {
   stage: "validation" | "ownership" | "observation" | "execution" | "connection" | "installation";
   actionOutcome: "not-executed" | "completed" | "unknown" | "not-applicable";
   requiresUser: boolean;
-  nextStep: "fix-input" | "reobserve" | "inspect-result" | "check-connection" | "repair-installation" | "wait-for-owner" | "return-control" | "check-readiness";
+  nextStep: "fix-input" | "reobserve" | "inspect-result" | "check-connection" | "repair-installation" | "wait-for-owner" | "return-control" | "check-readiness" | "run-outside-sandbox";
   instruction: string;
   automaticReplay: false;
 }
@@ -64,6 +64,10 @@ export function controlRecovery(code: string, context: Partial<Pick<ControlRecov
     stage: "observation", actionOutcome: "unknown", requiresUser: false, nextStep: "reobserve",
     instruction: "检查 observation 中 DOM、截图和坐标各自的可用性；可继续读取文字，不使用旧截图，也不重放先前输入。"
   };
+  else if (code === "SANDBOX_SOCKET_EPERM") result = {
+    stage: "connection", actionOutcome: "not-executed", requiresUser: false, nextStep: "run-outside-sandbox",
+    instruction: "Current process is sandboxed from local IPC; stop retrying ppilot and run outside sandbox."
+  };
   else if (/DISCONNECTED|CONNECT_FAILED|APP_NOT_RUNNING|SERVICE_UNAVAILABLE|MANAGEMENT_UNAVAILABLE|CONNECTION_UNAVAILABLE|DEBUGGER_DETACHED/.test(code)) result = {
     stage: "connection", actionOutcome: "unknown", requiresUser: false, nextStep: "check-connection",
     instruction: "先检查目标连接和会话状态；恢复连接不会自动恢复控制。重新观察并核查已发送操作的结果。"
@@ -91,7 +95,7 @@ export function parseControlRecovery(value: unknown): ControlRecovery | undefine
       !["validation", "ownership", "observation", "execution", "connection", "installation"].includes(v.stage) ||
       !["not-executed", "completed", "unknown", "not-applicable"].includes(v.actionOutcome) ||
       typeof v.requiresUser !== "boolean" || v.automaticReplay !== false ||
-      !["fix-input", "reobserve", "inspect-result", "check-connection", "repair-installation", "wait-for-owner", "return-control", "check-readiness"].includes(v.nextStep) ||
+      !["fix-input", "reobserve", "inspect-result", "check-connection", "repair-installation", "wait-for-owner", "return-control", "check-readiness", "run-outside-sandbox"].includes(v.nextStep) ||
       typeof v.instruction !== "string") return;
   return { cause: v.cause, stage: v.stage, actionOutcome: v.actionOutcome, requiresUser: v.requiresUser,
     nextStep: v.nextStep, instruction: v.instruction.slice(0, 1000), automaticReplay: false };

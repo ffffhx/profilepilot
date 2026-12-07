@@ -128,29 +128,31 @@ export interface GatewayEventSubscription {
   close(): void;
 }
 
-export function browserGatewayRoot(homeDir = os.homedir()): string {
-  return path.join(homeDir, ".profilepilot", "gateway");
+import { resolveProfilePilotDataDir } from "./profilepilot-home";
+
+export function browserGatewayRoot(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(resolveProfilePilotDataDir(homeDir, env), "gateway");
 }
 
-export function browserGatewaySocketPath(homeDir = os.homedir()): string {
+export function browserGatewaySocketPath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (process.platform === "win32") {
-    const suffix = createHash("sha256").update(path.resolve(browserGatewayRoot(homeDir))).digest("hex").slice(0, 16);
+    const suffix = createHash("sha256").update(path.resolve(browserGatewayRoot(homeDir, env))).digest("hex").slice(0, 16);
     return `\\\\.\\pipe\\profilepilot-browser-gateway-${suffix}`;
   }
-  return path.join(browserGatewayRoot(homeDir), "control.sock");
+  return path.join(browserGatewayRoot(homeDir, env), "control.sock");
 }
 
-export function browserGatewaySecretPath(homeDir = os.homedir()): string {
-  return path.join(browserGatewayRoot(homeDir), "internal.secret");
+export function browserGatewaySecretPath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(browserGatewayRoot(homeDir, env), "internal.secret");
 }
 
-export function browserGatewayControlTokenPath(homeDir = os.homedir()): string {
-  return path.join(browserGatewayRoot(homeDir), "control.token");
+export function browserGatewayControlTokenPath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(browserGatewayRoot(homeDir, env), "control.token");
 }
 
-export function readBrowserGatewayControlToken(homeDir = os.homedir()): string | null {
+export function readBrowserGatewayControlToken(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string | null {
   try {
-    const value = readFileSync(browserGatewayControlTokenPath(homeDir), "utf8").trim();
+    const value = readFileSync(browserGatewayControlTokenPath(homeDir, env), "utf8").trim();
     return value || null;
   } catch {
     return null;

@@ -38,6 +38,15 @@ import {
   type ProfilePilotManagementRequest,
   type ProfilePilotManagementResponse
 } from "./profilepilot-management-protocol";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
+import {
+  createSandboxSocketEpermError,
+  isSandboxSocketPermissionError,
+  SANDBOX_SOCKET_EPERM_CODE,
+  SANDBOX_SOCKET_EPERM_EXIT_CODE,
+  SANDBOX_SOCKET_EPERM_NEXT_STEP
+} from "./native-control/errors";
+import { controlRecovery } from "../shared/control-recovery";
 
 export const PROFILEPILOT_CLI_VERSION = packageMetadata.version;
 const REQUEST_TIMEOUT_MS = 35_000;
@@ -104,26 +113,27 @@ export async function runProfilePilotCli(
 
 async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "stdout" | "stderr">,
   runtime: AgentCliRuntime & { homeDir?: string; env?: NodeJS.ProcessEnv; request?: AgentCliTransport }): Promise<number> {
+  const effectiveEnv = runtime.env || process.env;
+  const effectiveHomeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, effectiveEnv);
   // Keep the former top-level adb spelling as a compatibility alias.
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
-  if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, runtime.homeDir || os.homedir(), runtime.env || process.env, 90_000)), io);
-  if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, runtime.homeDir || os.homedir(), runtime.env || process.env)), io, runtime.stdin, runtime.homeDir);
+  if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io);
+  if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin, effectiveHomeDir);
   const phoneAdb = args[0] === "phone" && args[1] === "adb";
   if (args[0] === "adb" || phoneAdb || args[0] === "phone" && args[1] === "wrap") {
-    const env = runtime.env || process.env;
-    const request = runtime.request || (command => requestProfilePilotManagement(command, runtime.homeDir || os.homedir(), env, phoneWrapperRequestTimeout(command)));
-    return args[0] === "adb" || phoneAdb ? runAdbCli(args.slice(phoneAdb ? 2 : 1), request, io, env) : runPhoneWrap(args.slice(2), request, io, env);
+    const request = runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, phoneWrapperRequestTimeout(command)));
+    return args[0] === "adb" || phoneAdb ? runAdbCli(args.slice(phoneAdb ? 2 : 1), request, io, effectiveEnv) : runPhoneWrap(args.slice(2), request, io, effectiveEnv);
   }
   if (args[0] === "phone") {
-    return runPhoneCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, runtime.homeDir || os.homedir(), runtime.env || process.env, 125_000)), io, runtime.stdin);
+    return runPhoneCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 125_000)), io, runtime.stdin);
   }
   if (args[0] === "electron") {
-    return runElectronCli(args.slice(1), io, runtime.env || process.env, {
-      request: runtime.request || (command => requestProfilePilotManagement(command, runtime.homeDir || os.homedir(), runtime.env || process.env, 90_000))
+    return runElectronCli(args.slice(1), io, effectiveEnv, {
+      request: runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000))
     });
   }
   if (args[0] === "browser" && !["profile", "profiles"].includes(args[1])) {
-    return runBrowserCli(args.slice(1), io, runtime.env || process.env);
+    return runBrowserCli(args.slice(1), io, effectiveEnv);
   }
   // The short command opens chat directly. Keep the explicit agent namespace
   // working for existing scripts alongside ppilot run/list/watch/etc.
@@ -148,8 +158,8 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
     return USAGE_EXIT_CODE;
   }
 
-  const homeDir = runtime.homeDir || os.homedir();
-  const env = runtime.env || process.env;
+  const homeDir = effectiveHomeDir;
+  const env = effectiveEnv;
   if ("local" in parsed && parsed.local === "agent") {
     if (parsed.verb === "chat" && !runtime.request && (runtime.stdin || process.stdin).isTTY) {
       try { await ensureChatService((command, signal) => requestProfilePilotManagement(command, homeDir, env, 1500, signal), homeDir, message => io.stderr.write(message)); }
@@ -173,6 +183,28 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   try {
     response = await requestProfilePilotManagement(parsed.command, homeDir, env);
   } catch (error) {
+    if (isSandboxSocketPermissionError(error)) {
+      const wrapped = createSandboxSocketEpermError(error);
+      const recovery = controlRecovery(SANDBOX_SOCKET_EPERM_CODE);
+      const payload = {
+        ok: false,
+        code: SANDBOX_SOCKET_EPERM_CODE,
+        retryable: false,
+        actionOutcome: "not-executed" as const,
+        nextStep: SANDBOX_SOCKET_EPERM_NEXT_STEP,
+        recovery,
+        error: {
+          code: SANDBOX_SOCKET_EPERM_CODE,
+          message: wrapped.message,
+          retryable: false,
+          actionOutcome: "not-executed" as const,
+          nextStep: SANDBOX_SOCKET_EPERM_NEXT_STEP,
+          recovery
+        }
+      };
+      writeCliOutput(io, parsed.json, payload, true);
+      return SANDBOX_SOCKET_EPERM_EXIT_CODE;
+    }
     const candidate = error as NodeJS.ErrnoException;
     const unavailable = candidate?.code === "ENOENT" || candidate?.code === "ECONNREFUSED" || candidate?.code === "EPIPE";
     const payload = {
@@ -473,12 +505,14 @@ export interface ProfilePilotDoctorReport {
 }
 
 export async function createDoctorReport(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env,
   target: ControlDoctorTarget = {},
   transport?: AgentCliTransport
 ): Promise<ProfilePilotDoctorReport> {
-  const request = (command: ProfilePilotManagementCommand, timeout = 3000) => transport ? transport(command) : requestProfilePilotManagement(command, homeDir, env, timeout);
+  const defaultHome = resolveProfilePilotHomeDir(undefined, env);
+  const resolvedHome = homeDir || defaultHome;
+  const request = (command: ProfilePilotManagementCommand, timeout = 3000) => transport ? transport(command) : requestProfilePilotManagement(command, resolvedHome, env, timeout);
   let appStatus: ProfilePilotDoctorReport["app"];
   try {
     const response = await request({ action: "ping" });
@@ -505,7 +539,7 @@ export async function createDoctorReport(
     };
   }
   const recentErrors = readDiagnosticLogs({
-    homeDir,
+    homeDir: resolvedHome,
     env,
     since: Date.now() - 24 * 60 * 60 * 1_000,
     levels: ["error"],
@@ -516,7 +550,7 @@ export async function createDoctorReport(
   const aligned = RUNNING_CONTROL_BUILD.buildId && appStatus.build?.buildId === RUNNING_CONTROL_BUILD.buildId;
   checks.push({ id: "desktop-build", status: aligned ? "ok" : "warning", message: aligned ? "桌面与 CLI 的实际运行构建一致。" : "桌面与 CLI 构建不同或尚未确认。",
     ...(aligned ? {} : { nextStep: "核对运行路径，更新 CLI 后重启桌面；浏览器扩展路径可独立于桌面运行。" }) });
-  const browserRoot = env.PROFILEPILOT_NATIVE_ROOT || (env.CPM_DATA_DIR ? path.join(env.CPM_DATA_DIR, "browser-tasks") : homeDir !== os.homedir() ? path.join(homeDir, ".profilepilot", "browser-tasks") : undefined);
+  const browserRoot = env.PROFILEPILOT_NATIVE_ROOT || (env.CPM_DATA_DIR ? path.join(env.CPM_DATA_DIR, "browser-tasks") : resolvedHome !== defaultHome ? path.join(resolvedHome, ".profilepilot", "browser-tasks") : undefined);
   const [browser, phones, applications] = await Promise.all([
     createBrowserDoctor({ root: browserRoot, profileId: target.profileId, sessionId: target.sessionId }),
     (async (): Promise<ProfilePilotDoctorReport["phones"]> => {
@@ -545,7 +579,7 @@ export async function createDoctorReport(
     },
     app: appStatus,
     logs: {
-      ...getDiagnosticLogStats(homeDir, env),
+      ...getDiagnosticLogStats(resolvedHome, env),
       recent_errors: recentErrors.length,
       latest_error: latestError ? {
         timestamp: latestError.timestamp,
@@ -596,7 +630,7 @@ function formatBytes(bytes: number): string {
 
 export async function requestProfilePilotManagement(
   command: ProfilePilotManagementCommand,
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env,
   // Desktop action --observe includes two admission checks, the input and two
   // native reads. Its bounded stages can exceed the generic 35-second window.
@@ -605,10 +639,15 @@ export async function requestProfilePilotManagement(
 ): Promise<ProfilePilotManagementResponse> {
   noteControlTraceCommand(command);
   signal?.throwIfAborted();
-  const [token, socketPath] = await Promise.all([
-    fs.readFile(profilePilotManagementSecretPath(homeDir, env), "utf8").then((value) => value.trim()),
-    Promise.resolve(profilePilotManagementSocketPath(homeDir, env))
-  ]);
+  const secretPath = profilePilotManagementSecretPath(homeDir, env);
+  const socketPath = profilePilotManagementSocketPath(homeDir, env);
+  let token: string;
+  try {
+    token = (await fs.readFile(secretPath, "utf8")).trim();
+  } catch (error) {
+    if (isSandboxSocketPermissionError(error)) throw createSandboxSocketEpermError(error, secretPath);
+    throw error;
+  }
   const request: ProfilePilotManagementRequest = {
     version: PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
     id: randomUUID(),
@@ -638,7 +677,7 @@ export async function requestProfilePilotManagement(
     socket.setTimeout(timeoutMs, () => finish(Object.assign(new Error(connected
       ? "等待 ProfilePilot 管理服务返回结果超时。请先核对操作结果，不要直接重放。"
       : "连接 ProfilePilot 管理服务超时。"), { code: "ETIMEDOUT" })));
-    socket.once("error", (error) => finish(error));
+    socket.once("error", (error) => finish(isSandboxSocketPermissionError(error) ? createSandboxSocketEpermError(error, socketPath) : error));
     socket.once("end", () => finish(Object.assign(new Error("ProfilePilot 管理连接已关闭。"), { code: "ECONNRESET" })));
     socket.once("close", () => finish(Object.assign(new Error("ProfilePilot 管理连接已关闭。"), { code: "ECONNRESET" })));
     socket.once("connect", () => { connected = true; socket.write(`${JSON.stringify(request)}\n`); });

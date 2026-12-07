@@ -78,7 +78,7 @@ remain compatible. A takeover/conflict never triggers a switch to another route.
 
 const VALUE_OPTIONS = new Set([
   "--session", "--profile", "--root", "--request-id", "--output", "--params", "--params-file",
-  "--tab", "--cdp-session", "--timeout", "--format", "--log-level", "--target", "--controller", "--task"
+  "--tab", "--cdp-session", "--timeout", "--format", "--log-level", "--target", "--controller", "--task", "--ttl"
 ]);
 const INTERNAL_COMMANDS = new Set(["use", "profiles", "readiness", "status", "handoff", "wait-control", "resume", "complete", "release", "close", "cdp", "extension", "device", "bifrost"]);
 const LOCAL_COMMANDS = new Set(["help", "version", "skills"]);
@@ -88,7 +88,7 @@ function invalid(message: string): never {
 }
 
 const HOISTABLE_ROUTING_VERBS = new Set([
-  "status", "readiness", "doctor", "complete", "release", "resume", "handoff", "wait-control", "tabs", "profiles"
+  "status", "readiness", "doctor", "complete", "release", "resume", "handoff", "wait-control", "tabs", "closeTab", "profiles"
 ]);
 
 function hoistSafeTrailingRoutingFlags(input: string[]): string[] {
@@ -190,7 +190,7 @@ export async function runBrowserCli(
     }
     if (command === "default") {
       if (tail.some(arg => arg !== "--json")) invalid("用法：ppilot browser default [--json]。设置默认 Profile 请使用浏览器页面或 profile default。");
-      io.stdout.write(JSON.stringify({ ok: true, result: { saved: new DefaultTargetStore(env.CPM_DATA_DIR || defaultDataDir()).profile() } }) + "\n");
+      io.stdout.write(JSON.stringify({ ok: true, result: { saved: new DefaultTargetStore(env.CPM_DATA_DIR || defaultDataDir(env)).profile() } }) + "\n");
       return 0;
     }
     if (command === "xianyu") return await runXianyuCli(route, io, env);

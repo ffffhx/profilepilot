@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { startService, type ServiceLaunchInfo } from '../cli/service-launcher';
+import { resolveProfilePilotDataDir } from '../profilepilot-home';
 import { BROWSER_SERVICE_VERSION, browserServiceRoot, processAlive, readBrowserServiceConnection, serviceRequest, type BrowserServiceConnection } from './connection';
 
 export function browserServiceLaunchInfo(projectRoot: string, executable = process.execPath): ServiceLaunchInfo {
@@ -19,7 +19,7 @@ export function saveBrowserServiceLaunch(root: string, info: ServiceLaunchInfo):
   writeFileSync(temporary, JSON.stringify(info), { mode: 0o600 }); renameSync(temporary, file);
 }
 function launchInfo(root: string): ServiceLaunchInfo {
-  const files = [path.join(root, 'browser-service-launch.json'), path.join(os.homedir(), '.profilepilot', 'cli', 'browser-service-launch.json')];
+  const files = [path.join(root, 'browser-service-launch.json'), path.join(resolveProfilePilotDataDir(), 'cli', 'browser-service-launch.json')];
   for (const file of files) if (existsSync(file)) return JSON.parse(readFileSync(file, 'utf8'));
   // Development CLI entrypoints need no globally installed launcher.
   for (const project of [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../..')]) {

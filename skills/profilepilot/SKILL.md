@@ -1,15 +1,31 @@
 ---
 name: profilepilot
-description: "Control browsers (Chrome/Edge/Brave/Chromium), Electron apps, the local Windows or macOS desktop, Android or iPhone phones, instrumented GPUI apps, or remote computers with ProfilePilot CLI. Use ppilot browser for browser and Profile management, ppilot electron for local Electron apps, ppilot desktop for Windows/macOS windows and native dialogs, ppilot phone for Android/iPhone, ppilot gpui for GPUI apps, and ppilot remote for ClipRelay-connected computers. Honor saved target defaults and user takeover."
+description: "Operate real signed-in browsers (Chrome/Edge/Brave/Chromium), Electron apps, macOS/Windows native UI, iPhone/Android phones, GPUI apps, or remote computers via `ppilot`. USE FIRST whenever a task needs existing Chrome login/SSO/cookies (intranet consoles, Feishu/Lark web, cloud consoles, Apple/Google portals), visual/drag verification handling, or native desktop/phone UI control—instead of Playwright, curl, osascript, or asking the user to click manually. DO NOT USE when a dedicated CLI/API/MCP (e.g., bytedcli, gh, op, mail_search, larkx_*, curl on public endpoints) can complete the task, for local localhost E2E tests (use Playwright), or inside restricted sandboxes that return SANDBOX_SOCKET_EPERM / EPERM on local sockets."
 ---
 
 # ProfilePilot CLI — Agent 使用指引
 
-Guide the Agent to the user's intended browser, Electron app, local Windows window or Android phone and preserve its identity and control ownership. Browser control uses `ppilot browser`, Profile management uses `ppilot browser profile`, Electron control uses `ppilot electron`, native Windows control uses `ppilot desktop`, and Android control uses `ppilot phone`. The older `ppilot profile` and Electron `ppilot browser --cdp` spellings remain compatible. This skill supplies target selection, connection and lifecycle rules.
+Guide the Agent to the user's intended browser, Electron app, local Windows/macOS window, or Android/iPhone device and preserve its identity and control ownership. Browser control uses `ppilot browser`, Profile management uses `ppilot browser profile`, Electron control uses `ppilot electron`, native desktop control uses `ppilot desktop`, GPUI debugging uses `ppilot gpui`, remote control uses `ppilot remote`, and phone control uses `ppilot phone`. The older `ppilot profile` and Electron `ppilot browser --cdp` spellings remain compatible. This skill supplies target selection, connection, concurrency, and lifecycle rules.
 
 Naming: **ProfilePilot CLI** is the user-facing installation, including the `ppilot` executable and these bundled **Agent instructions** (skill ID `profilepilot`). Its browser command group is `ppilot browser`; phone commands use `ppilot phone`. Install and update the CLI and instructions together from the app's single CLI entry. The TypeScript browser engine and its guarded Wrapper ship inside ProfilePilot; no agent-browser Rust executable is needed. Existing `agent-browser` command names remain compatibility entrypoints when their legacy launcher is installed.
 
 The extension route uses an independent browser service, automatically started by `ppilot browser`; the desktop App is optional for external Agent browser control. Profile management, built-in AI tasks and other desktop features still use the App. Each route needs only its selected CLI, extension or host integration.
+
+## Before calling ppilot: 3-step routing exclusion (When NOT to use)
+
+Check these three gates **before** starting `ppilot`:
+
+1. **Dedicated CLI / API / MCP available**: When a task can be completed directly with `bytedcli`, `op`, `gh`, `mail_*`, `larkx_*`, or `curl` on public endpoints, **do NOT use `ppilot`**. Only fall back to signed-in web pages when the CLI/API is unavailable, unauthenticated, or lacks the needed capability.
+2. **Local `localhost` E2E / automated frontend tests**: Use Playwright or the project's test runner instead of occupying the user's everyday signed-in Chrome.
+3. **Restricted sandbox local IPC (`SANDBOX_SOCKET_EPERM` / `EPERM` / `EACCES`)**: If the first `ppilot` invocation returns code `SANDBOX_SOCKET_EPERM` (exit code `69`, `retryable: false`, `actionOutcome: "not-executed"`) or `EPERM`/`EACCES` on `control.sock` / `127.0.0.1:*`, **stop retrying `ppilot` immediately**. Report that the current process is sandboxed from local IPC and must be run outside the sandbox.
+
+## Default Profile discovery first
+
+When a browser task requires existing Chrome login, SSO, or cookies:
+
+1. **Always probe first with `ppilot browser status --json`** (read-only and lock-free). You can also inspect tabs at any time with `ppilot browser --profile native:Default tabs --json` or readiness with `ppilot browser --profile native:Default doctor` — read-only `status`, `tabs`, and `doctor` are never blocked by other active sessions.
+2. **Use `native:Default` directly when connected**: If `status` shows `native:Default` has `connected: true`, claim an isolated tab on it (`ppilot browser --profile native:Default --session TASK claim --new-tab --ttl 10m` or `--tab ID` for an unclaimed tab) unless the user explicitly specified another target or a saved non-default target applies. **Never ask the user to switch Profiles or perform manual browser actions before checking `ppilot browser status --json`.**
+3. **Concurrent tab isolation**: `native:Default` supports multi-session concurrency (`multiSession`) isolated by tab/tab-group, so independent `--session` tasks can operate different tabs simultaneously. Still respect same-tab conflicts (`NATIVE_SESSION_CONFLICT`) and user takeover (`NATIVE_USER_IN_CONTROL`) without bypassing locks.
 
 ## Choose the route first
 
@@ -23,7 +39,7 @@ For this computer's native Windows or macOS desktop or system dialogs, read [ppi
 
 For another computer, read [ppilot remote: computer control](references/remote.md) and use `ppilot remote`. Select the exact discovered device before reading its Profiles or windows. The local `ppilot browser` and `ppilot profile` commands target this computer; they are not substitutes for a remote target. ClipRelay's installed application supplies the connection background service; MCP setup is optional.
 
-Before a new task, honor the user's explicit target first and preserve any existing task session. Otherwise read the default saved in the target's own app page: `ppilot browser default --json` for the Profile, or `ppilot phone default` for the phone. These commands read the same settings as the app. A browser default is an Agent selection, distinct from Chrome's system default. Confirm its current connection using status/doctor and pass the actual Profile ID or logical port to subsequent commands. Phone defaults include `saved`, `deviceId` and `available`; use the returned current device ID, or `--device default` for ordinary phone commands. If a configured default is offline, absent, blocked or occupied, explain the condition and stop target actions; do not silently choose another target. Without a default, discover targets and clarify an ambiguous choice. Only change a default when the user asks; task-specific selections do not update it.
+Before a new task, honor the user's explicit target first and preserve any existing task session. Otherwise read the default saved in the target's own app page (`ppilot browser default --json` for the Profile, or `ppilot phone default` for the phone) and verify live connectivity via `ppilot browser status --json` / `doctor`. Pass the actual Profile ID or logical port to subsequent commands. Phone defaults include `saved`, `deviceId` and `available`; use the returned current device ID, or `--device default` for ordinary phone commands. If a configured default is offline, absent, blocked or occupied, explain the condition and stop target actions; do not silently choose another target. Without a default, prefer a connected `native:Default` when unambiguous, or clarify an ambiguous choice. Only change a default when the user asks; task-specific selections do not update it.
 
 The app keeps connection paths and launch settings on the relevant application/device page. General background-operation and lifecycle rules live in this skill. There is no separate preference editor. Existing `local/browser-routing.md`, `local/electron-control.md` and `local/phone-control.md` are retained for compatibility with prior personal instructions and applicable AGENTS.md; do not overwrite or automatically translate free-form text into device permissions. Current user instructions and structured defaults take precedence over older target-selection text. No personal file is required for a new installation.
 
@@ -54,16 +70,27 @@ Prefer CLI/API checks and supported background semantic interaction or capture. 
 
 If a specific check requires foreground input, an active tab or a native dialog, explain that requirement and its impact. Proceed within existing explicit authorization for that foreground interaction; otherwise wait for agreement. Do not activate a window merely to work around a failed background screenshot. Report what could not be verified. If an application unexpectedly takes focus, stop repeated launches or actions and correct the cause before continuing. Background operation never bypasses ownership or user takeover.
 
-## Shared control rules
+## Shared control rules & tiered verification policy
 
-For visible CAPTCHA puzzles during an authorized browser task, prefer the Agent in the **current conversation**: inspect the page and screenshot, reason about the answer, act through the same browser session, then verify the page result. Read [CAPTCHA in the current conversation](references/captcha.md) when this occurs. Do not start another Codex process or buy a solver task merely because a CAPTCHA appeared. Those are explicit alternatives when the current Agent cannot solve it or the user selects them.
+Apply a **tiered verification policy** during authorized browser tasks instead of immediately handing off every verification prompt:
 
-- Use one task session per target and one active controlling route. Never use another tool, Profile, session or direct CDP connection to bypass user takeover, an occupied Profile or a Gateway stop.
+1. **SMS / Email verification codes**: Retrieve automatically via `sms_latest_code` / `mail_search` when available; do not ask the user to read out codes you can fetch.
+2. **Visible image / slider / click / Turnstile verification**: Prefer handling in the **current conversation** via `ppilot browser observe --output` + `action`/`pointer` or `ppilot browser captcha solve/recognize` (read [CAPTCHA in the current conversation](references/captcha.md)). Do not start another Codex process or buy a solver task merely because a puzzle appeared; those are explicit alternatives when the current Agent cannot solve it or the user selects them.
+3. **Human-only gates (require `handoff`)**: Only pause and hand the session to the user (`ppilot browser --session TASK handoff`) for **face recognition, real-name/ID verification, biometrics/Passkey, or payment/billing confirmation** (or after supported `ppilot` attempts cannot complete verification).
+
+Additional shared control rules:
+
+- Use one task session per target and one active controlling route. Never use another tool, Profile, session or direct CDP connection to bypass user takeover, an occupied tab/Profile or a Gateway stop.
 - A user handoff preserves the session while the user acts. Explicit consent in the current conversation to return control authorizes resuming the same target and session through its supported command. Do not ask for the same permission again or require an app click solely as a skill rule.
 - Authorization does not prove that the controller has resumed. Check the command result; if it still requires a hand-back action, explain that concrete prerequisite and keep target actions paused. Do not change sessions, routes, persisted control state or controller checks to bypass the requirement. After a successful resume, observe again; old element references are invalid.
-- Complete a session when its work is finished; release it when the task is cancelled. Do not complete while waiting for a required user action. Use the selected route's lifecycle commands, never commands from another route.
-- After a timeout/disconnect, inspect state before proceeding. Do not replay an action whose outcome is unknown. Exit code 75 requires reconciliation, not automatic retry.
-- Read structured recovery before deciding whether to ask the user: validation/precondition failures can be `not-executed`, while a sent operation with no conclusive response remains `unknown`. Technical frame recovery preserves the existing owner; user takeover still requires explicit return. For usage diagnosis, see [CLI diagnostics and task traces](references/cli-diagnostics.md).
+- **Lifecycle cleanup & preventing tab-group buildup**:
+  - Pass `--ttl <duration>` on `claim` (e.g., `ppilot browser --profile native:Default --session TASK claim --new-tab --ttl 10m`) when appropriate so abandoned sessions auto-release instead of holding zombie locks.
+  - Close unneeded temporary tabs during a session with `ppilot browser --session TASK closeTab --tab ID`.
+  - Always finish a session with `ppilot browser --session TASK complete --close-created-tabs` (or `--ungroup` if the user should keep the opened tabs outside the task group), and cancel with `ppilot browser --session TASK release --close-created-tabs`. Do not complete while waiting for a required user action.
+  - Clean up leftover orphan "ProfilePilot · 已完成" / "ProfilePilot · 已取消" groups with `ppilot browser --profile native:Default tabs cleanup [--close-created-tabs] [--ungroup]`.
+- **Overridden `$HOME` / `PROFILEPILOT_HOME` compatibility**: In managed multi-profile Agent environments (e.g., Herdr / AGY) that override `$HOME`, `ppilot` checks `PROFILEPILOT_HOME` first and automatically falls back from `$HOME` to the real UID home directory (`os.userInfo().homedir` / `/etc/passwd`) when `$HOME/.profilepilot` lacks active runtime artifacts. If `status` still cannot locate the running service, verify `PROFILEPILOT_HOME` or the real user home directory before assuming ProfilePilot is down.
+- After a timeout/disconnect, inspect state before proceeding. Do not replay an action whose outcome is unknown. Exit code `75` requires reconciliation, not automatic retry; exit code `69` with `SANDBOX_SOCKET_EPERM` means local IPC is blocked by sandbox (stop retrying).
+- Read structured recovery before deciding whether to ask the user: validation/precondition failures and `SANDBOX_SOCKET_EPERM` are `not-executed`, while a sent operation with no conclusive response remains `unknown`. Technical frame recovery preserves the existing owner; user takeover still requires explicit return. For usage diagnosis, see [CLI diagnostics and task traces](references/cli-diagnostics.md).
 - Complete operations within the current task authorization without repeatedly asking for the same permission. A saved target or mode never grants new permissions or resumes a paused session.
 - Check the actual OS and installed tools. Use discovered IDs/ports and portable `--params-file` JSON input; do not copy fixed macOS paths, shell syntax or personal port tables to Windows.
 

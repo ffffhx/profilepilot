@@ -4,7 +4,7 @@ import { browserServiceRoot, readBrowserServiceConnection, serviceRequest } from
 import { requestNativeControl } from "./native-control/cli";
 import { nativeExtensionReady } from "./tasks/native-compatibility";
 import { RUNNING_CONTROL_BUILD } from "./runtime-identity";
-import { NativeControlError } from "./native-control/errors";
+import { isSandboxSocketPermissionError, NativeControlError, SANDBOX_SOCKET_EPERM_NEXT_STEP } from "./native-control/errors";
 import { controlRecovery } from "../shared/control-recovery";
 import { readExtensionConnectionDiagnostics } from './extension-connection-diagnostics';
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from './profilepilot-management-protocol';
@@ -116,7 +116,11 @@ export async function createBrowserDoctor(options: { root?: string; profileId?: 
     checks.push({ id: "service-build", status: aligned ? "ok" : "warning", message: aligned ? "CLI 与正在运行的浏览器服务构建一致。" : "服务与 CLI 构建不同，或旧服务没有提供构建标识。",
       ...(aligned ? {} : { nextStep: "核对运行路径；明确结束现有会话后更新/重启服务，不能因诊断而中断其他任务。" }) });
   } catch (error) {
-    checks.push({ id: "browser-service", status: "error", message: error instanceof Error ? error.message : String(error), nextStep: "运行 ppilot browser service start 后重新检查。" });
+    if (isSandboxSocketPermissionError(error)) {
+      checks.push({ id: "browser-service", status: "error", message: error instanceof Error ? error.message : String(error), nextStep: SANDBOX_SOCKET_EPERM_NEXT_STEP });
+    } else {
+      checks.push({ id: "browser-service", status: "error", message: error instanceof Error ? error.message : String(error), nextStep: "运行 ppilot browser service start 后重新检查。" });
+    }
   }
   const profiles = browserReadiness(snapshot, RUNNING_CONTROL_BUILD.extensionVersion, options.profileId, options.sessionId);
   if (!profiles.length) checks.push({ id: "profile", status: "error", message: options.profileId ? "指定 Profile 尚未连接。" : "没有已连接的扩展 Profile。", nextStep: "使用 ppilot browser connect --profile native:实际目录名。" });

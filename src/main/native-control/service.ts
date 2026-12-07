@@ -33,6 +33,10 @@ interface Session {
   source?: string;
   startedAt: string;
   lastActivityAt: string;
+  lastActivityMs: number;
+  ttlMs?: number;
+  ttlTimer?: NodeJS.Timeout;
+  claimedTabIds: Set<number>;
   pendingRequests: number;
   lastMethod?: string;
   lastRequestId?: string;
@@ -41,6 +45,38 @@ interface Receipt { signature: string; result: Promise<unknown>; settled: boolea
 export const ACTION_RECEIPT_LIMIT = 10000;
 export const ACTION_RECEIPT_TTL_MS = 15 * 60_000;
 const STATUS_RECEIPT_LIMIT = 256;
+const MAX_CLAIM_TTL_MS = 24 * 60 * 60 * 1000;
+
+function resolveServiceTtlMs(params: Record<string, unknown>): number | undefined {
+  if (params.ttlMs !== undefined) {
+    const ms = Number(params.ttlMs);
+    if (!Number.isSafeInteger(ms) || ms <= 0 || ms > MAX_CLAIM_TTL_MS) {
+      throw new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 ttlMs 必须是 1 到 86400000 之间的整数毫秒。");
+    }
+    return ms;
+  }
+  if (params.ttl !== undefined) {
+    if (typeof params.ttl === "number") {
+      if (!Number.isFinite(params.ttl) || params.ttl <= 0) {
+        throw new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 ttl 必须是正数秒或时长字符串。");
+      }
+      const ms = Math.round(params.ttl * 1000);
+      if (!Number.isSafeInteger(ms) || ms <= 0 || ms > MAX_CLAIM_TTL_MS) {
+        throw new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 ttl 不能超过 24 小时。");
+      }
+      return ms;
+    }
+    const match = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/i.exec(String(params.ttl || "").trim());
+    if (!match) throw new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 ttl 格式无效（支持秒数或 ms/s/m/h）。");
+    const units: Record<string, number> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+    const ms = Math.round(Number(match[1]) * units[(match[2] || "s").toLowerCase()]);
+    if (!Number.isSafeInteger(ms) || ms <= 0 || ms > MAX_CLAIM_TTL_MS) {
+      throw new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 ttl 必须大于 0 且不超过 24 小时。");
+    }
+    return ms;
+  }
+  return undefined;
+}
 
 /** Keep the complete observation server-side for freshness and effect checks.
  * External callers need refs and values, not duplicated DOM guard internals. */
@@ -155,7 +191,76 @@ export class NativeControlService {
       }
     });
   }
-  close(): void { for(const session of this.sessions.values())session.debug?.suspend('service-closed'); this.unsubscribe(); this.extensionUi.close(); this.browserCdp.close(); this.browser.dispose?.(); }
+  close(): void {
+    for (const session of this.sessions.values()) {
+      this.clearSessionTtl(session);
+      session.debug?.suspend('service-closed');
+    }
+    this.unsubscribe(); this.extensionUi.close(); this.browserCdp.close(); this.browser.dispose?.();
+  }
+  private clearSessionTtl(session: Session): void {
+    if (session.ttlTimer) {
+      clearTimeout(session.ttlTimer);
+      session.ttlTimer = undefined;
+    }
+  }
+  private scheduleSessionTtl(sessionId: string, session: Session): void {
+    this.clearSessionTtl(session);
+    if (!session.ttlMs || session.ending) return;
+    const remaining = Math.max(1, session.ttlMs - Math.max(0, this.now() - session.lastActivityMs));
+    session.ttlTimer = setTimeout(() => {
+      session.ttlTimer = undefined;
+      if (this.sessions.get(sessionId) === session) void this.reapExpiredSessions();
+    }, remaining);
+    session.ttlTimer.unref?.();
+  }
+  private touchSession(sessionId: string, session: Session): void {
+    const now = this.now();
+    session.lastActivityMs = now;
+    session.lastActivityAt = new Date(now).toISOString();
+    this.scheduleSessionTtl(sessionId, session);
+  }
+  private async expireSession(sessionId: string, session: Session): Promise<void> {
+    if (this.sessions.get(sessionId) !== session || session.ending) return;
+    session.ending = true;
+    session.epoch++;
+    session.task.observation = undefined;
+    this.clearSessionTtl(session);
+    session.debug?.suspend('ttl-expired');
+    this.extensionUi.cancel(sessionId);
+    void this.browserCdp.detach(sessionId);
+    try {
+      await this.activeSessionStorage.run(sessionId, async () => {
+        if (this.bridge.states().find(s => s.profileId === session.task.profileId)?.connected) {
+          await this.browser.control(session.task, "release");
+        }
+      });
+    } catch {
+      // Best-effort extension release on TTL expiry; still reap local lock.
+    } finally {
+      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+    }
+  }
+  private hasExpiredSessions(): boolean {
+    const now = this.now();
+    for (const session of this.sessions.values()) {
+      if (!session.ending && session.ttlMs !== undefined && session.pendingRequests === 0 && now - session.lastActivityMs >= session.ttlMs) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private async reapExpiredSessions(): Promise<void> {
+    const now = this.now();
+    const expired: Array<[string, Session]> = [];
+    for (const [id, session] of this.sessions) {
+      if (!session.ending && session.ttlMs !== undefined && session.pendingRequests === 0 && now - session.lastActivityMs >= session.ttlMs) {
+        expired.push([id, session]);
+      }
+    }
+    if (!expired.length) return;
+    await Promise.all(expired.map(([id, session]) => this.expireSession(id, session)));
+  }
   hasSessions(): boolean { return this.sessions.size > 0; }
   ownsSession(profileId: string, sessionId: string): boolean { return this.sessions.get(sessionId)?.task.profileId === profileId; }
   private viewStateForSession(state: NativeConnectionState | undefined, sessionId: string): NativeConnectionState | undefined {
@@ -205,6 +310,14 @@ export class NativeControlService {
   }
   private updateControlState(session: Session, rawState: NativeEvent["state"]): void {
     const state = this.viewStateForSession(rawState, session.task.sessionId);
+    const rawEntry = rawState?.sessions?.find(s => s.sessionId === session.task.sessionId);
+    if (rawEntry) {
+      session.claimedTabIds.clear();
+      if (Number.isSafeInteger(rawEntry.tabId)) session.claimedTabIds.add(rawEntry.tabId!);
+      for (const tid of rawEntry.tabs || []) if (Number.isSafeInteger(tid)) session.claimedTabIds.add(tid);
+    } else if (state?.ownerSessionId === session.task.sessionId && Number.isSafeInteger(state.tabId)) {
+      session.claimedTabIds.add(state.tabId!);
+    }
     if(session.frameTab!==state?.tabId)session.debugFrames?.clear();session.frameTab=state?.tabId;
     const next = { connected: state?.connected === true, owned: state?.ownerSessionId === session.task.sessionId,
       agent: state?.ownership === "agent", paused: state?.pausedByBrowser === true, generation: state?.controlGeneration };
@@ -272,8 +385,9 @@ export class NativeControlService {
     const startedAt = Date.now();
     let failureCode: string | undefined, recovery;
     const session = this.sessions.get(command.sessionId);
-    if (session && command.method !== "status") {
-      session.pendingRequests++; session.lastActivityAt = new Date().toISOString();
+    if (session && command.method !== "status" && command.method !== "tabs") {
+      session.pendingRequests++;
+      this.touchSession(command.sessionId, session);
       session.lastMethod = command.method; session.lastRequestId = command.requestId;
     }
     try { return await this.execute(command); }
@@ -293,7 +407,10 @@ export class NativeControlService {
         ok: !failureCode, durationMs: Date.now() - startedAt, generation: session?.epoch, code: failureCode, recovery,
         extensionVersion: this.bridge.states().find(s => s.profileId === (session?.task.profileId || command.profileId))?.extensionVersion
       });
-      if (session && command.method !== "status") { session.pendingRequests--; session.lastActivityAt = new Date().toISOString(); }
+      if (session && command.method !== "status" && command.method !== "tabs") {
+        session.pendingRequests = Math.max(0, session.pendingRequests - 1);
+        if (!session.ending && this.sessions.get(command.sessionId) === session) this.touchSession(command.sessionId, session);
+      }
     }
   }
   private sessionSnapshot(id: string, session: Session) {
@@ -301,9 +418,12 @@ export class NativeControlService {
     const state = this.viewStateForSession(rawState, id);
     const pauseReason = !state?.connected ? "disconnected" : state.ownerSessionId !== id ? "owner-changed" :
       state.controlIssue?.code || (state.ownership === "user" || state.pausedByBrowser ? "user-control" : undefined);
-    return { sessionId: id, profileId: session.task.profileId, tabId: state?.tabId, title: session.task.title, controller: session.controller,
+    const idleMs = Math.max(0, this.now() - session.lastActivityMs);
+    const tabs = [...session.claimedTabIds];
+    return { sessionId: id, profileId: session.task.profileId, tabId: state?.tabId, ...(tabs.length ? { tabs } : {}), title: session.task.title, controller: session.controller,
       source: session.source, startedAt: session.startedAt, lastActivityAt: session.lastActivityAt,
-      idleMs: Math.max(0, Date.now() - Date.parse(session.lastActivityAt)), pendingRequests: session.pendingRequests,
+      idleMs, ...(session.ttlMs !== undefined ? { ttlMs: session.ttlMs, expiresAt: new Date(session.lastActivityMs + session.ttlMs).toISOString() } : {}),
+      pendingRequests: session.pendingRequests,
       generation: session.epoch, ownership: state?.ownership, pauseReason,
       ...(state?.dialogPending ? { dialogPending: state.dialogPending } : {}),
       lastMethod: session.lastMethod, lastRequestId: session.lastRequestId,
@@ -326,7 +446,32 @@ export class NativeControlService {
   private async execute(command: any): Promise<unknown> {
     const { method, params = {} } = command;
     if (method === "sites") return listSiteAdapters(params.site);
+    if (this.hasExpiredSessions()) await this.reapExpiredSessions();
     if (method === "status") return { protocolVersion: 1, profiles: this.bridge.states(), sessions: [...this.sessions].map(([id, s]) => this.sessionSnapshot(id, s)), cursor: this.cursor };
+    if (method === "tabs") {
+      // Read-only tab listing is always lock-free and never blocked by another session.
+      const existing = command.sessionId ? this.sessions.get(command.sessionId) : undefined;
+      const profileId = command.profileId
+        ? this.profile(command.profileId)
+        : existing ? this.profile(existing.task.profileId) : this.profile(undefined);
+      return this.bridge.request(profileId, "tabs", command.sessionId ? { ...params, sessionId: command.sessionId } : params);
+    }
+    if (method === "tabs.cleanup") {
+      if (params.closeCreatedTabs !== undefined && typeof params.closeCreatedTabs !== "boolean") {
+        throw new NativeControlError("NATIVE_INVALID_REQUEST", "tabs cleanup 的 closeCreatedTabs 必须是布尔值。");
+      }
+      if (params.ungroup !== undefined && typeof params.ungroup !== "boolean") {
+        throw new NativeControlError("NATIVE_INVALID_REQUEST", "tabs cleanup 的 ungroup 必须是布尔值。");
+      }
+      const existing = command.sessionId ? this.sessions.get(command.sessionId) : undefined;
+      const profileId = command.profileId
+        ? this.profile(command.profileId)
+        : existing ? this.profile(existing.task.profileId) : this.profile(undefined);
+      return this.bridge.request(profileId, "tabs.cleanup", {
+        ...(params.closeCreatedTabs === true ? { closeCreatedTabs: true } : {}),
+        ...(params.ungroup !== undefined ? { ungroup: params.ungroup } : {})
+      });
+    }
     if (method === "claim") {
       const profileId = this.profile(command.profileId), sessionId = command.sessionId || `direct-${randomUUID()}`;
       if (typeof sessionId !== "string" || !/^[\w.-]{1,160}$/.test(sessionId)) throw new Error("会话名称无效。");
@@ -340,6 +485,7 @@ export class NativeControlService {
       for (const key of ["controller", "task", "source"]) if (params[key] !== undefined && (typeof params[key] !== "string" || params[key].length > 256)) {
         throw new NativeControlError("NATIVE_INVALID_REQUEST", `claim 的 ${key} 必须是不超过 256 字的字符串。`);
       }
+      const ttlMs = resolveServiceTtlMs(params);
       const supportsMultiSession = Boolean(profileState.capabilities?.includes("multiSession") || Array.isArray(profileState.sessions));
       if (!supportsMultiSession) {
         const owner = profileState.ownerSessionId;
@@ -362,14 +508,25 @@ export class NativeControlService {
             const title = this.sessions.get(tabOwner.sessionId)?.task.title;
             throw new NativeControlError("NATIVE_SESSION_CONFLICT", `标签页 ${requestedTab} 已由任务 ${title || tabOwner.sessionId}（${tabOwner.sessionId}）占用。`);
           }
+          for (const [otherId, otherSession] of this.sessions) {
+            if (otherId !== sessionId && !otherSession.ending && otherSession.task.profileId === profileId && otherSession.claimedTabIds.has(requestedTab)) {
+              throw new NativeControlError("NATIVE_SESSION_CONFLICT", `标签页 ${requestedTab} 已由任务 ${otherSession.task.title || otherId}（${otherId}）占用。`);
+            }
+          }
         }
       }
+      const now = this.now();
+      const nowIso = new Date(now).toISOString();
       const task = { id: randomUUID(), sessionId, title: params.task?.trim() || sessionId, profileId, browserConnection: "extension", status: "running", attachments: [], outputs: [] } as unknown as BrowserTask;
       // Reserve synchronously before any I/O; two claims cannot overwrite the
-      // same session or bind it to two Profiles.
+      // same session, claim the same tab concurrently, or bind to two Profiles.
+      const claimedTabIds = new Set<number>();
+      if (params.tabId !== undefined && Number.isSafeInteger(Number(params.tabId))) {
+        claimedTabIds.add(Number(params.tabId));
+      }
       const session: Session = { task, queue: Promise.resolve(), epoch: 0, ending: false,
         controller: params.controller?.trim() || "CLI", source: params.source?.trim() || undefined,
-        startedAt: new Date().toISOString(), lastActivityAt: new Date().toISOString(), pendingRequests: 0,
+        startedAt: nowIso, lastActivityAt: nowIso, lastActivityMs: now, ttlMs, claimedTabIds, pendingRequests: 0,
         lastMethod: "claim", lastRequestId: command.requestId,
         control: { connected: false, owned: false, agent: false, paused: false } };
       this.updateControlState(session, this.bridge.states().find(s => s.profileId === profileId));
@@ -386,8 +543,15 @@ export class NativeControlService {
         if (this.sessions.get(sessionId) !== session || session.ending) throw new NativeControlError("NATIVE_SESSION_CONFLICT", "此直接会话已结束或正在结束，请检查 status。");
         const latestState = this.bridge.states().find(s => s.profileId === profileId);
         this.updateControlState(session, latestState);
-        return { sessionId, profileId, state: this.viewStateForSession(latestState, sessionId) };
+        this.touchSession(sessionId, session);
+        return {
+          sessionId,
+          profileId,
+          ...(ttlMs !== undefined ? { ttlMs, expiresAt: new Date(session.lastActivityMs + ttlMs).toISOString() } : {}),
+          state: this.viewStateForSession(latestState, sessionId)
+        };
       } catch (error) {
+        this.clearSessionTtl(session);
         // Failed attach can still reserve the extension owner. Keep its local
         // identity so the caller can release/resume it explicitly.
         const errState = this.viewStateForSession(this.bridge.states().find(s => s.profileId === profileId), sessionId);
@@ -399,7 +563,7 @@ export class NativeControlService {
         throw error;
       }
     }
-    if (["tabs", "history", "extension.reload", "cookies.export", "cookies.import"].includes(method) && !command.sessionId) return this.bridge.request(this.profile(command.profileId), method, params);
+    if (["history", "extension.reload", "cookies.export", "cookies.import"].includes(method) && !command.sessionId) return this.bridge.request(this.profile(command.profileId), method, params);
     const session = this.sessions.get(command.sessionId);
     if (!session) throw new Error("直接会话不存在或浏览器服务已重启，请重新 claim；不会重放旧动作。");
     const task = session.task;
@@ -408,18 +572,30 @@ export class NativeControlService {
     if (method === "control") {
       if (!["handoff", "resume", "complete", "release"].includes(params.action)) throw new NativeControlError("NATIVE_INVALID_REQUEST", "无效的控制动作。");
       if (["complete", "release"].includes(params.action)) {
+        if (params.closeCreatedTabs !== undefined && typeof params.closeCreatedTabs !== "boolean") {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", `${params.action} 的 closeCreatedTabs 必须是布尔值。`);
+        }
+        if (params.ungroup !== undefined && typeof params.ungroup !== "boolean") {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", `${params.action} 的 ungroup 必须是布尔值。`);
+        }
         if (session.termination) return session.termination;
         // Invalidate queued resume/actions before awaiting the extension. Keep
         // the reservation until termination succeeds, and allow explicit retry
         // after failure without ever reopening this generation for new work.
-        session.ending = true; session.epoch++; task.observation = undefined; session.debug?.suspend('session-ended');
+        session.ending = true; session.epoch++; task.observation = undefined; this.clearSessionTtl(session); session.debug?.suspend('session-ended');
         this.extensionUi.cancel(task.sessionId);
         void this.browserCdp.detach(task.sessionId);
         const result = this.activeSessionStorage.run(task.sessionId, async () => {
           if (!this.bridge.states().find(s => s.profileId === task.profileId)?.connected) throw new NativeControlError("NATIVE_DISCONNECTED", "扩展断线，尚未确认会话结束；已保留会话身份。重连后请显式 complete 或 release，不会自动恢复或重放。");
-          await this.browser.control(task, params.action);
+          const controlResult = await this.browser.controlWithResult(task, params.action, undefined, {
+            closeCreatedTabs: params.closeCreatedTabs === true,
+            ungroup: params.ungroup === true
+          });
           if (this.sessions.get(task.sessionId) === session) this.sessions.delete(task.sessionId);
-          return { state: this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId) };
+          return {
+            state: this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId),
+            ...(controlResult && typeof controlResult === "object" ? controlResult : {})
+          };
         });
         session.termination = result;
         try { return await result; }
@@ -555,6 +731,22 @@ export class NativeControlService {
         const download = (this.browser as any).download;
         if (!download) throw new Error("当前执行器尚不支持下载。");
         return download.call(this.browser, task, params);
+      }
+      if (method === "closeTab") {
+        if (!Number.isSafeInteger(params.tabId) || params.tabId <= 0) {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", "closeTab 需要有效的正整数 tabId。");
+        }
+        let result: unknown;
+        try {
+          if (this.browserCdp.has(task.sessionId)) {
+            await this.browserCdp.detach(task.sessionId);
+          }
+          result = await this.bridge.request(task.profileId, "closeTab", { tabId: params.tabId, sessionId: task.sessionId });
+          session.claimedTabIds.delete(params.tabId);
+        } finally {
+          this.browser.resetObservation(task);
+        }
+        return { closed: true, tabId: params.tabId, ...(result && typeof result === "object" ? result : {}) };
       }
       if (["open", "newTab", "switch"].includes(method)) {
         let parsedUrl: URL | undefined;

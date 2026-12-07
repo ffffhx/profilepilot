@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
+import { resolveProfilePilotDataDir } from "./profilepilot-home";
 import type { BrowserTask, CreateTaskInput, TaskEvent, TaskStream, TaskSettings, TaskPermissionMode, TaskMessageOptions } from "../shared/tasks";
 import type { PhoneManagementCommand } from "./phones/management";
 import type { DesktopCommand } from "./desktop/service";
@@ -97,15 +97,15 @@ export type ProfilePilotManagementResponse =
     };
 
 export function profilePilotManagementRoot(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const override = String(env.PROFILEPILOT_MANAGEMENT_ROOT || "").trim();
-  return override ? path.resolve(override) : path.join(homeDir, ".profilepilot", "management");
+  return override ? path.resolve(override) : path.join(resolveProfilePilotDataDir(homeDir, env), "management");
 }
 
 export function profilePilotManagementSocketPath(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   const root = profilePilotManagementRoot(homeDir, env);
@@ -117,7 +117,7 @@ export function profilePilotManagementSocketPath(
 }
 
 export function profilePilotManagementSecretPath(
-  homeDir = os.homedir(),
+  homeDir?: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
   return path.join(profilePilotManagementRoot(homeDir, env), "secret");

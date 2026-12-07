@@ -274,7 +274,10 @@ function syncTaskGroups() {
       const order = [phase, ...GROUP_PRIORITY.filter(value => value !== phase && counts.has(value))];
       const title = `ProfilePilot · ${order.map(value => `${GROUP_STATES[value].label} ${counts.get(value)}`).join(' · ')}`;
       const color = GROUP_STATES[phase].color;
-      if (group.color !== color || group.title !== title) await chrome.tabGroups.update(groupId, { color, title }).catch(() => {});
+      const shouldAutoCollapse = !activePhase && counts.size === 1 && counts.has('completed') && (counts.get('completed') || 0) >= 6 && !group.collapsed;
+      if (group.color !== color || group.title !== title || shouldAutoCollapse) {
+        await chrome.tabGroups.update(groupId, { color, title, ...(shouldAutoCollapse ? { collapsed: true } : {}) }).catch(() => {});
+      }
     }
     if (!currentConnection()) return;
     await saveTaskGroups();
@@ -828,9 +831,71 @@ async function handle(method, p, check = () => {}) {
   }
   if (method === 'cookies.export') return exportCookies(p);
   if (method === 'cookies.import') return importCookies(p);
-  if (method === 'tabs' && !p.sessionId) {
-    const leadTab = leadSession().currentTab;
-    return (await ordinaryTabs()).map(t => ({ id: String(t.id), title: t.title, url: t.url, active: t.active, current: t.id === leadTab, discarded: Boolean(t.discarded), frozen: Boolean(t.frozen), status: t.status }));
+  if (method === 'tabs') {
+    const targetSession = p.sessionId ? findSession(p.sessionId) : undefined;
+    const currentTabId = targetSession ? targetSession.currentTab : leadSession().currentTab;
+    const tabs = await (chrome.tabs.query ? ordinaryTabs() : Promise.all([...(targetSession?.allowedTabs || allowedTabs)].map(id => chrome.tabs.get(id).catch(() => undefined))).then(list => list.filter(t => t && !t.incognito && usable(t.url))));
+    return tabs.filter(Boolean).map(t => ({
+      id: String(t.id),
+      title: t.title,
+      url: t.url,
+      active: Boolean(t.active),
+      current: t.id === currentTabId,
+      ownerSessionId: ownerSessionForTab(t.id)?.sessionId || null,
+      groupId: Number.isInteger(t.groupId) ? t.groupId : -1,
+      discarded: Boolean(t.discarded),
+      frozen: Boolean(t.frozen),
+      status: t.status
+    }));
+  }
+  if (method === 'tabs.cleanup') {
+    const closeCreated = p.closeCreatedTabs === true;
+    const shouldUngroup = p.ungroup !== false;
+    const closedTabIds = [];
+    const ungroupedTabIds = [];
+    const cleanedGroups = [];
+    const candidateTabIds = new Set();
+    for (const [id, record] of taskGroups) {
+      if (findSession(id)) continue;
+      if (!['completed', 'cancelled', 'failed'].includes(record.phase)) continue;
+      for (const tabId of record.enrolled) {
+        if (!ownerSessionForTab(tabId)) candidateTabIds.add(tabId);
+      }
+    }
+    if (chrome.tabGroups?.query && chrome.tabs.query) {
+      const allGroups = await chrome.tabGroups.query({}).catch(() => []);
+      for (const group of allGroups) {
+        if (!group || group.shared || !/^ProfilePilot · (?:已完成|已取消)/.test(group.title || '')) continue;
+        const members = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
+        if (members.some(t => ownerSessionForTab(t.id))) continue;
+        for (const t of members) candidateTabIds.add(t.id);
+        cleanedGroups.push(group.id);
+      }
+    }
+    for (const tabId of candidateTabIds) {
+      if (ownerSessionForTab(tabId)) continue;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (!tab) continue;
+      if (closeCreated && createdTabs.has(tabId) && typeof chrome.tabs.remove === 'function') {
+        await chrome.tabs.remove(tabId).catch(() => {});
+        createdTabs.delete(tabId);
+        borrowedUserTabs.delete(tabId);
+        closedTabIds.push(tabId);
+      } else if (shouldUngroup && typeof chrome.tabs.ungroup === 'function' && Number.isInteger(tab.groupId) && tab.groupId >= 0) {
+        await chrome.tabs.ungroup(tabId).catch(() => {});
+        borrowedUserTabs.delete(tabId);
+        ungroupedTabIds.push(tabId);
+      }
+    }
+    for (const [id, record] of [...taskGroups]) {
+      if (findSession(id)) continue;
+      record.enrolled = record.enrolled.filter(tabId => !closedTabIds.includes(tabId) && !ungroupedTabIds.includes(tabId));
+      if (!record.enrolled.length) taskGroups.delete(id);
+    }
+    await saveTaskGroups();
+    await syncTaskGroups();
+    await publish();
+    return { closedTabIds, ungroupedTabIds, cleanedGroups: [...new Set(cleanedGroups)] };
   }
   if (method === 'liveView') {
     const tabs = (await bounded(chrome.tabs.query({ windowType: 'normal' }), 1000, '预览标签页查询超时。')).filter(t => !t.incognito && !String(t.url || '').startsWith('chrome-extension://'));
@@ -943,8 +1008,43 @@ async function handle(method, p, check = () => {}) {
           await detach(s); peerSessions.delete(p.sessionId);
         }
       }
-      await ungroupBorrowedTabs(releaseTabs, p.sessionId);
+      const closedTabIds = [];
+      const ungroupedTabIds = [];
+      if (p.closeCreatedTabs === true && typeof chrome.tabs.remove === 'function') {
+        const record = taskGroups.get(p.sessionId);
+        for (const tabId of releaseTabs) {
+          if (!createdTabs.has(tabId) || ownerSessionForTab(tabId, p.sessionId)) continue;
+          await chrome.tabs.remove(tabId).catch(() => {});
+          createdTabs.delete(tabId);
+          borrowedUserTabs.delete(tabId);
+          if (record) record.enrolled = record.enrolled.filter(id => id !== tabId);
+          closedTabIds.push(tabId);
+        }
+        const saved = taskTabs.get(p.sessionId);
+        if (saved) {
+          saved.tabs = saved.tabs.filter(id => !closedTabIds.includes(id));
+          if (closedTabIds.includes(saved.tabId)) saved.tabId = undefined;
+        }
+      }
+      const remainingTabs = releaseTabs.filter(id => !closedTabIds.includes(id));
+      if (p.ungroup === true && typeof chrome.tabs.ungroup === 'function') {
+        const record = taskGroups.get(p.sessionId);
+        for (const tabId of remainingTabs) {
+          if (ownerSessionForTab(tabId, p.sessionId)) continue;
+          borrowedUserTabs.delete(tabId);
+          if (record) record.enrolled = record.enrolled.filter(id => id !== tabId);
+          await chrome.tabs.ungroup(tabId).catch(() => {});
+          ungroupedTabIds.push(tabId);
+        }
+      } else {
+        await ungroupBorrowedTabs(remainingTabs, p.sessionId);
+      }
       await saveSelection();
+      await publish();
+      return {
+        ...(closedTabIds.length || p.closeCreatedTabs === true ? { closedTabIds } : {}),
+        ...(ungroupedTabIds.length || p.ungroup === true ? { ungroupedTabIds } : {})
+      };
     } else throw new Error('未知控制操作。');
     await publish(); return {};
   }
@@ -1000,10 +1100,6 @@ async function handle(method, p, check = () => {}) {
     await attach(check, false, s); check(); requireOwner(p.sessionId);
     return {};
   }
-  if (method === 'tabs') {
-    const tabs = await (chrome.tabs.query ? ordinaryTabs() : Promise.all([...s.allowedTabs].map(id => chrome.tabs.get(id).catch(() => undefined))).then(list => list.filter(t => t && !t.incognito && usable(t.url))));
-    return tabs.filter(Boolean).map(t => ({ id: String(t.id), title: t.title, url: t.url, current: t.id === s.currentTab, discarded: Boolean(t.discarded), frozen: Boolean(t.frozen), status: t.status }));
-  }
   if (method === 'switch') { await select(Number(p.tabId), check, s); return {}; }
   if (method === 'newTab') {
     const url = p.url || 'about:blank'; assertSite(url);
@@ -1011,6 +1107,7 @@ async function handle(method, p, check = () => {}) {
   }
   if (method === 'closeTab') {
     const id = Number(p.tabId); if (!s.allowedTabs.has(id)) throw new Error('该标签页未授权。');
+    let switchedTo;
     if (id === s.currentTab) {
       const closing = await chrome.tabs.get(id); check(); requireOwner(p.sessionId);
       const candidates = [...s.allowedTabs].filter(other => other !== id);
@@ -1018,11 +1115,21 @@ async function handle(method, p, check = () => {}) {
       for (const candidate of candidates) {
         const tab = await chrome.tabs.get(candidate).catch(() => undefined); check(); requireOwner(p.sessionId);
         if (!tab || !usable(tab.url) || tab.incognito) continue;
-        await select(candidate, check, s); check(); requireOwner(p.sessionId); break;
+        await select(candidate, check, s); check(); requireOwner(p.sessionId); switchedTo = candidate; break;
+      }
+      if (switchedTo === undefined && id === s.currentTab) {
+        await detach(s);
+        s.currentTab = undefined;
       }
     }
     check(); requireOwner(p.sessionId);
-    await chrome.tabs.remove(id); return {};
+    s.allowedTabs.delete(id);
+    createdTabs.delete(id);
+    borrowedUserTabs.delete(id);
+    await chrome.tabs.remove(id);
+    await saveSelection();
+    await publish();
+    return { closed: true, tabId: id, ...(switchedTo !== undefined ? { currentTab: switchedTo } : {}) };
   }
   if (method === 'open') {
     const url = new URL(p.url); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('只支持 HTTP/HTTPS 页面。');
@@ -1247,17 +1354,18 @@ async function connect() {
         const target = findSession(msgSessionId);
         if (target) { target.ownership = 'user'; target.controlIssue = undefined; target.controlEpoch++; target.frameGuardAttachPermit = undefined; }
       }
+      const isLockFreeRead = message.method === 'tabs' || message.method === 'tabs.cleanup';
       const initialGlobalEpoch = globalControlEpoch;
-      let trackedSession = msgSessionId ? findSession(msgSessionId) : primarySession;
+      let trackedSession = isLockFreeRead ? undefined : (msgSessionId ? findSession(msgSessionId) : primarySession);
       let epoch = trackedSession ? trackedSession.controlEpoch : undefined;
       const check = () => {
         if (socket !== ws || ws.readyState !== WebSocket.OPEN) throw new Error('扩展连接已改变，旧请求已取消。');
-        if (globalControlEpoch !== initialGlobalEpoch) {
+        if (!isLockFreeRead && globalControlEpoch !== initialGlobalEpoch) {
           throw Object.assign(new Error('控制状态已改变，排队操作已取消；请读取当前状态并重新观察。'),
             { code: 'NATIVE_USER_IN_CONTROL' });
         }
         const currentSession = msgSessionId ? (findSession(msgSessionId) || trackedSession) : primarySession;
-        if (epoch !== undefined) {
+        if (!isLockFreeRead && epoch !== undefined) {
           const currentEpoch = currentSession ? currentSession.controlEpoch : controlEpoch;
           if (epoch !== currentEpoch) {
             const stillAgent = currentSession ? (currentSession.ownership === 'agent' && !currentSession.pausedByBrowser) : (ownership === 'agent' && !pausedByBrowser);
@@ -1274,9 +1382,11 @@ async function connect() {
         try { const result = await handle(message.method, message.params || {}, check); send({ id: message.id, result }); }
         catch (error) { send({ id: message.id, error: String(error.message || error), ...(error.code?.startsWith('NATIVE_') ? { code: error.code } : {}) }); }
       };
-      // Read-only preview capture, cookie export/import, JS dialog handling, and
-      // download waiting must not hold or deadlock behind the session action queue.
+      // Read-only tab listing/cleanup, preview capture, cookie export/import, JS dialog
+      // handling, and download waiting must not hold or deadlock behind the session action queue.
       if (
+        message.method === 'tabs' ||
+        message.method === 'tabs.cleanup' ||
         message.method === 'downloads.wait' ||
         message.method === 'liveView' ||
         message.method === 'dialog' ||

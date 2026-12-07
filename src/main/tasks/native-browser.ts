@@ -297,7 +297,20 @@ export class NativeBrowser implements BrowserAdapter {
     if (!state.taskTabs || !state.controlGeneration) throw new NativeControlError("NATIVE_EXTENSION_UPDATE_REQUIRED", "当前扩展缺少停止代次保护，请更新并重新加载 ProfilePilot 扩展后再显式恢复任务；停止和结束仍可使用。");
     return state.controlGeneration;
   }
-  async control(task: BrowserTask, action: "handoff" | "resume" | "complete" | "release", expectedGeneration?: string): Promise<void> {
+  async control(
+    task: BrowserTask,
+    action: "handoff" | "resume" | "complete" | "release",
+    expectedGeneration?: string,
+    options?: { closeCreatedTabs?: boolean; ungroup?: boolean }
+  ): Promise<void> {
+    await this.controlWithResult(task, action, expectedGeneration, options);
+  }
+  async controlWithResult(
+    task: BrowserTask,
+    action: "handoff" | "resume" | "complete" | "release",
+    expectedGeneration?: string,
+    options?: { closeCreatedTabs?: boolean; ungroup?: boolean }
+  ): Promise<Record<string, unknown> | void> {
     this.fast.forget(task);
     const state = this.sessionState(task);
     // A disconnected extension already stopped input. Completing locally must not
@@ -307,11 +320,17 @@ export class NativeBrowser implements BrowserAdapter {
     const groupPhase = task.status === "failed" ? "failed"
       : task.status === "paused" || task.status === "partial" || task.resumeContext?.reason === "用户主动接管" ? "paused"
       : task.status === "waiting_user" ? "waiting" : undefined;
+    const cleanupParams = ["complete", "release"].includes(action)
+      ? {
+          ...(options?.closeCreatedTabs ? { closeCreatedTabs: true } : {}),
+          ...(options?.ungroup ? { ungroup: true } : {})
+        }
+      : {};
     const request = () => {
       if (action === "resume" && this.controlGeneration(task) !== generation) throw new NativeControlError("NATIVE_USER_IN_CONTROL", "用户已停止或接管，排队恢复已取消；请核查控制状态。");
-      return this.bridge.request(task.profileId, "control", { sessionId: task.sessionId, action, taskTitle: task.title, groupPhase, ...(generation ? { controlGeneration: generation } : {}) });
+      return this.bridge.request(task.profileId, "control", { sessionId: task.sessionId, action, taskTitle: task.title, groupPhase, ...cleanupParams, ...(generation ? { controlGeneration: generation } : {}) });
     };
-    try { await request(); }
+    try { return await request(); }
     catch (error) {
       // Older installed extensions require status=complete on the first wake.
       // They may time out after waking a usable but still loading renderer.
@@ -319,7 +338,7 @@ export class NativeBrowser implements BrowserAdapter {
       if (action !== "resume" || !(error instanceof Error) || !error.message.includes("授权标签页正在从休眠恢复")) throw error;
       const current = this.sessionState(task);
       if (!current?.connected || current.ownerSessionId !== task.sessionId) throw error;
-      await request();
+      return await request();
     }
   }
 }
@@ -342,5 +361,5 @@ export class RoutedBrowser implements BrowserAdapter {
   }
   execute(task: BrowserTask, action: BrowserAction): Promise<string> { return this.route(task).execute(task, action); }
   tabs(task: BrowserTask): Promise<unknown> { return this.route(task).tabs(task); }
-  control(task: BrowserTask, action: "handoff" | "resume" | "complete" | "release"): Promise<void> { return this.route(task).control(task, action); }
+  control(task: BrowserTask, action: "handoff" | "resume" | "complete" | "release"): Promise<void> { return this.route(task).control(task, action).then(() => undefined); }
 }

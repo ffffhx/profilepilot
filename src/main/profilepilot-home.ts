@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -81,6 +81,43 @@ function hasProfilePilotFootprint(
   return false;
 }
 
+function canonicalizeSymlinkedHome(
+  candidateHome: string,
+  platform: NodeJS.Platform
+): { homeDir: string; profilePilotDir: string } | undefined {
+  const dotDir = path.join(candidateHome, ".profilepilot");
+  try {
+    if (lstatSync(dotDir).isSymbolicLink()) {
+      const realDot = realpathSync(dotDir);
+      if (path.basename(realDot) === ".profilepilot") {
+        return { homeDir: path.dirname(realDot), profilePilotDir: realDot };
+      }
+    }
+  } catch {
+    // Ignore missing or unreadable symlink.
+  }
+  if (platform === "darwin") {
+    const libraryDir = path.join(candidateHome, "Library");
+    const appDir = path.join(libraryDir, "Application Support", "ProfilePilot");
+    try {
+      const hasSymlink =
+        (existsSync(libraryDir) && lstatSync(libraryDir).isSymbolicLink()) ||
+        (existsSync(appDir) && lstatSync(appDir).isSymbolicLink());
+      if (hasSymlink && existsSync(appDir)) {
+        const realAppDir = realpathSync(appDir);
+        const expectedSuffix = path.join("Library", "Application Support", "ProfilePilot");
+        if (realAppDir.endsWith(expectedSuffix)) {
+          const homeDir = path.dirname(path.dirname(path.dirname(realAppDir)));
+          return { homeDir, profilePilotDir: path.join(homeDir, ".profilepilot") };
+        }
+      }
+    } catch {
+      // Ignore missing or unreadable symlink.
+    }
+  }
+  return undefined;
+}
+
 /**
  * Resolve ProfilePilot's home & `.profilepilot` directory without blindly trusting
  * an agent profile's overridden `$HOME`.
@@ -89,6 +126,8 @@ function hasProfilePilotFootprint(
  * 1. `PROFILEPILOT_HOME` env var (accepts either a home dir or a `.profilepilot` dir)
  * 2. Explicit `homeDir` parameter (preserves isolated test directories)
  * 3. Current `$HOME` / `os.homedir()` if active ProfilePilot artifacts exist there
+ *    (canonicalizing symlinked `.profilepilot` / `Library` back to the real host home so
+ *     Unix domain socket paths stay within macOS 104-byte limits and service roots match)
  * 4. Real UID home directory (`os.userInfo().homedir` / `/etc/passwd`) if active artifacts exist there
  * 5. Current `$HOME` / `os.homedir()` if `.profilepilot` dir exists there, else real UID home if `.profilepilot` exists there
  * 6. Current `$HOME` / `os.homedir()` as final fallback
@@ -97,6 +136,13 @@ export function resolveProfilePilotHome(options: ResolveProfilePilotHomeOptions 
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const exists = options.exists ?? existsSync;
+  const resolveHomeResult = (candidateHome: string, source: ProfilePilotHomeSource): ResolvedProfilePilotHome => {
+    if (!options.exists) {
+      const canonical = canonicalizeSymlinkedHome(candidateHome, platform);
+      if (canonical) return { ...canonical, source };
+    }
+    return { homeDir: candidateHome, profilePilotDir: path.join(candidateHome, ".profilepilot"), source };
+  };
 
   const envOverride = String(env.PROFILEPILOT_HOME || "").trim();
   if (envOverride) {
@@ -119,22 +165,22 @@ export function resolveProfilePilotHome(options: ResolveProfilePilotHomeOptions 
   const envHome = rawEnvHome && rawEnvHome.trim() ? path.resolve(rawEnvHome.trim()) : os.homedir();
 
   if (hasActiveProfilePilotArtifacts(envHome, platform, exists)) {
-    return { homeDir: envHome, profilePilotDir: path.join(envHome, ".profilepilot"), source: "home" };
+    return resolveHomeResult(envHome, "home");
   }
 
   const realHomeRaw = (options.systemHomeDir ?? (() => resolveSystemHomeDir(env, platform)))();
   const realHome = realHomeRaw && realHomeRaw.trim() ? path.resolve(realHomeRaw.trim()) : undefined;
 
   if (realHome && realHome !== envHome && hasActiveProfilePilotArtifacts(realHome, platform, exists)) {
-    return { homeDir: realHome, profilePilotDir: path.join(realHome, ".profilepilot"), source: "passwd-fallback" };
+    return resolveHomeResult(realHome, "passwd-fallback");
   }
 
   if (hasProfilePilotFootprint(envHome, platform, exists)) {
-    return { homeDir: envHome, profilePilotDir: path.join(envHome, ".profilepilot"), source: "home" };
+    return resolveHomeResult(envHome, "home");
   }
 
   if (realHome && realHome !== envHome && hasProfilePilotFootprint(realHome, platform, exists)) {
-    return { homeDir: realHome, profilePilotDir: path.join(realHome, ".profilepilot"), source: "passwd-fallback" };
+    return resolveHomeResult(realHome, "passwd-fallback");
   }
 
   return { homeDir: envHome, profilePilotDir: path.join(envHome, ".profilepilot"), source: "home" };

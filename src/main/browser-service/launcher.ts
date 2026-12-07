@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { startService, type ServiceLaunchInfo } from '../cli/service-launcher';
 import { resolveProfilePilotDataDir } from '../profilepilot-home';
@@ -36,6 +36,15 @@ export function ensureBrowserService(root = browserServiceRoot()): Promise<Brows
   void pending.finally(() => { if (starts.get(root) === pending) starts.delete(root); }).catch(() => {});
   return pending;
 }
+function canonicalRoot(target: string): string {
+  const resolved = path.resolve(target);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 async function ensure(root: string): Promise<BrowserServiceConnection> {
   const probe = async (): Promise<BrowserServiceConnection | undefined> => {
     const connection = readBrowserServiceConnection(root);
@@ -43,7 +52,7 @@ async function ensure(root: string): Promise<BrowserServiceConnection> {
     if (connection.service !== 'browser') throw new Error('旧版 App 仍持有扩展连接，请退出并重新启动更新后的 ProfilePilot。');
     if (connection.serviceVersion !== BROWSER_SERVICE_VERSION) throw new Error('浏览器服务版本不兼容，请结束浏览器会话后重启服务。');
     const { result } = await serviceRequest(connection, 'ping', [], 1500);
-    if (result.service !== 'browser' || result.version !== BROWSER_SERVICE_VERSION || result.pid !== connection.pid || path.resolve(result.root) !== root) throw new Error('浏览器服务身份不匹配。');
+    if (result.service !== 'browser' || result.version !== BROWSER_SERVICE_VERSION || result.pid !== connection.pid || canonicalRoot(result.root) !== canonicalRoot(root)) throw new Error('浏览器服务身份不匹配。');
     return connection;
   };
   const current = await probe(); if (current) return current;

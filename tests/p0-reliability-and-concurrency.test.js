@@ -300,6 +300,26 @@ test("P0-1: management socket, data dir, and browser service root honor PROFILEP
   }
 });
 
+test("P0-1: symlinked .profilepilot inside a deep agent profile HOME canonicalizes to the real host home", t => {
+  if (process.platform === "win32") return;
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pp-symlink-home-")));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const realHome = path.join(base, "real-home");
+  const deepAgentHome = path.join(base, "nested", "antigravity-profiles", "ultra", "home");
+  fs.mkdirSync(path.join(realHome, ".profilepilot", "management"), { recursive: true });
+  fs.writeFileSync(path.join(realHome, ".profilepilot", "management", "secret"), "test-secret\n");
+  fs.mkdirSync(deepAgentHome, { recursive: true });
+  fs.symlinkSync(path.join(realHome, ".profilepilot"), path.join(deepAgentHome, ".profilepilot"));
+
+  const resolved = resolveProfilePilotHome({ env: { HOME: deepAgentHome }, platform: process.platform });
+  assert.equal(resolved.homeDir, realHome);
+  assert.equal(resolved.profilePilotDir, path.join(realHome, ".profilepilot"));
+  assert.equal(
+    profilePilotManagementSocketPath(undefined, { HOME: deepAgentHome }),
+    path.join(realHome, ".profilepilot", "management", "control.sock")
+  );
+});
+
 // ============================================================================
 // P0-2: SANDBOX_SOCKET_EPERM precise error code on EPERM / EACCES
 // ============================================================================

@@ -33,6 +33,7 @@ function loadCli(relPath) {
   return mod.exports;
 }
 
+const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
 const gatewayTempDir = process.platform === "darwin" ? "/tmp" : os.tmpdir();
 
 const {
@@ -225,7 +226,7 @@ function openRawUpgrade(port, pathName, headers = {}) {
 // ============================================================================
 
 test("BrowserGatewayDaemon enforces 256-bit control.token on requests and subscribe", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-sec-auth-"));
+  const home = gatewayFixtureHome("pp-sec-auth-");
   const daemon = new BrowserGatewayDaemon(home, { allowTestBrowserExecutable: false });
   await daemon.start();
   try {
@@ -266,7 +267,7 @@ test("BrowserGatewayDaemon enforces 256-bit control.token on requests and subscr
 });
 
 test("validateBrowserLaunchExecutable and launch-profile reject shells, relative paths, and missing binaries", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-sec-exec-"));
+  const home = gatewayFixtureHome("pp-sec-exec-");
   const fakeChromeBin = path.join(
     home,
     process.platform === "win32" ? "chrome.exe" : "google-chrome"
@@ -349,7 +350,7 @@ test("BrowserGatewayServer and EngineDaemon enforce loopback Host, reject Origin
   assert.equal(isLoopbackHostHeader("evil.example:9222"), false);
   assert.equal(isLoopbackHostHeader(""), false);
 
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-sec-http-"));
+  const home = gatewayFixtureHome("pp-sec-http-");
   const port = await freePort();
   const control = new BrowserGatewayControlPlane({ homeDir: home });
   const mockBackend = createMockBackendTransport(async (frame) => {
@@ -447,7 +448,7 @@ test("BrowserGatewayServer and EngineDaemon enforce loopback Host, reject Origin
 // ============================================================================
 
 test("acquireProfileLeaseForCommandWithAutomaticSwitch fails fast without silently switching --cdp ports", () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-lease-noswitch-"));
+  const home = gatewayFixtureHome("pp-lease-noswitch-");
   try {
     const first = acquireAgentBrowserProfileLeaseSync(
       {
@@ -475,7 +476,7 @@ test("acquireProfileLeaseForCommandWithAutomaticSwitch fails fast without silent
 });
 
 test("Per-tab multi-agent concurrency isolates disjoint tabs and pauses all sessions on Profile takeover", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-pertab-"));
+  const home = gatewayFixtureHome("pp-pertab-");
   const port = await freePort();
   const control = new BrowserGatewayControlPlane({ homeDir: home });
   const mockBackend = createMockBackendTransport(async (frame) => {
@@ -1268,7 +1269,7 @@ test("AgentOverlayManager injects ONLY controlled tabs and handles Windows 150% 
 // ============================================================================
 
 test("runGatewaySiteCli verifies Profile lease and Gateway acquire before raw-cdp and fails fast on conflict", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-site-lease-"));
+  const home = gatewayFixtureHome("pp-site-lease-");
   try {
     // 1) Conflict with another session's lease fails fast without calling Gateway
     acquireAgentBrowserProfileLeaseSync(
@@ -1344,7 +1345,7 @@ test("runGatewaySiteCli verifies Profile lease and Gateway acquire before raw-cd
 });
 
 test("External declarative site adapters & presets load from ~/.profilepilot/site-adapters/*.json", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-ext-sites-"));
+  const home = gatewayFixtureHome("pp-ext-sites-");
   const adaptersDir = path.join(home, ".profilepilot", "site-adapters");
   mkdirSync(adaptersDir, { recursive: true });
 
@@ -1445,7 +1446,7 @@ test("External declarative site adapters & presets load from ~/.profilepilot/sit
 });
 
 test("BrowserGatewayServer wires target-scoped Emulation overrides (clearing on disconnect) and awaits OOPIF top-level overlay avoidance on move/wheel", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-emul-avoid-"));
+  const home = gatewayFixtureHome("pp-gw-emul-avoid-");
   const port = await freePort();
   const control = new BrowserGatewayControlPlane({ homeDir: home });
   const backendOrder = [];

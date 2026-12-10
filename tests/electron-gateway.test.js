@@ -2,7 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const fs = require("node:fs");
-const os = require("node:os");
+const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
 const path = require("node:path");
 const { ElectronCdpTransport } = require("../dist/main/electron-cdp-transport");
 const { LocalAppsService } = require("../dist/main/local-apps/service");
@@ -22,7 +22,7 @@ test("Electron discovery rejects remote hosts, credentials, other ports and main
 });
 
 test("Electron Agent port persists while upgrade is deferred and cannot collide with other apps", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pp-electron-ports-"));
+  const root = gatewayFixtureHome("pp-electron-ports-");
   let ready = false;
   const server = http.createServer((_req, res) => res.end(JSON.stringify(ready ? [{
     id: "window", type: "page", webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/page/window`
@@ -52,7 +52,7 @@ test("Electron Agent port persists while upgrade is deferred and cannot collide 
     assert.doesNotThrow(() => assertProtectedElectronPort(config.agentPort, root));
   } finally {
     await new Promise(resolve => server.close(resolve));
-    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    assert.ok(path.basename(root).startsWith("pp-electron-ports-"));
     fs.rmSync(root, {recursive:true,force:true});
   }
 });

@@ -1,4 +1,5 @@
 import type { ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { spawnPortableCommand } from "./portable-command";
 
@@ -33,13 +34,14 @@ export class ChromePipeTransport implements GatewayCdpBackend {
     readPipe.once("error", (error) => this.finish(error));
     readPipe.once("close", () => this.finish());
     writePipe.once("error", (error) => this.finish(error));
+    child.on("error", error => this.finish(error));
     child.once("exit", (code, signal) => {
       const detail = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
       this.finish(new Error(`Chrome Pipe process exited (${detail})`));
     });
   }
 
-  static launch(options: ChromePipeLaunchOptions): ChromePipeTransport {
+  static async launch(options: ChromePipeLaunchOptions): Promise<ChromePipeTransport> {
     const args = options.args.filter((arg) => !arg.startsWith("--remote-debugging-port"));
     if (!args.includes("--remote-debugging-pipe")) {
       args.push("--remote-debugging-pipe");
@@ -50,6 +52,7 @@ export class ChromePipeTransport implements GatewayCdpBackend {
       detached: false,
       stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"]
     });
+    await once(child, "spawn");
     // Chrome can be chatty on stderr; leaving an unread pipe eventually blocks the child.
     child.stderr?.resume();
     const writePipe = child.stdio[3] as Writable | null;

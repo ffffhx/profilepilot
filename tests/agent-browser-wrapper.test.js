@@ -6,6 +6,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
 
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
@@ -1653,7 +1654,7 @@ function makeTempHome() {
 }
 
 async function withDialogGatewayFixture(runTest, initiallyConnected = false) {
-  const home = makeTempHome();
+  const home = gatewayFixtureHome("pp-dialog-");
   const session = "cx-dialog";
   const port = 9223;
   mkdirSync(home, { recursive: true });

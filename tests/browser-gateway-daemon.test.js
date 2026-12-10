@@ -1,12 +1,10 @@
 const assert = require("node:assert/strict");
-const { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
+const { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } = require("node:fs");
 const net = require("node:net");
-const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
-// macOS's default temporary directory can exceed the Unix socket path limit.
-const gatewayTempDir = process.platform === "darwin" ? "/tmp" : os.tmpdir();
+const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
 
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
@@ -26,7 +24,7 @@ test("Gateway gives a waiting Agent enough time to reconnect after user return",
 });
 
 test("TS engine refuses an old Gateway before acquiring or sending browser input", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-ts-upgrade-"));
+  const home = gatewayFixtureHome("pp-ts-upgrade-");
   const daemon = testGatewayDaemon(home);
   const handle = daemon.handleRequest.bind(daemon);
   const actions = [];
@@ -50,7 +48,7 @@ test("TS engine refuses an old Gateway before acquiring or sending browser input
 });
 
 test("Gateway client rejects unsafe Raw CDP before contacting a daemon during upgrade", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-raw-policy-"));
+  const home = gatewayFixtureHome("pp-raw-policy-");
   try {
     for (const method of ["Network.deleteCookies", "Network.deleteDeviceBoundSessions", "Page.crash", "Target.closeTarget", "DOM.unknownFutureMethod"]) {
       await assert.rejects(requestBrowserGateway({
@@ -64,7 +62,7 @@ test("Gateway client rejects unsafe Raw CDP before contacting a daemon during up
 
 test("Gateway stops an active Session and rejects future acquire when Agent access is disabled", async () => {
   // Keep the Unix socket path below macOS's sockaddr_un limit.
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gap-"));
+  const home = gatewayFixtureHome("pp-gap-");
   const fakeChrome = writeFakeChrome(home);
   const port = await freePort();
   const daemon = testGatewayDaemon(home);
@@ -117,7 +115,7 @@ test("Gateway stops an active Session and rejects future acquire when Agent acce
 });
 
 test("gatewayd owns the Chrome pipe, control socket and public ticketed WebSocket end to end", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-daemon-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-daemon-");
   const fakeChrome = writeFakeChrome(home);
   const unpackedExtension = writeUnpackedExtension(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
@@ -327,7 +325,7 @@ test("gatewayd owns the Chrome pipe, control socket and public ticketed WebSocke
 });
 
 test("Gateway takeover disconnects a driver whose CDP request never settles", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-stuck-takeover-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-stuck-takeover-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
   const port = await freePort();
@@ -386,7 +384,7 @@ test("Gateway takeover disconnects a driver whose CDP request never settles", as
 });
 
 test("agent-browser wrapper transparently connects through a Gateway ticket and strips direct CDP", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-wrapper-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-wrapper-");
   const fakeChrome = writeFakeChrome(home);
   const unpackedExtension = writeUnpackedExtension(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
@@ -592,7 +590,7 @@ if (connectIndex >= 0) {
 
 test("managed wrapper uses the same isolated proxy env and fails closed when a command bypasses Gateway", async () => {
   for (const detached of [false, true]) {
-    const home = mkdtempSync(path.join(gatewayTempDir, `profilepilot-gateway-activity-${detached ? "detached" : "connected"}-`));
+    const home = gatewayFixtureHome(`profilepilot-gateway-activity-${detached ? "detached" : "connected"}-`);
     const fakeChrome = writeFakeChrome(home);
     const fakeAgentBrowser = writeGatewayAwareFakeAgentBrowser(home);
     const callsPath = path.join(home, "calls.ndjson");
@@ -673,7 +671,7 @@ test("managed wrapper uses the same isolated proxy env and fails closed when a c
 });
 
 test("unexpected driver disconnect reconnects within the grace window without releasing ownership", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-reconnect-success-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-reconnect-success-");
   const fakeChrome = writeFakeChrome(home);
   const port = await freePort();
   const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 250 });
@@ -748,7 +746,7 @@ test("unexpected driver disconnect reconnects within the grace window without re
 });
 
 test("reconnect timeout releases the old Session and leaves a terminal Agent notice", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-reconnect-timeout-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-reconnect-timeout-");
   const fakeChrome = writeFakeChrome(home);
   const port = await freePort();
   const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 120 });
@@ -812,7 +810,7 @@ test("reconnect timeout releases the old Session and leaves a terminal Agent not
 
 test("agent-browser wrapper retries Gateway transport at most three times and recovers", async () => {
   // Keep the Unix control socket below macOS' sockaddr_un path limit.
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-retry-"));
+  const home = gatewayFixtureHome("pp-gw-retry-");
   const fakeChrome = writeFakeChrome(home);
   const fakeAgentBrowser = path.join(home, "retry-agent-browser.js");
   const callsPath = path.join(home, "retry-calls.ndjson");
@@ -881,7 +879,7 @@ process.exit(fs.existsSync(process.env.READY_PATH) ? 0 : 8);
 });
 
 test("handoff reveal has one abortable deadline while takeover ownership remains committed", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-deadline-"));
+  const home = gatewayFixtureHome("pp-gw-deadline-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
   const port = await freePort();
@@ -955,7 +953,7 @@ test("handoff reveal has one abortable deadline while takeover ownership remains
 
 test("handoff reveal is serialized before the same Session can return to Agent control", async () => {
   // Keep the Unix control socket below macOS' sockaddr_un path limit.
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-race-"));
+  const home = gatewayFixtureHome("pp-gw-race-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
   const port = await freePort();
@@ -1036,7 +1034,7 @@ test("handoff reveal is serialized before the same Session can return to Agent c
 });
 
 test("explicit Agent target reveal is serialized before the same Session can stop", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-show-race-"));
+  const home = gatewayFixtureHome("pp-gw-show-race-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
   const port = await freePort();
@@ -1110,7 +1108,7 @@ test("explicit Agent target reveal is serialized before the same Session can sto
 });
 
 test("agent-browser request auto-starts a configured Profile whose Gateway port is idle", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-auto-launch-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-auto-launch-");
   const dataDir = path.join(home, "profilepilot-data");
   const fakeChrome = writeFakeChrome(home);
   const port = await freePort();
@@ -1150,7 +1148,7 @@ test("agent-browser request auto-starts a configured Profile whose Gateway port 
 });
 
 test("a Session bound to one Profile cannot auto-start a second configured Profile", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-single-profile-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-single-profile-");
   const dataDir = path.join(home, "profilepilot-data");
   const fakeChrome = writeFakeChrome(home);
   const [firstPort, secondPort] = await Promise.all([freePort(), freePort()]);
@@ -1218,7 +1216,7 @@ test("a Session bound to one Profile cannot auto-start a second configured Profi
 });
 
 test("agent-browser request reports a clear error when an idle port has no configured Profile", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-missing-profile-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-missing-profile-");
   const dataDir = path.join(home, "profilepilot-data");
   const port = await freePort();
   mkdirSync(dataDir, { recursive: true });
@@ -1242,7 +1240,7 @@ test("agent-browser request reports a clear error when an idle port has no confi
 });
 
 test("Gateway protects every registered port instead of special-casing 9223", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-multi-port-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-multi-port-");
   const fakeChrome = writeFakeChrome(home);
   const ports = await Promise.all([freePort(), freePort(), freePort()]);
   const daemon = testGatewayDaemon(home);
@@ -1291,7 +1289,7 @@ test("Gateway protects every registered port instead of special-casing 9223", as
 });
 
 test("parallel Gateway ensure calls converge on exactly one daemon", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-ensure-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-ensure-");
   const daemonScriptPath = path.join(__dirname, "..", "dist", "main", "browser-gateway-daemon.js");
   try {
     const results = await Promise.all(Array.from({ length: 6 }, () => ensureBrowserGatewayDaemon({
@@ -1312,7 +1310,7 @@ test("parallel Gateway ensure calls converge on exactly one daemon", async () =>
 });
 
 test("ensure waits out a shutting-down daemon and returns a fresh process", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-restart-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-restart-");
   const daemonScriptPath = path.join(__dirname, "..", "dist", "main", "browser-gateway-daemon.js");
   try {
     const first = await ensureBrowserGatewayDaemon({
@@ -1338,7 +1336,7 @@ test("ensure waits out a shutting-down daemon and returns a fresh process", asyn
 });
 
 test("ensure defers a protocol upgrade while the old Gateway still owns live Chrome pipes", async () => {
-  const home = mkdtempSync(path.join(gatewayTempDir, "profilepilot-gateway-deferred-upgrade-"));
+  const home = gatewayFixtureHome("profilepilot-gateway-deferred-upgrade-");
   const gatewayRoot = path.join(home, ".profilepilot", "gateway");
   const socketPath = browserGatewaySocketPath(home);
   mkdirSync(gatewayRoot, { recursive: true });
@@ -1584,7 +1582,7 @@ function captureProcessWrites() {
 
 test("agent-browser wrapper rejects a failed connect even when the Gateway socket is live", async () => {
   // Keep the Unix control socket below macOS' sockaddr_un path limit.
-  const home = mkdtempSync(path.join(gatewayTempDir, "pp-gw-retry-"));
+  const home = gatewayFixtureHome("pp-gw-retry-");
   const fakeChrome = writeFakeChrome(home);
   const fakeAgentBrowser = path.join(home, "retry-agent-browser.js");
   const callsPath = path.join(home, "retry-calls.ndjson");
@@ -1647,6 +1645,118 @@ process.exit(1);
     if (existsSync(holderPidPath)) {
       try { process.kill(Number(readFileSync(holderPidPath, "utf8")), "SIGKILL"); } catch {}
     }
+    await daemon.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("cold starters recover a pidless stale lock and keep one subscribed daemon", async () => {
+  const home = gatewayFixtureHome("pp-race-");
+  const root = path.join(home, ".profilepilot", "gateway");
+  const lock = path.join(root, "daemon.lock");
+  const exec = require("node:util").promisify(require("node:child_process").execFile);
+  const daemonPath = require.resolve("../dist/main/browser-gateway-daemon.js");
+  const clientPath = require.resolve("../dist/main/browser-gateway-client.js");
+  try {
+    for (let round = 0; round < 5; round++) {
+      if (round % 2 === 0) {
+        mkdirSync(lock, { recursive: true });
+        require("node:fs").utimesSync(lock, 1, 1);
+      } else {
+        // Exit without stop(), then simulate the recorded PID being reused.
+        await exec(process.execPath, ["-e", `new (require(process.argv[1]).BrowserGatewayDaemon)(process.argv[2])
+          .start().then(() => process.exit(0));`, daemonPath, home], { timeout: 5000 });
+        writeFileSync(path.join(root, "daemon.pid"), String(process.pid));
+      }
+      // Each separate client must perform its own initial probe and spawn decision.
+      const script = `require(process.argv[1]).ensureBrowserGatewayDaemon({homeDir:process.argv[2]})
+        .then(r => console.log(r.pid)).catch(e => {console.error(e); process.exitCode = 1;});`;
+      const clients = await Promise.allSettled(Array.from({ length: 6 }, () =>
+        exec(process.execPath, ["-e", script, clientPath, home], { timeout: 10000 })));
+      const pids = clients.map(result => {
+        if (result.status === "rejected") throw result.reason;
+        return Number(result.value.stdout.trim());
+      });
+      assert.equal(new Set(pids).size, 1);
+      assert.equal(Number(readFileSync(path.join(root, "daemon.pid"), "utf8")), pids[0]);
+      const subscriptions = pids.map(() => subscribeBrowserGatewayEvents({ onEvent() {} }, { homeDir: home }));
+      try { await Promise.all(subscriptions.map(sub => sub.ready)); }
+      finally { subscriptions.forEach(sub => sub.close()); }
+      await requestBrowserGateway({ action: "shutdown" }, { homeDir: home });
+      await waitFor(() => !isPidAlive(pids[0]), "fixture daemon shutdown", 5000);
+    }
+  } finally {
+    await requestBrowserGateway({ action: "shutdown" }, { homeDir: home }).catch(() => {});
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a losing starter and a partial control frame cannot strand daemon ownership", async () => {
+  const home = gatewayFixtureHome("pp-owner-");
+  const owner = testGatewayDaemon(home);
+  const loser = testGatewayDaemon(home);
+  let idle;
+  await owner.start();
+  try {
+    await assert.rejects(loser.start());
+    await loser.stop();
+    assert.equal((await requestBrowserGateway({ action: "ping" }, { homeDir: home })).pid, process.pid);
+    idle = net.connect(browserGatewaySocketPath(home));
+    await require("node:events").once(idle, "connect");
+    idle.write("{");
+    await assert.rejects(requestBrowserGateway({ action: "shutdown", expectedPid: process.pid + 1 }, { homeDir: home }), { code: "GATEWAY_OWNER_CHANGED" });
+    const stopped = owner.stop();
+    let expired = false;
+    const timeout = setTimeout(() => { expired = true; idle.destroy(); }, 1500);
+    try {
+      await stopped;
+      assert.equal(expired, false, "shutdown required the peer's fallback timer");
+    } finally { clearTimeout(timeout); }
+  } finally {
+    idle?.destroy();
+    await owner.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("control EOF rejects subscription readiness and pending RPC", { timeout: 5000 }, async () => {
+  const home = gatewayFixtureHome("pp-eof-");
+  mkdirSync(path.join(home, ".profilepilot", "gateway"), { recursive: true });
+  const server = net.createServer(socket => { socket.on("data", () => socket.end()); });
+  await new Promise(resolve => server.listen(browserGatewaySocketPath(home), resolve));
+  try {
+    const sub = subscribeBrowserGatewayEvents({ onEvent() {} }, { homeDir: home });
+    await assert.rejects(sub.ready, { code: "GATEWAY_UNAVAILABLE" });
+    await assert.rejects(requestBrowserGateway({ action: "ping" }, { homeDir: home }), { code: "GATEWAY_UNAVAILABLE" });
+    const cancelled = subscribeBrowserGatewayEvents({ onEvent() {} }, { homeDir: home });
+    cancelled.close();
+    await assert.rejects(cancelled.ready, { code: "GATEWAY_UNAVAILABLE" });
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a failed Chrome spawn rejects its launch and leaves Gateway available", async () => {
+  const home = gatewayFixtureHome("pp-spawn-");
+  const daemon = testGatewayDaemon(home);
+  const publicPort = await freePort();
+  await daemon.start();
+  try {
+    const launch = {
+      action: "launch-profile", publicPort, profileId: "spawn-fixture", profileName: "Fixture",
+      executable: process.execPath, args: [writeFakeChrome(home)]
+    };
+    await assert.rejects(requestBrowserGateway({ ...launch, cwd: path.join(home, "missing") }, { homeDir: home }),
+      { code: "ENOENT" });
+    const status = await requestBrowserGateway({ action: "status" }, { homeDir: home });
+    assert.ok(!status.state.profiles.some(profile => profile.publicPort === publicPort));
+    const responses = await Promise.all(Array.from({ length: 6 }, () => requestBrowserGateway(launch, { homeDir: home })));
+    assert.equal(responses.filter(response => response.chromePid).length, 1);
+    assert.equal(responses.filter(response => response.alreadyRunning).length, 5);
+    await assert.rejects(requestBrowserGateway({ ...launch, profileId: "other" }, { homeDir: home }),
+      { code: "PROFILE_LEASE_CONFLICT" });
+  } finally {
     await daemon.stop();
     rmSync(home, { recursive: true, force: true });
   }

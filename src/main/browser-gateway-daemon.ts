@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants as fsConstants, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -75,6 +76,8 @@ export class BrowserGatewayDaemon {
   private readonly control: BrowserGatewayControlPlane;
   private readonly gateway: BrowserGatewayServer;
   private readonly controlServer: net.Server;
+  private ownership?: DatabaseSync;
+  private readonly sockets = new Set<Socket>();
   private readonly subscribers = new Set<Socket>();
   private readonly sessionControlQueues = new Map<string, Promise<void>>();
   private readonly focusProfileWindow: (pids: number[], signal?: AbortSignal) => Promise<boolean>;
@@ -84,9 +87,9 @@ export class BrowserGatewayDaemon {
   private readonly driverLifecycle: BrowserGatewayDriverLifecycle;
   private readonly driverReconnectTimers = new Map<string, DriverReconnectTimer>();
   private eventSequence = 0;
-  private shuttingDown = false;
+  private stopping?: Promise<void>;
   private shutdownRequested = false;
-  private electronRegistration: Promise<unknown> = Promise.resolve();
+  private routeRegistration: Promise<unknown> = Promise.resolve();
 
   constructor(
     homeDir = process.env.PROFILEPILOT_GATEWAY_HOME || os.homedir(),
@@ -119,6 +122,7 @@ export class BrowserGatewayDaemon {
     let gatewayRef: BrowserGatewayServer | null = null;
     this.control = new BrowserGatewayControlPlane({
       homeDir,
+      statePath: path.join(this.root, "state.json"),
       onEvent: (event) => {
         gatewayRef?.handleControlEvent(event);
         this.publishControlEvent(event);
@@ -153,38 +157,48 @@ export class BrowserGatewayDaemon {
 
   async start(): Promise<void> {
     this.acquireDaemonLock();
-    if (process.platform !== "win32") rmSync(this.socketPath, { force: true });
-    await new Promise<void>((resolve, reject) => {
-      this.controlServer.once("error", reject);
-      this.controlServer.listen(this.socketPath, () => {
-        this.controlServer.off("error", reject);
-        resolve();
+    try {
+      if (process.platform !== "win32") rmSync(this.socketPath, { force: true });
+      await new Promise<void>((resolve, reject) => {
+        this.controlServer.once("error", reject);
+        this.controlServer.listen(this.socketPath, () => {
+          this.controlServer.off("error", reject);
+          resolve();
+        });
       });
-    });
-    if (process.platform !== "win32") {
-      try {
-        // Owner read/write only; the gateway carries browser-control authority.
-        require("node:fs").chmodSync(this.socketPath, 0o600);
-      } catch {
-        // Best effort on filesystems without chmod semantics.
+      if (process.platform !== "win32") {
+        try {
+          // Owner read/write only; the gateway carries browser-control authority.
+          require("node:fs").chmodSync(this.socketPath, 0o600);
+        } catch {
+          // Best effort on filesystems without chmod semantics.
+        }
       }
+    } catch (error) {
+      this.cleanupFiles();
+      throw error;
     }
-    writeFileSync(this.pidPath, `${process.pid}\n`, { mode: 0o600 });
   }
 
-  async stop(): Promise<void> {
-    if (this.shuttingDown) return;
-    this.shuttingDown = true;
+  stop(): Promise<void> {
+    return this.stopping ??= this.close();
+  }
+
+  private async close(): Promise<void> {
+    this.shutdownRequested = true;
     for (const reconnect of this.driverReconnectTimers.values()) clearTimeout(reconnect.timer);
     this.driverReconnectTimers.clear();
-    for (const subscriber of this.subscribers) subscriber.destroy();
-    this.subscribers.clear();
+    const controlClosed = new Promise<void>(resolve => this.controlServer.close(() => resolve()));
+    for (const socket of this.sockets) socket.destroy();
+    await this.routeRegistration.catch(() => undefined);
     await this.gateway.close().catch(() => undefined);
-    await new Promise<void>((resolve) => this.controlServer.close(() => resolve()));
+    await controlClosed;
     this.cleanupFiles();
   }
 
   private handleControlSocket(socket: Socket): void {
+    this.sockets.add(socket);
+    socket.once("close", () => this.sockets.delete(socket));
     socket.setEncoding("utf8");
     let buffer = "";
     let handled = false;
@@ -263,6 +277,18 @@ export class BrowserGatewayDaemon {
         hard_stop: true
       };
     }
+    if (["launch-profile", "unregister-profile", "attach-electron", "reconnect-electron", "detach-electron",
+      "update-profile-agent-settings"].includes(request.action)) {
+      // Chrome and Electron share the same port catalog. Check and publish each
+      // registration as one operation, including rollback after a failed bind.
+      const operation = this.routeRegistration.catch(() => undefined).then(() => this.dispatchRequest(request));
+      this.routeRegistration = operation;
+      return operation;
+    }
+    return this.dispatchRequest(request);
+  }
+
+  private async dispatchRequest(request: GatewayControlRequest): Promise<GatewayControlResponse> {
     if (this.shutdownRequested && request.action !== "ping" && request.action !== "status" && request.action !== "shutdown") {
       return { ok: false, error_code: "GATEWAY_SHUTTING_DOWN", message: "ProfilePilot Gateway 正在退出" };
     }
@@ -377,31 +403,27 @@ export class BrowserGatewayDaemon {
       });
     }
     if (request.action === "attach-electron" || request.action === "reconnect-electron" || request.action === "detach-electron") {
-      const operation = this.electronRegistration.catch(() => undefined).then(async () => {
-        if (request.action === "detach-electron") {
-          const managed = this.managedProfiles.get(request.publicPort);
-          if (!managed) return { ok: true };
-          if (!managed.electronCdpPort || managed.profileId !== request.profileId) throw new Error("此端口不属于该 Electron 应用。");
-          const profile = this.control.getProfile(request.publicPort);
-          if (profile?.ownerSessionId && profile.sessionStatus === "active") {
-            await this.withSessionControlLock(profile.ownerSessionId, () => this.handleSessionControl({ action: "control", sessionId: profile.ownerSessionId!, command: "stop", allSessions: true }));
-            this.driverLifecycle.sessionStopped(profile, "electron-detached");
-          }
-          this.cancelDriverReconnectForPort(request.publicPort);
-          await this.gateway.unregisterBackend(request.publicPort, true);
-          this.control.unregisterProfile(request.publicPort);
-          this.managedProfiles.delete(request.publicPort); this.persistManagedProfiles();
-          return { ok: true };
+      if (request.action === "detach-electron") {
+        const managed = this.managedProfiles.get(request.publicPort);
+        if (!managed) return { ok: true };
+        if (!managed.electronCdpPort || managed.profileId !== request.profileId) throw new Error("此端口不属于该 Electron 应用。");
+        const profile = this.control.getProfile(request.publicPort);
+        if (profile?.ownerSessionId && profile.sessionStatus === "active") {
+          await this.withSessionControlLock(profile.ownerSessionId, () => this.handleSessionControl({ action: "control", sessionId: profile.ownerSessionId!, command: "stop", allSessions: true }));
+          this.driverLifecycle.sessionStopped(profile, "electron-detached");
         }
-        if (request.action === "reconnect-electron") {
-          const managed = this.managedProfiles.get(request.publicPort);
-          if (!managed?.electronCdpPort) throw new Error("未配置此 Electron Agent 端口。");
-          return this.attachElectron({ ...managed, action: "attach-electron", publicPort: request.publicPort, backendPort: managed.electronCdpPort });
-        }
-        return this.attachElectron(request);
-      });
-      this.electronRegistration = operation;
-      return operation;
+        this.cancelDriverReconnectForPort(request.publicPort);
+        await this.gateway.unregisterBackend(request.publicPort, true);
+        this.control.unregisterProfile(request.publicPort);
+        this.managedProfiles.delete(request.publicPort); this.persistManagedProfiles();
+        return { ok: true };
+      }
+      if (request.action === "reconnect-electron") {
+        const managed = this.managedProfiles.get(request.publicPort);
+        if (!managed?.electronCdpPort) throw new Error("未配置此 Electron Agent 端口。");
+        return this.attachElectron({ ...managed, action: "attach-electron", publicPort: request.publicPort, backendPort: managed.electronCdpPort });
+      }
+      return this.attachElectron(request);
     }
     if (request.action === "launch-profile") {
       if ([...this.managedProfiles.entries()].some(([port, profile]) => profile.electronCdpPort && (port === request.publicPort || profile.electronCdpPort === request.publicPort))) {
@@ -438,7 +460,7 @@ export class BrowserGatewayDaemon {
       if (this.control.getProfile(request.publicPort)) {
         this.control.unregisterProfile(request.publicPort);
       }
-      const transport = ChromePipeTransport.launch({
+      const transport = await ChromePipeTransport.launch({
         executable: validatedExecutable,
         args: request.args,
         env: request.env ? { ...process.env, ...request.env } : process.env,
@@ -633,6 +655,9 @@ export class BrowserGatewayDaemon {
       };
     }
     if (request.action === "shutdown") {
+      if (request.expectedPid !== undefined && request.expectedPid !== process.pid) {
+        return { ok: false, error_code: "GATEWAY_OWNER_CHANGED", message: "Gateway 已由新进程接管" };
+      }
       this.shutdownRequested = true;
       setImmediate(() => void this.stop().finally(() => process.exit(0)));
       return { ok: true };
@@ -1032,23 +1057,34 @@ export class BrowserGatewayDaemon {
   }
 
   private acquireDaemonLock(): void {
+    // Keep this inode stable. SQLite releases the OS writer lock even on a crash.
+    // The directory/PID pair remains visible to pre-upgrade daemons and CLI readers.
+    const ownership = new DatabaseSync(path.join(this.root, "ownership.sqlite"));
+    const marker = path.join(this.lockPath, "sqlite-owner");
     try {
-      mkdirSync(this.lockPath);
+      ownership.exec("BEGIN IMMEDIATE");
+      try {
+        mkdirSync(this.lockPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        // Legacy owners only use the PID file. A marked directory belongs to
+        // this protocol, so the kernel lock is authoritative even after PID reuse.
+        if (!existsSync(marker)) {
+          const pid = readPid(this.pidPath);
+          if (pid && isProcessAlive(pid)) throw new Error(`ProfilePilot Gateway 已运行（PID ${pid}）`);
+          if (!pid && Date.now() - statSync(this.lockPath).mtimeMs < 1000) {
+            throw new Error("ProfilePilot Gateway 正在启动");
+          }
+        }
+        // Adopt the stale directory in place so legacy starters still see a lock.
+      }
+      writeFileSync(marker, "", { mode: 0o600 });
       writeFileSync(this.pidPath, `${process.pid}\n`, { mode: 0o600 });
-      return;
+      this.ownership = ownership;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      ownership.close();
+      throw error;
     }
-    const existingPid = readPid(this.pidPath);
-    if (existingPid && isProcessAlive(existingPid)) {
-      throw new Error(`ProfilePilot Gateway 已运行（PID ${existingPid}）`);
-    }
-    if (!existingPid) {
-      throw new Error("ProfilePilot Gateway 正在启动");
-    }
-    rmSync(this.lockPath, { recursive: true, force: true });
-    mkdirSync(this.lockPath);
-    writeFileSync(this.pidPath, `${process.pid}\n`, { mode: 0o600 });
   }
 
   private loadManagedProfiles(): void {
@@ -1121,9 +1157,16 @@ export class BrowserGatewayDaemon {
   }
 
   private cleanupFiles(): void {
-    if (process.platform !== "win32") rmSync(this.socketPath, { force: true });
-    if (readPid(this.pidPath) === process.pid) rmSync(this.pidPath, { force: true });
-    rmSync(this.lockPath, { recursive: true, force: true });
+    if (!this.ownership) return;
+    try {
+      if (readPid(this.pidPath) === process.pid) {
+        rmSync(this.pidPath, { force: true });
+        rmSync(this.lockPath, { recursive: true, force: true });
+      }
+    } finally {
+      this.ownership.close();
+      this.ownership = undefined;
+    }
   }
 }
 

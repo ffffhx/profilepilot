@@ -102,7 +102,7 @@ export type GatewayControlRequestBody =
   | { action: "status" }
   | { action: "activate-agent-target"; publicPort: number; sessionId?: string }
   | { action: "unregister-profile"; publicPort: number; closeChrome?: boolean }
-  | { action: "shutdown" };
+  | { action: "shutdown"; expectedPid?: number };
 
 export type GatewayControlRequest = GatewayControlRequestBody & {
   authToken?: string;
@@ -230,6 +230,7 @@ export function requestBrowserGateway(
     };
     const timer = setTimeout(() => finish(gatewayClientError("GATEWAY_TIMEOUT", "连接 ProfilePilot Gateway 超时")), timeoutMs);
     socket.setEncoding("utf8");
+    socket.once("close", () => finish(gatewayClientError("GATEWAY_UNAVAILABLE", "Gateway 在响应前关闭了连接")));
     socket.once("error", (error) => finish(gatewayClientError("GATEWAY_UNAVAILABLE", error.message)));
     socket.on("data", (chunk) => {
       buffer += chunk;
@@ -339,7 +340,10 @@ export function subscribeBrowserGatewayEvents(
     readyReject(error);
     notifyDisconnected(error);
   });
-  socket.once("close", () => notifyDisconnected());
+  socket.once("close", () => {
+    readyReject(gatewayClientError("GATEWAY_UNAVAILABLE", "Gateway 订阅连接已关闭"));
+    notifyDisconnected();
+  });
 
   return {
     ready,
@@ -351,12 +355,24 @@ export function subscribeBrowserGatewayEvents(
   };
 }
 
-export async function ensureBrowserGatewayDaemon(options: {
+interface GatewayStartOptions {
   homeDir?: string;
   runtimePath?: string;
   daemonScriptPath?: string;
   timeoutMs?: number;
-} = {}): Promise<GatewayControlResponse> {
+}
+const pendingStarts = new Map<string, Promise<GatewayControlResponse>>();
+
+export function ensureBrowserGatewayDaemon(options: GatewayStartOptions = {}): Promise<GatewayControlResponse> {
+  const key = JSON.stringify([browserGatewayRoot(options.homeDir || os.homedir()), options.runtimePath, options.daemonScriptPath, options.timeoutMs]);
+  const existing = pendingStarts.get(key);
+  if (existing) return existing;
+  const pending = startBrowserGateway(options).finally(() => pendingStarts.delete(key));
+  pendingStarts.set(key, pending);
+  return pending;
+}
+
+async function startBrowserGateway(options: GatewayStartOptions): Promise<GatewayControlResponse> {
   const homeDir = options.homeDir || os.homedir();
   let incompatiblePid: number | null = null;
   try {
@@ -370,7 +386,7 @@ export async function ensureBrowserGatewayDaemon(options: {
         return { ...current, protocolUpgradeDeferred: true };
       }
       incompatiblePid = positivePid(current.pid);
-      await requestBrowserGateway({ action: "shutdown" }, { homeDir, timeoutMs: 1_000 }).catch(() => undefined);
+      await requestBrowserGateway({ action: "shutdown", expectedPid: incompatiblePid ?? undefined }, { homeDir, timeoutMs: 1_000 }).catch(() => undefined);
     }
   } catch {
     // Continue with a fresh daemon.
@@ -391,28 +407,41 @@ export async function ensureBrowserGatewayDaemon(options: {
   mkdirSync(root, { recursive: true });
   const runtimePath = options.runtimePath || process.execPath;
   const daemonScriptPath = options.daemonScriptPath || path.join(__dirname, "browser-gateway-daemon.js");
-  const child = spawn(runtimePath, [daemonScriptPath], {
-    detached: true,
-    windowsHide: true,
-    stdio: "ignore",
-    env: {
-      ...process.env,
-      HOME: homeDir,
-      ELECTRON_RUN_AS_NODE: "1",
-      PROFILEPILOT_GATEWAY_HOME: homeDir
-    }
-  });
-  child.unref();
+  let spawnError: Error | undefined;
+  const launch = () => {
+    const child = spawn(runtimePath, [daemonScriptPath], {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        HOME: homeDir,
+        ELECTRON_RUN_AS_NODE: "1",
+        PROFILEPILOT_GATEWAY_HOME: homeDir
+      }
+    });
+    child.once("error", error => { spawnError = error; });
+    child.unref();
+    return child;
+  };
+  let child = launch();
+  let retryAfter = Date.now() + 250;
   const deadline = Date.now() + (options.timeoutMs || 5_000);
   let lastError: unknown = null;
   while (Date.now() < deadline) {
     await delay(50);
+    if (spawnError) throw spawnError;
     try {
       const current = await requestBrowserGateway({ action: "ping" }, { homeDir, timeoutMs: 500 });
       if (current.shuttingDown !== true && current.protocolVersion === BROWSER_GATEWAY_PROTOCOL_VERSION) return current;
       lastError = gatewayClientError("GATEWAY_SHUTTING_DOWN", "ProfilePilot Gateway 正在退出");
     } catch (error) {
       lastError = error;
+      // A contender can exit while the previous owner is still shutting down.
+      if (Date.now() >= retryAfter && Date.now() < deadline && (child.exitCode !== null || child.signalCode !== null)) {
+        child = launch();
+        retryAfter = Date.now() + 250;
+      }
     }
   }
   throw lastError instanceof Error ? lastError : gatewayClientError("GATEWAY_UNAVAILABLE", "无法启动 ProfilePilot Gateway");

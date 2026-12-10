@@ -53,7 +53,8 @@ function install({app, webContents, root, onError = console.error}) {
     if (!fs.existsSync(target)) continue;
     const directoryEntry = fs.statSync(target).isDirectory();
     watchers.push(fs.watch(target, {recursive: directoryEntry}, (_event, name) => {
-      if (directoryEntry && !name) return;
+      // macOS FSEvents can emit the watched directory's own basename (e.g. "src") as a root metadata event.
+      if (directoryEntry && (!name || (name === entry && !fs.existsSync(path.join(target, name))))) return;
       const file = directoryEntry ? `${entry}/${name || ''}` : entry;
       // Windows reports parent-directory metadata changes alongside file writes.
       // Those events must not turn a renderer save into a backend restart.

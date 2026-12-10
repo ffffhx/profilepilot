@@ -28,11 +28,12 @@ if (process.platform === 'darwin') {
         throw new Error('Xcode Command Line Tools (xcrun swiftc) are required to build native/desktop-mac.swift.');
       }
     })();
-    const args = ['swiftc', '-O', source, '-o'];
+    const options = ['swiftc', '-parse-as-library', '-O'];
+    const args = [...options, source, '-o'];
     const buildId = hash(JSON.stringify({
       format: 'desktop-mac-v1-swift',
       compilerIdentity,
-      options: ['swiftc', '-O'],
+      options,
       sources: inputs([source])
     }));
     const outputDigestPath = destination + '.output.sha256';

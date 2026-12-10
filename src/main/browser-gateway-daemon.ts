@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants as fsConstants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants as fsConstants, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1342,25 +1342,15 @@ function loadOrCreateSecret(filePath: string): string {
   const temporary = `${filePath}.${process.pid}.${Date.now()}.tmp`;
   writeFileSync(temporary, `${secret}\n`, { mode: 0o600 });
   try {
-    renameSync(temporary, filePath);
+    // link publishes complete bytes only if no concurrent starter won first.
+    linkSync(temporary, filePath);
   } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const existing = readFileSync(filePath, "utf8").trim();
+    if (!existing) throw new Error("Gateway 令牌文件为空，请检查本地 Gateway 数据目录。");
+    return existing;
+  } finally {
     rmSync(temporary, { force: true });
-    const reread = (() => {
-      try {
-        return readFileSync(filePath, "utf8").trim();
-      } catch {
-        return "";
-      }
-    })();
-    if (reread) return reread;
-    throw error;
-  }
-  if (process.platform !== "win32") {
-    try {
-      chmodSync(filePath, 0o600);
-    } catch {
-      // Best effort on filesystems without POSIX permissions.
-    }
   }
   return secret;
 }

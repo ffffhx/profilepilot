@@ -1,3 +1,5 @@
+import processOutput from "../../shared/process-output.json";
+import { createHash, randomUUID, X509Certificate } from "node:crypto";
 import fs from "node:fs/promises";
 import { createWriteStream, existsSync } from "node:fs";
 import path from "node:path";
@@ -10,8 +12,12 @@ import plist from "plist";
 import { ZipFile } from "yazl";
 import { z } from "zod";
 import { iphoneBundleId } from "./iphone-usb";
-import { iphoneUdid, type IphoneTools } from "./iphone-tools";
+import { iphoneUdid, parseGoIosJson, type IphoneTools } from "./iphone-tools";
+import { parseProvisioningProfile, isWdaBundle, profileStatus, type ProvisioningProfile } from "./iphone-provisioning";
+import { findXcode, withRenewedProfile } from "./iphone-renew";
+import type { IphoneProfileStatus } from "../../shared/iphones";
 
+type SetupResult = { ready: boolean; profiles?: IphoneProfileStatus[] };
 const exec = promisify(execFile);
 const PY_MOBILE_VERSION = "11.48.0";
 
@@ -39,13 +45,14 @@ export function parseMacCodesignIdentities(output: string): MacCodesignIdentity[
 
 /** Private optional signing environment: Sideloadly repair on Windows, native codesign on macOS. */
 export class IphoneSigning {
-  private preparing?: Promise<{ ready: boolean }>;
+  private preparing?: Promise<SetupResult>;
   private signing = false;
   constructor(
     private tools: IphoneTools,
     private platform: NodeJS.Platform = process.platform,
     private runExec: ExecRunner = exec as unknown as ExecRunner,
-    private profileDirs?: string[]
+    private profileDirs?: string[],
+    private locateXcode = findXcode
   ) {}
 
   private python(): string {
@@ -53,14 +60,14 @@ export class IphoneSigning {
     return path.join(os.homedir(), ".profilepilot", "iphone-signing", `pmd-${PY_MOBILE_VERSION}`, this.platform === "win32" ? "Scripts/python.exe" : "bin/python");
   }
 
-  setup(): Promise<{ ready: boolean }> {
+  setup(): Promise<SetupResult> {
     if (!this.preparing) this.preparing = this.prepare().finally(() => { this.preparing = undefined; });
     return this.preparing;
   }
 
-  private async findMacIdentity(): Promise<MacCodesignIdentity> {
+  private async findMacIdentity(allowed?: string[]): Promise<MacCodesignIdentity> {
     const { stdout } = await this.runExec("security", ["find-identity", "-v", "-p", "codesigning"], { timeout: 10000 });
-    const identities = parseMacCodesignIdentities(stdout);
+    const identities = parseMacCodesignIdentities(stdout).filter(identity => !allowed?.length || allowed.includes(identity.hash));
     const dev = identities.find(item => /Apple Development|iPhone Developer/i.test(item.name)) || identities[0];
     if (!dev) {
       throw new Error("未在 macOS 钥匙串中找到可用的 Apple Development 签名证书。请先在 Xcode → Settings → Accounts 中登录 Apple ID 并生成开发证书。");
@@ -68,74 +75,154 @@ export class IphoneSigning {
     return dev;
   }
 
-  private async findMacProvisioningProfile(udid: string, requestedBundleId?: string): Promise<{ file: string; bundleId: string; expiresAt: string; entitlements: Record<string, unknown> }> {
+  private async uniqueDevelopmentTeam(): Promise<string | undefined> {
+    const identities = await this.runExec("security", ["find-identity", "-v", "-p", "codesigning"], { timeout: 10000, maxBuffer: processOutput.maxBuffer });
+    const valid = new Set(parseMacCodesignIdentities(identities.stdout).map(identity => identity.hash));
+    const { stdout } = await this.runExec("security", ["find-certificate", "-a", "-p", "-c", "Apple Development"], { timeout: 10000, maxBuffer: processOutput.maxBuffer });
+    const teams = new Set<string>();
+    for (const pem of stdout.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) || []) {
+      const cert = new X509Certificate(pem);
+      const team = /^OU=([A-Z0-9]{10})$/m.exec(cert.subject)?.[1];
+      if (team && valid.has(cert.fingerprint.replaceAll(":", ""))) teams.add(team);
+    }
+    return teams.size === 1 ? [...teams][0] : undefined;
+  }
+
+  private async decodeProfile(file: string) {
+    const { stdout } = await this.runExec("security", ["cms", "-D", "-i", file], { timeout: 10000, maxBuffer: processOutput.maxBuffer });
+    return parseProvisioningProfile(stdout, file);
+  }
+
+  private async localProfiles(): Promise<ProvisioningProfile[]> {
     const dirs = this.profileDirs || [
       path.join(os.homedir(), "Library/Developer/Xcode/UserData/Provisioning Profiles"),
       path.join(os.homedir(), "Library/MobileDevice/Provisioning Profiles"),
       path.join(this.tools.directory, "profiles")
     ];
-    const candidates: Array<{ file: string; bundleId: string; expiresAt: Date; entitlements: Record<string, unknown>; wildcard: boolean }> = [];
+    const profiles: ProvisioningProfile[] = [];
     for (const dir of dirs) {
-      const entries = await fs.readdir(dir).catch(() => [] as string[]);
-      for (const entry of entries) {
-        if (!entry.endsWith(".mobileprovision") && !entry.endsWith(".provisionprofile")) continue;
-        const full = path.join(dir, entry);
-        try {
-          const { stdout } = await this.runExec("security", ["cms", "-D", "-i", full], { timeout: 10000, maxBuffer: 4 * 1024 * 1024 });
-          const parsed = plist.parse(stdout) as Record<string, any>;
-          const expiration = parsed.ExpirationDate instanceof Date ? parsed.ExpirationDate : new Date(String(parsed.ExpirationDate || ""));
-          if (Number.isNaN(expiration.getTime()) || expiration.getTime() <= Date.now()) continue;
-          const provisioned = Array.isArray(parsed.ProvisionedDevices) ? parsed.ProvisionedDevices.map(String) : [];
-          if (!parsed.ProvisionsAllDevices && !provisioned.includes(udid)) continue;
-          const entitlements = (parsed.Entitlements && typeof parsed.Entitlements === "object") ? { ...parsed.Entitlements } as Record<string, unknown> : {};
-          const appId = String(entitlements["application-identifier"] || "");
-          const dot = appId.indexOf(".");
-          if (dot <= 0) continue;
-          const teamPrefix = appId.slice(0, dot);
-          const pattern = appId.slice(dot + 1);
-          const wildcard = pattern === "*" || pattern.endsWith(".*");
-          let resolvedBundleId = requestedBundleId || "";
-          if (wildcard) {
-            const prefix = pattern === "*" ? "" : pattern.slice(0, -1);
-            if (!resolvedBundleId) {
-              resolvedBundleId = prefix ? `${prefix}WebDriverAgentRunner` : `io.github.profilepilot.wda.${teamPrefix.toLowerCase()}`;
-            } else if (prefix && !resolvedBundleId.startsWith(prefix)) {
-              continue;
-            }
-          } else {
-            if (resolvedBundleId && resolvedBundleId !== pattern) continue;
-            resolvedBundleId = pattern;
-          }
-          iphoneBundleId.parse(resolvedBundleId);
-          entitlements["application-identifier"] = `${teamPrefix}.${resolvedBundleId}`;
-          candidates.push({ file: full, bundleId: resolvedBundleId, expiresAt: expiration, entitlements, wildcard });
-        } catch {
-          /* Ignore unreadable or unrelated profile files. */
-        }
+      for (const entry of await fs.readdir(dir).catch(() => [] as string[])) {
+        if (!/\.(mobileprovision|provisionprofile)$/.test(entry)) continue;
+        try { profiles.push(await this.decodeProfile(path.join(dir, entry))); }
+        catch { /* Skip unreadable CMS and non-development profiles. */ }
       }
     }
-    candidates.sort((a, b) => {
-      if (a.wildcard !== b.wildcard) return a.wildcard ? 1 : -1;
-      const wdaA = /webdriveragent|wda/i.test(a.bundleId) ? 0 : 1;
-      const wdaB = /webdriveragent|wda/i.test(b.bundleId) ? 0 : 1;
-      if (wdaA !== wdaB) return wdaA - wdaB;
-      return b.expiresAt.getTime() - a.expiresAt.getTime();
-    });
-    const best = candidates[0];
-    if (!best) {
-      throw new Error("未找到包含此 iPhone UDID 且未过期的 iOS 开发描述文件（.mobileprovision）。请先在 Xcode 中连接此 iPhone 创建任意空项目自动生成描述文件，然后重试。");
-    }
-    return { file: best.file, bundleId: best.bundleId, expiresAt: best.expiresAt.toISOString(), entitlements: best.entitlements };
+    return profiles.sort((a, b) => b.expiresAt.localeCompare(a.expiresAt));
   }
 
-  private async prepare(): Promise<{ ready: boolean }> {
+  async profileStatuses(udid?: string, bundleId?: string, local?: ProvisioningProfile[]): Promise<IphoneProfileStatus[]> {
+    const statuses = new Map<string, IphoneProfileStatus>();
+    const add = (device: string, bundle: string, expiry: string, source: IphoneProfileStatus["source"]) => {
+      if ((udid && device !== udid) || (bundleId && bundleId !== bundle) || !iphoneUdid.safeParse(device).success || !iphoneBundleId.safeParse(bundle).success) return;
+      const key = device + "/" + bundle;
+      if (!statuses.has(key)) statuses.set(key, profileStatus(device, bundle, expiry, source, this.platform));
+    };
+    if (this.platform === "win32" && existsSync(this.python())) {
+      const devices = udid ? [udid] : (await this.tools.devices().catch(() => [])).filter(device => !device.error).map(device => device.udid);
+      const results = await Promise.all(devices.map(async device => {
+        try {
+          const script = await fs.readFile(path.resolve(__dirname, "../../../public/iphone/sideloadly_identity.py"), "utf8");
+          const { stdout } = await this.runExec(this.python(), ["-c", script, "--profile-status", device, bundleId || ""], { timeout: 8000, windowsHide: true, maxBuffer: processOutput.maxBuffer });
+          return z.array(z.object({ udid: z.literal(device), bundleId: iphoneBundleId, expiresAt: z.string().datetime({ offset: true }) })).parse(JSON.parse(stdout));
+        } catch { return []; } // An unavailable phone can still have a local installation receipt.
+      }));
+      for (const record of results.flat()) add(record.udid, record.bundleId, record.expiresAt, "device-profile");
+    }
+    const dir = path.join(this.tools.directory, "wda-installs");
+    for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
+      if (!name.endsWith(".json")) continue;
+      try {
+        const receipt = z.object({ udid: iphoneUdid, bundleId: iphoneBundleId, expiresAt: z.string().datetime({ offset: true }) })
+          .parse(JSON.parse(await fs.readFile(path.join(dir, name), "utf8")));
+        add(receipt.udid, receipt.bundleId, receipt.expiresAt, "last-install");
+      } catch { /* Ignore incomplete or obsolete receipts. */ }
+    }
+    if (this.platform === "darwin") {
+      for (const profile of local || await this.localProfiles()) {
+        if (bundleId ? profile.pattern !== bundleId : !isWdaBundle(profile.pattern)) continue;
+        for (const device of profile.devices) add(device, profile.pattern, profile.expiresAt, "local-profile");
+      }
+    }
+    return [...statuses.values()];
+  }
+
+  private async saveInstallReceipt(udid: string, bundleId: string, expiresAt: string): Promise<string> {
+    // Installation has completed; a local cache failure must not suggest replaying it.
+    try { await this.recordInstall(udid, bundleId, expiresAt); return ""; }
+    catch { return " 本机未能保存此次安装的到期记录。"; }
+  }
+
+  private async recordInstall(udid: string, bundleId: string, expiresAt: string) {
+    const directory = path.join(this.tools.directory, "wda-installs");
+    await fs.mkdir(directory, { recursive: true });
+    const target = path.join(directory, createHash("sha256").update(udid + "/" + bundleId).digest("hex") + ".json");
+    const temporary = target + "." + randomUUID() + ".tmp";
+    try {
+      await fs.writeFile(temporary, JSON.stringify({ udid, bundleId, expiresAt }), { mode: 0o600 });
+      await fs.rename(temporary, target);
+    } finally { await fs.rm(temporary, { force: true }); }
+  }
+
+  private async signingProfile(udid: string, bundleId?: string) {
+    const profiles = (await this.localProfiles()).filter(p => p.devices.includes(udid));
+    const exact = profiles.find(p => bundleId ? p.pattern === bundleId : isWdaBundle(p.pattern) && !p.pattern.includes("*"));
+    const wildcard = profiles.find(p => p.pattern.endsWith("*") && (!bundleId || bundleId.startsWith(p.pattern.slice(0, -1))) && Date.parse(p.expiresAt) > Date.now());
+    const profile = exact && Date.parse(exact.expiresAt) > Date.now() ? exact : wildcard || exact;
+    if (!profile) throw new Error("找不到此 iPhone 的 WDA 开发描述文件。请检查 Xcode 的 Personal Team 和设备注册，或运行 renew-wda。");
+    const bundle = bundleId || (profile.pattern === "*" ? `io.github.profilepilot.wda.${profile.team.toLowerCase()}` : profile.pattern.replace(/\*$/, "WebDriverAgentRunner"));
+    const status = profileStatus(udid, bundle, profile.expiresAt, "local-profile", this.platform);
+    if (status.state === "expired") throw new Error(status.warning);
+    return { profile, bundle: iphoneBundleId.parse(bundle) };
+  }
+
+  async renew(udid: string, requested?: string) {
+    iphoneUdid.parse(udid);
+    if (requested) iphoneBundleId.parse(requested);
+    if (this.platform !== "darwin") throw new Error("renew-wda 需要 macOS 和完整 Xcode；Windows 请用 Sideloadly 刷新后运行 sign-sideloadly。");
+    if (this.signing) throw new Error("已有 iPhone 签名任务正在运行。");
+    this.signing = true;
+    try {
+      const developer = await this.locateXcode();
+      if (!developer) throw new Error("请安装完整 Xcode、选择 DEVELOPER_DIR 并在 Settings → Accounts 登录 Personal Team。");
+      const apps = z.array(z.object({ CFBundleIdentifier: z.string(), CFBundleExecutable: z.string().optional(), CFBundleName: z.string().optional() }))
+        .parse(parseGoIosJson(await this.tools.run(["apps", "--all", `--udid=${udid}`])));
+      const installed = apps.filter(app => /WebDriverAgentRunner/i.test([app.CFBundleExecutable, app.CFBundleName, app.CFBundleIdentifier].join(" ")) || isWdaBundle(app.CFBundleIdentifier));
+      if (requested && apps.some(app => app.CFBundleIdentifier === requested) && !installed.some(app => app.CFBundleIdentifier === requested))
+        throw new Error("所选 bundle ID 属于其他已安装应用。请指定 WDA 的 bundle ID。");
+      if (requested && installed.length && !installed.some(app => app.CFBundleIdentifier === requested))
+        throw new Error("指定的 bundle ID 与已安装的 WDA 不匹配。请使用原 WDA 的 bundle ID。");
+      const profiles = (await this.localProfiles()).filter(p => p.devices.includes(udid));
+      const bundles = new Set(installed.length ? installed.map(app => app.CFBundleIdentifier) : profiles.map(p => p.pattern).filter(id => isWdaBundle(id) && !id.includes("*")));
+      if (!requested && bundles.size > 1) throw new Error("发现多个 WDA，请用 --bundle-id 指定原应用。");
+      const selected = requested || [...bundles][0];
+      if (selected) iphoneBundleId.parse(selected);
+      const embeddedTeam = selected && /^com\.profilepilot\.wda\.t([a-z0-9]{10})$/i.exec(selected)?.[1].toUpperCase();
+      const teams = new Set(profiles.filter(p => selected ? p.pattern === selected : true).map(p => p.team));
+      const team = embeddedTeam || (teams.size === 1 ? [...teams][0] : teams.size === 0 ? await this.uniqueDevelopmentTeam() : undefined);
+      if (!team || (teams.size && !teams.has(team))) throw new Error("无法唯一确定原 WDA 的 Personal Team；请在 Xcode 登录并用 --bundle-id 指定原 com.profilepilot.wda.t<team>。");
+      const bundle = iphoneBundleId.parse(selected || `com.profilepilot.wda.t${team.toLowerCase()}`);
+      const previous = (await this.profileStatuses(udid, bundle, profiles))[0];
+      return await withRenewedProfile(developer, team, bundle, udid, this.runExec, async file => {
+        const fresh = await this.decodeProfile(file);
+        if (fresh.team !== team || fresh.pattern !== bundle || !fresh.devices.includes(udid)) throw new Error("Xcode 返回的描述文件与原设备、团队或 bundle ID 不匹配。");
+        const status = profileStatus(udid, bundle, fresh.expiresAt, "local-profile", this.platform);
+        if (status.state !== "valid") throw new Error(`Xcode 返回的描述文件到期时间为 ${fresh.expiresAt}，未获得至少 48 小时的有效期。请检查 Xcode 账户后重试。`);
+        if (previous && Date.parse(fresh.expiresAt) <= Date.parse(previous.expiresAt))
+          throw new Error(`Xcode 复用了到期时间为 ${fresh.expiresAt} 的描述文件，有效期尚未延长。请核对 Personal Team 的自动签名状态。`);
+        return this.repairMac(udid, bundle, fresh);
+      });
+    } finally { this.signing = false; }
+  }
+
+  private async prepare(): Promise<SetupResult> {
     if (this.platform === "darwin") {
       await fs.mkdir(this.tools.directory, { recursive: true });
       await this.findMacIdentity();
       await this.runExec("codesign", ["--help"], { timeout: 5000 }).catch(async () => {
         await this.runExec("xcrun", ["--find", "codesign"], { timeout: 5000 });
       });
-      return { ready: true };
+      const profiles = await this.profileStatuses();
+      return profiles.length ? { ready: true, profiles } : { ready: true };
     }
     if (this.platform !== "win32") throw new Error("本地自动签名当前支持 Windows（Sideloadly）和 macOS（本机开发者证书）。");
     await fs.mkdir(this.tools.directory, { recursive: true });
@@ -155,7 +242,7 @@ export class IphoneSigning {
       for (const [command, prefix] of candidates) {
         try {
           await this.runExec(command, [...prefix, "-c", "import sys; assert sys.version_info >= (3,11)"], { windowsHide: true, timeout: 10000 });
-          await this.runExec(command, [...prefix, "-m", "venv", path.dirname(path.dirname(this.python()))], { windowsHide: true, timeout: 90000, maxBuffer: 1024 * 1024 }); created = true; break;
+          await this.runExec(command, [...prefix, "-m", "venv", path.dirname(path.dirname(this.python()))], { windowsHide: true, timeout: 90000, maxBuffer: processOutput.maxBuffer }); created = true; break;
         } catch { /* The GUI app may not inherit the shell's Python PATH. */ }
       }
       if (!created) throw new Error("签名准备需要 Python 3.11 或更新版本，请先安装 Python 后重试。USB 连接本身不依赖 Python。");
@@ -164,17 +251,21 @@ export class IphoneSigning {
     try {
       await check();
     } catch {
-      try { await this.runExec(this.python(), ["-m", "pip", "install", "--disable-pip-version-check", `pymobiledevice3==${PY_MOBILE_VERSION}`], { windowsHide: true, timeout: 240000, maxBuffer: 2 * 1024 * 1024 }); await check(); }
+      try { await this.runExec(this.python(), ["-m", "pip", "install", "--disable-pip-version-check", `pymobiledevice3==${PY_MOBILE_VERSION}`], { windowsHide: true, timeout: 240000, maxBuffer: processOutput.maxBuffer }); await check(); }
       catch { throw new Error("签名工具下载失败，请检查 Python 版本及网络后重试。"); }
     }
-    return { ready: true };
+    const profiles = await this.profileStatuses();
+    return profiles.length ? { ready: true, profiles } : { ready: true };
   }
 
-  private async repairMac(udid: string, bundleId?: string): Promise<{ bundleId: string; expiresAt: string; nextStep: string }> {
+  private async repairMac(udid: string, bundleId?: string, renewed?: ProvisioningProfile): Promise<{ bundleId: string; expiresAt: string; nextStep: string }> {
     const device = (await this.tools.devices()).find(item => item.udid === udid);
     if (!device || device.error) throw new Error(device?.error || "请连接所选 iPhone 后再签名。");
-    const identity = await this.findMacIdentity();
-    const profile = await this.findMacProvisioningProfile(udid, bundleId);
+    const selection = renewed && bundleId ? { profile: renewed, bundle: bundleId } : await this.signingProfile(udid, bundleId);
+    const profile = { ...selection.profile, bundleId: selection.bundle, entitlements: {
+      ...selection.profile.entitlements, "application-identifier": selection.profile.prefix + "." + selection.bundle
+    } };
+    const identity = await this.findMacIdentity(profile.identities);
     const artifact = await this.tools.prepareWda();
     const temporary = await fs.mkdtemp(path.join(this.tools.directory, "mac-signing-"));
     await fs.chmod(temporary, 0o700);
@@ -210,10 +301,11 @@ export class IphoneSigning {
       const signedIpa = path.join(temporary, "signed.ipa");
       await this.zipPayloadApp(appDir, signedIpa, modes);
       await this.tools.installSigned(udid, signedIpa);
+      const saved = await this.saveInstallReceipt(udid, profile.bundleId, profile.expiresAt);
       return {
         bundleId: profile.bundleId,
         expiresAt: profile.expiresAt,
-        nextStep: "已使用 macOS 本机开发者证书签名并安装 WebDriverAgent。请保持手机解锁，启动 USB 连接。"
+        nextStep: "已使用 macOS 本机开发者证书签名并安装 WebDriverAgent。请保持手机解锁，启动 USB 连接。" + saved
       };
     } finally {
       await fs.rm(temporary, { recursive: true, force: true }).catch(() => {});
@@ -291,7 +383,8 @@ export class IphoneSigning {
       const signed = path.join(temporary, "signed.ipa");
       await this.tools.run(["sign", "app", `--udid=${udid}`, `--path=${artifact.ipa}`, `--p12file=${path.join(temporary, "identity.p12")}`, `--profile=${path.join(temporary, "profile.mobileprovision")}`, `--bundleid=${result.bundleId}`, `--output=${signed}`], 120000);
       await this.tools.installSigned(udid, signed);
-      return { ...result, nextStep: "控制组件及内部测试包已重新签名并安装。请保持手机解锁，启动 USB 连接。" };
+      const saved = await this.saveInstallReceipt(udid, result.bundleId, result.expiresAt);
+      return { ...result, nextStep: "控制组件及内部测试包已重新签名并安装。请保持手机解锁，启动 USB 连接。" + saved };
     } finally {
       if (temporary) {
         for (const name of ["identity.p12", "profile.mobileprovision", "signed.ipa"]) await fs.unlink(path.join(temporary, name)).catch(() => {});

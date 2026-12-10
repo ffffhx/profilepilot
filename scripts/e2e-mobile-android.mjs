@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -35,7 +36,7 @@ await writeFile(path.join(output, 'android-instrumentation.log'), logs);
 assert.match(logs, /OK \(8 tests\)/, logs);
 for (const name of ['home', 'wifi', 'connected', 'disconnected', 'auto-connected']) {
   const result = await promisify(execFile)(adb, ['-s', serial, 'exec-out', 'run-as', 'io.github.profilepilot.phone.debug', 'cat',
-    `files/mobile-verification/android-${name}.png`], { windowsHide: true, encoding: 'buffer', maxBuffer: 12 * 1024 * 1024 });
+    `files/mobile-verification/android-${name}.png`], { windowsHide: true, encoding: 'buffer', maxBuffer: processOutput.maxBuffer });
   assert.equal(result.stdout[0], 137, `Screenshot unavailable: ${name}`);
   await writeFile(path.join(output, `android-${name}.png`), result.stdout);
 }

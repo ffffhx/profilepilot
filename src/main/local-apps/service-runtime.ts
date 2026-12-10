@@ -1,3 +1,4 @@
+import processOutput from "../../shared/process-output.json";
 ﻿import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -86,7 +87,7 @@ let posixProcesses: { expires: number; value: Promise<WindowsProcessInfo[]> } | 
 export function invalidateProcessRuntime(): void { posixProcesses = undefined; invalidateWindowsSystemSnapshot(); }
 function readPosixProcesses(): Promise<WindowsProcessInfo[]> {
   if (posixProcesses && posixProcesses.expires > Date.now()) return posixProcesses.value;
-  const value = execute("ps", ["-axo", "pid=,ppid=,lstart=,command="], { timeout: 4000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } }).then(({ stdout }) => stdout.split("\n").flatMap(line => {
+  const value = execute("ps", ["-axo", "pid=,ppid=,lstart=,command="], { timeout: 4000, maxBuffer: processOutput.maxBuffer, env: { ...process.env, LC_ALL: "C" } }).then(({ stdout }) => stdout.split("\n").flatMap(line => {
     const match = line.match(/^\s*(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/);
     if (!match) return [];
     const started = Date.parse(match[3]);
@@ -108,7 +109,7 @@ export async function processRuntime(config: LocalAppConfig, options: { windowsS
     const tcp: WindowsSystemSnapshot["tcp"] = [];
     for (const port of ports) {
       try {
-        const { stdout } = await execute("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], { timeout: 4000 });
+        const { stdout } = await execute("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fp"], { timeout: 4000, maxBuffer: processOutput.maxBuffer });
         for (const line of stdout.split("\n")) if (/^p\d+$/.test(line)) tcp.push({ pid: Number(line.slice(1)), state: "Listen", localPort: port, localAddress: "", remotePort: 0, remoteAddress: "" });
       } catch (error) { if ((error as { code?: number }).code !== 1) return unknown("系统端口信息暂时无法读取，请稍后检查应用状态。"); }
     }

@@ -86,6 +86,16 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(cert, self.cert)
         self.assertTrue(self.closed)
 
+    def test_read_only_status_reports_expired_custom_wda_without_key(self):
+        (self.root / "Sideloadly" / "key.pem").unlink()
+        self.profile["ExpirationDate"] = datetime(2024, 1, 1)
+        self.profile["Entitlements"]["application-identifier"] = "TESTTEAM.com.profilepilot.wda.ttestteam"
+        self.assertEqual(asyncio.run(helper.profile_status(UDID)), [{
+            "udid": UDID, "bundleId": "com.profilepilot.wda.ttestteam", "expiresAt": "2024-01-01T00:00:00+00:00"
+        }])
+        self.assertTrue(self.closed)
+        self.assertEqual(list(self.output.iterdir()), [])
+
     def test_other_device_is_rejected(self):
         self.profile["ProvisionedDevices"] = ["different-device"]
         with self.assertRaisesRegex(ValueError, "profile_missing"):

@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Windows/macOS real Chrome acceptance. Uses a disposable registered Gateway
 // Profile only to load/pair the extension; releases it before native control.
 // Current TS source is used for every native module; shared dist is read-only.
@@ -29,7 +30,7 @@ const downloads = [];
 const ownedDownloads = new Map(), limitations = [];
 const cli = async args => {
   try {
-    const { stdout } = await promisify(execFile)(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
+    const { stdout } = await promisify(execFile)(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer });
     return parseCliResult(stdout);
   } catch (error) { throw new Error(String(error.stderr || error.stdout || error.message).replace(/PP1\.[\w-]+/g, '[pairing]')); }
 };

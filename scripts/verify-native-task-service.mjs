@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Real TaskService + NativeBrowser + shipped Chrome extension. Only the model
 // worker is controlled, so this proves tool execution, not model intelligence.
 import assert from 'node:assert/strict';
@@ -72,7 +73,7 @@ const wrapper = path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs')
 const bootstrapCli = async args => {
   try {
     const { stdout } = await promisify(execFile)(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer
     });
     return parseCliResult(stdout);
   } catch (error) { throw new Error(String(error.stderr || error.stdout || error.message).replace(/PP1\.[\w-]+/g, '[pairing code]')); }

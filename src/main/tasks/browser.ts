@@ -1,3 +1,4 @@
+import processOutput from "../../shared/process-output.json";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, rmSync } from "node:fs";
@@ -109,7 +110,7 @@ export class WrapperBrowser implements BrowserAdapter {
         // TaskService observes after the complete logical action. In particular,
         // Windows scroll/paint preparation must not consume the click's refs.
         "--session", task.sessionId, "--cdp", String(task.port), "--json", "--no-observe", ...args],
-      { env, windowsHide: true, timeout: 45000, maxBuffer: 6 * 1024 * 1024, encoding: "utf8" },
+      { env, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer, encoding: "utf8" },
       (error, stdout, stderr) => {
         if (error) {
           // A benign control-return notice is written to stderr. It must not

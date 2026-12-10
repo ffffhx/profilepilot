@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, existsSync, copyFileSync, writeFileSync, readFileSync, chmodSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -26,7 +27,7 @@ if (!existsSync(source)) {
 }
 const head = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8', windowsHide: true });
 if (head.status !== 0 || head.stdout.trim() !== revision) throw new Error('GPUI backend source revision mismatch.');
-const changes = spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: source, encoding: 'utf8', windowsHide: true });
+const changes = spawnSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: source, maxBuffer: processOutput.maxBuffer, encoding: 'utf8', windowsHide: true });
 if (changes.status !== 0 || changes.stdout.trim()) throw new Error('GPUI backend source has local changes; preserve them before rebuilding from the pinned revision.');
 run(cargo, ['+1.96.0', 'build', '--release', '--locked', '-p', 'gpui-mcp-server', ...(process.argv.includes('--demo') ? ['-p', 'gpui-mcp-demo'] : [])], source);
 mkdirSync(output, { recursive: true });

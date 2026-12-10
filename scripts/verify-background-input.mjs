@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
@@ -27,7 +28,7 @@ const prefix = [path.resolve('dist/main/profilepilot-cli.cjs'), 'browser', '--se
 const samples = [];
 async function command(...args) {
   const started = performance.now();
-  const { stdout } = await promisify(execFile)(process.execPath, [...prefix, ...args, '--json'], { env, windowsHide: true, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const { stdout } = await promisify(execFile)(process.execPath, [...prefix, ...args, '--json'], { env, windowsHide: true, timeout: 30000, maxBuffer: processOutput.maxBuffer });
   const result = JSON.parse(stdout);
   assert.notEqual(result.ok, false); assert.notEqual(result.success, false);
   if (args[0] === 'mouse') samples.push({ command: args.join(' '), ms: Math.round(performance.now() - started) });

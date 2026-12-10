@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Exercise the real renderer and registration service through the guarded ppilot Gateway.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -20,7 +21,7 @@ const gateway = new LocalAppGateway(), service = new LocalAppsService(path.join(
 const session = `phone-registration-${process.pid}`;
 let id;
 const cli = async (...args) => {
-  const result = await run(process.execPath, [path.join(root, 'dist/main/profilepilot-cli.cjs'), 'browser', '--session', session, '--cdp', String(agentPort), ...args], { cwd: root, windowsHide: true, timeout: 40000, maxBuffer: 1024 * 1024 });
+  const result = await run(process.execPath, [path.join(root, 'dist/main/profilepilot-cli.cjs'), 'browser', '--session', session, '--cdp', String(agentPort), ...args], { cwd: root, windowsHide: true, timeout: 40000, maxBuffer: processOutput.maxBuffer });
   return result.stdout.trim();
 };
 const evaluate = async expression => {

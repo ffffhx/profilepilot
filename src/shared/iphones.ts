@@ -3,5 +3,10 @@ export interface IphoneToolsStatus { platform: string; installed: boolean; versi
 export interface IphoneWdaArtifact { version: string; ipa: string; app: string; sourceSha256: string; requiresSigning: true; }
 export interface IphoneUsbStatus {
   udid: string; name: string; bundleId: string; phase: "checking" | "tunnel" | "image" | "runner" | "ready" | "error" | "stopped";
+  profiles?: IphoneProfileStatus[];
   message: string; endpoint?: string; deviceId?: string;
+}
+export interface IphoneProfileStatus {
+  udid: string; bundleId: string; expiresAt: string; state: "expired" | "expiring" | "valid";
+  source: "local-profile" | "last-install" | "device-profile"; warning?: string;
 }

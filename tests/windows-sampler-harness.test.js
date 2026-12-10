@@ -107,7 +107,7 @@ test('frozen legacy baseline really calls PowerShell process/RM and dual-family 
   const metadata = JSON.parse(await fs.readFile(path.join(__dirname, '../scripts/e2e/windows-sampler-legacy-platform.json'), 'utf8'));
   assert.equal(createHash('sha256').update(source).digest('hex'), metadata.sha256);
   const file = 'C:\\owned\\nonce.txt';
-  const legacy = loadLegacySampler(source, segments, { execute: async (binary, args) => {
+  const legacy = loadLegacySampler(source, segments, { process: { platform: 'win32', env: {} }, execute: async (binary, args) => {
     if (/WindowsSampler/i.test(binary)) { candidateCalls++; throw Error('Candidate forbidden'); }
     if (path.basename(binary).toLowerCase() === 'netstat') {
       const family = args.at(-1); calls.push('netstat.' + family);

@@ -52,7 +52,7 @@ export function openIphoneAdd(onAdded: (device: PhoneDevice) => void): void {
     if (polling || !dialog.isConnected) return; polling = true;
     try {
       const jobs = await window.phones.iphoneUsbStatus(), job = jobs.find(item => item.udid === (requested || devices.value));
-      dialog.querySelector<HTMLElement>("[data-usb-status]")!.textContent = job?.message || "";
+      dialog.querySelector<HTMLElement>("[data-usb-status]")!.textContent = [job?.message, ...(job?.profiles || []).map(p => p.warning)].filter(Boolean).join("\n");
       if (job?.phase === "ready" && job.deviceId && requested === job.udid) {
         const device = (await window.phones.snapshot()).devices.find(item => item.id === job.deviceId);
         if (device && dialog.isConnected) { requested = undefined; onAdded(device); dialog.close(); }
@@ -74,7 +74,11 @@ export function openIphoneAdd(onAdded: (device: PhoneDevice) => void): void {
         case "show": await window.phones.iphoneShowArtifact(); break;
         case "devmode": progress.textContent = (await window.phones.iphoneRevealDeveloperMode(devices.value)).nextStep; return;
         case "install": { const ipa = await window.phones.iphoneSelectFile("ipa"); if (ipa) { progress.textContent = (await window.phones.iphoneInstallSigned(devices.value, ipa)).nextStep; return; } break; }
-        case "signing-setup": await window.phones.iphoneSigningSetup(); progress.textContent = "签名环境已就绪。现在可点击签名并安装控制组件。"; return;
+        case "signing-setup": {
+          const result = await window.phones.iphoneSigningSetup();
+          progress.textContent = ["签名环境已就绪。", ...(result.profiles || []).map(p => p.warning)].filter(Boolean).join("\n");
+          return;
+        }
         case "sign": { const result = await window.phones.iphoneSignSideloadly(devices.value, bundle()); dialog.querySelector<HTMLInputElement>("[data-bundle]")!.value = result.bundleId; progress.textContent = `${result.nextStep} 签名有效期至 ${new Date(result.expiresAt).toLocaleString()}。`; return; }
         case "connect": await window.phones.iphoneUsbStart({ udid: devices.value, bundleId: bundle() }); requested = devices.value; await poll(); break;
         case "cancel": requested = undefined; await window.phones.iphoneUsbStop(devices.value); await poll(); break;

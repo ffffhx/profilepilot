@@ -28,7 +28,7 @@ export const phoneGroupFlags: Record<string, Record<string, string[]>> = {
   internet: { status: [], configure: [...jsonFlags], pair: ["--output"], forget: ["--device"], "install-status": ["--device", "--job"] },
   camera: { probe: ["--device"], sources: [], start: [...jsonFlags], status: [...jsonFlags], apps: [...jsonFlags], launch: [...jsonFlags], tap: [...jsonFlags], key: [...jsonFlags], stop: [...jsonFlags], preview: [...jsonFlags, "--output"], frame: [...jsonFlags, "--file"] },
   follow: { runtime: [], setup: [], status: [], load: [], save: ["--config"], start: ["--device", "--mode", "--backend", "--config", "--recover-transport"], stop: ["--run-id"], analyze: [...jsonFlags], "camera-sample": ["--device", "--x", "--y", "--output", "--steps-file"] },
-  iphone: { setup: [], doctor: [], devices: [], "prepare-wda": [], "signing-setup": [], "usb-status": [], "usb-start": ["--udid", "--bundle-id", "--name"], "usb-stop": ["--udid"], "devmode-reveal": ["--udid"], "sign-sideloadly": ["--udid", "--bundle-id"], "install-signed": ["--udid", "--ipa"], add: ["--endpoint", "--name"], remove: ["--device"] }
+  iphone: { setup: [], doctor: [], devices: [], "prepare-wda": [], "signing-setup": [], "renew-wda": ["--udid", "--bundle-id"], "usb-status": [], "usb-start": ["--udid", "--bundle-id", "--name"], "usb-stop": ["--udid"], "devmode-reveal": ["--udid"], "sign-sideloadly": ["--udid", "--bundle-id"], "install-signed": ["--udid", "--ipa"], add: ["--endpoint", "--name"], remove: ["--device"] }
 };
 export const phoneExecParamsSchema = z.object({ args: z.array(z.string()).min(1).max(512), input: z.string().optional(), output: z.string().optional(),
   stdin: z.boolean().optional(), timeoutMs: z.number().int().min(100).max(3600000).optional() }).strict();
@@ -43,6 +43,7 @@ export const phoneHostParamsSchema = z.object({ args: z.array(z.string()).min(1)
 const paramsSchemas: Record<string, z.ZodType> = { action: phoneActionParamsSchema, exec: phoneExecParamsSchema, app: phoneAppParamsSchema, host: phoneHostParamsSchema, "wireless-pair": wirelessPairSchema,
   "internet configure": z.object({ enabled: z.boolean(), port: z.number().int().min(0).max(65535).optional(), advertisedUrl: z.string().max(2048).optional() }).strict() };
 const notes: Record<string, string> = {
+  "iphone renew-wda": "macOS：Xcode 为所选 iPhone 的原 WDA bundle ID 更新描述文件，重签并安装。先结束 USB 任务。",
   "internet status": "读取本电脑 HTTPS 监听与已配对手机。外网连接不需要本地电脑、同一 Wi-Fi 或 Tailscale。",
   "internet configure": "在云端电脑配置 enabled、port 和 advertisedUrl（HTTPS origin）；需允许手机访问此端口。更改端口或停用会断开现有连接，不自动恢复控制。",
   "internet pair": "配对链接仅写入 --output 指定的新文件，有效期三分钟。经手机确认后固定证书身份；删除临时配对文件，不打印链接或凭据。",

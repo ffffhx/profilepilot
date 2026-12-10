@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Real Chrome task-group verification in a disposable registered QA Profile.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
@@ -29,7 +30,7 @@ let gateway, bridge, completed = false;
 const cli = async args => {
   try {
     const response = await promisify(execFile)(process.execPath, [path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs'), '--session', session, '--cdp', String(gateway.port), '--pin-tab', '--json', ...args],
-      { windowsHide: true, timeout: 45000, maxBuffer: 2 * 1024 * 1024, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+      { windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
     return parseCliResult(response.stdout);
   } catch (error) { throw Error(String(error.stderr || error.stdout || error.message).replace(/PP1\.[\w-]+/g, '[pairing]')); }
 };

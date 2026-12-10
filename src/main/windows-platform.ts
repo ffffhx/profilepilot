@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
@@ -191,7 +192,7 @@ export async function runWindowsPowerShell(
       windowsHide: true,
       encoding: "utf8",
       timeout: options.timeout ?? 5_000,
-      maxBuffer: options.maxBuffer ?? 16 * 1024 * 1024,
+      maxBuffer: options.maxBuffer ?? processOutput.maxBuffer,
       env: options.env || process.env
     }
   );
@@ -276,7 +277,7 @@ $processes = @(Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object 
 [PSCustomObject]@{ processes = $processes } | ConvertTo-Json -Compress -Depth 4
 `;
   const [stdout, netstat] = await Promise.all([
-    runWindowsPowerShell(script, { timeout: 8_000, maxBuffer: 32 * 1024 * 1024 }),
+    runWindowsPowerShell(script, { timeout: 8_000, maxBuffer: processOutput.maxBuffer }),
     readWindowsNetstat()
   ]);
   const snapshot = parseWindowsSystemSnapshot(stdout);
@@ -314,7 +315,7 @@ async function readWindowsNetstat(context?: WindowsSamplerReadContext): Promise<
       const remaining = context ? requireReadBudget(context) : 5000;
       const { stdout, stderr } = await execFileAsync("netstat", ["-ano", "-p", protocol], {
         windowsHide: true, encoding: "utf8", timeout: Math.min(5000, remaining),
-        ...(context ? { signal: context.signal } : {}), maxBuffer: 16 * 1024 * 1024
+        ...(context ? { signal: context.signal } : {}), maxBuffer: processOutput.maxBuffer
       });
       const text = String(stdout || "");
       return { connections: parseWindowsNetstat(text), complete: !String(stderr || "").trim() && windowsNetstatComplete(text, protocol) };
@@ -820,7 +821,7 @@ foreach ($filePath in $paths) {
 ConvertTo-Json -InputObject @($rows) -Compress
 `;
   try {
-    const stdout = await runWindowsPowerShell(script, { timeout: 10_000, maxBuffer: 8 * 1024 * 1024 });
+    const stdout = await runWindowsPowerShell(script, { timeout: 10_000, maxBuffer: processOutput.maxBuffer });
     const parsed = stdout.trim() ? JSON.parse(stdout.trim()) as unknown : [];
     if (options.strict && (!stdout.trim() || !Array.isArray(parsed))) throw new Error('PROFILE_FILE_SCAN_INVALID');
     for (const row of arrayValue(parsed)) {

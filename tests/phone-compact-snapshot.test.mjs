@@ -546,10 +546,11 @@ test("Android expanded keys, @ref selector, Tailscale IPs, and TencentEmulator U
     "D:\\Program Files\\TxGameAssistant\\UI"
   );
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pp-tx-"));
-  const fakeExe = path.join(tmpDir, "AndroidEmulator.exe");
-  fs.writeFileSync(fakeExe, "stub");
+  const tmpDir = "C:\\Fixture\\Tencent";
+  const fakeExe = path.win32.join(tmpDir, "AndroidEmulator.exe");
+  const originalExists = fs.existsSync;
   try {
+    fs.existsSync = file => file === fakeExe || originalExists(file);
     let regQueries = 0;
     let psScripts = [];
     let launched = false;
@@ -607,6 +608,6 @@ test("Android expanded keys, @ref selector, Tailscale IPs, and TencentEmulator U
     assert.equal(placementWarning?.elevatedWindowPlacementSkipped, true);
     assert.match(placementWarning?.warning || "", /管理员权限/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.existsSync = originalExists;
   }
 });

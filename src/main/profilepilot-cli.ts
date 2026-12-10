@@ -14,7 +14,7 @@ import { runDesktopCli } from "./desktop/cli";
 import { runGpuiCli } from "./gpui/cli";
 import path from "node:path";
 import { createBrowserDoctor, createApplicationDoctor, type ControlDoctorTarget, type DoctorCheck } from "./control-doctor";
-import { RUNNING_CONTROL_BUILD } from "./runtime-identity";
+import { buildDriftWarning, RUNNING_CONTROL_BUILD } from "./runtime-identity";
 import { runWithControlTrace } from "./control-trace-cli";
 import { noteControlTraceCommand, noteControlTraceResponse } from "./control-trace-context";
 import type { electronRouting } from "./control-routing";
@@ -634,7 +634,7 @@ export async function requestProfilePilotManagement(
   env: NodeJS.ProcessEnv = process.env,
   // Desktop action --observe includes two admission checks, the input and two
   // native reads. Its bounded stages can exceed the generic 35-second window.
-  timeoutMs = command.action === "phone" && ["iphone-signing-setup", "iphone-sign-sideloadly"].includes(command.method) ? 360_000 : command.action === "phone" && ["iphone-setup", "iphone-prepare-wda", "iphone-install-signed"].includes(command.method) ? 180_000 : command.action === "phone" && command.method === "follow-command" && (command.params as { op?: string })?.op === "setup" ? 360_000 : command.action === "desktop" ? 60_000 : REQUEST_TIMEOUT_MS,
+  timeoutMs = command.action === "phone" && command.method === "iphone-renew-wda" ? 720_000 : command.action === "phone" && ["iphone-signing-setup", "iphone-sign-sideloadly"].includes(command.method) ? 360_000 : command.action === "phone" && ["iphone-setup", "iphone-prepare-wda", "iphone-install-signed"].includes(command.method) ? 180_000 : command.action === "phone" && command.method === "follow-command" && (command.params as { op?: string })?.op === "setup" ? 360_000 : command.action === "desktop" ? 60_000 : REQUEST_TIMEOUT_MS,
   signal?: AbortSignal
 ): Promise<ProfilePilotManagementResponse> {
   noteControlTraceCommand(command);
@@ -659,7 +659,7 @@ export async function requestProfilePilotManagement(
   // Allow its image plus the management envelope without relaxing request limits.
   const maxResponseBytes = command.action === "gpui" ? 33 * 1024 * 1024 : command.action === "desktop" ? 4 * 1024 * 1024 : command.action === "phone" && (command.method === "basic-action" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-")) ? PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES
     : command.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method) ? PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
-  return new Promise((resolve, reject) => {
+  const response = await new Promise<ProfilePilotManagementResponse & { daemonBuildId?: string }>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
     let buffer = "";
     let settled = false, connected = false;
@@ -669,7 +669,7 @@ export async function requestProfilePilotManagement(
       signal?.removeEventListener("abort", abort);
       socket.destroy();
       if (error) reject(error);
-      else if (response) { noteControlTraceResponse(response); resolve(response); }
+      else if (response) resolve(response);
     };
     const abort = (): void => finish(Object.assign(new Error("终端连接已中断。"), { name: "AbortError" }));
     signal?.addEventListener("abort", abort, { once: true });
@@ -696,6 +696,20 @@ export async function requestProfilePilotManagement(
       }
     });
   });
+  const { daemonBuildId, ...result } = response;
+  if (RUNNING_CONTROL_BUILD.buildId) {
+    if (daemonBuildId || command.action === "ping") {
+      const running = daemonBuildId || (result.ok ? (result.data as { build?: { buildId?: string } })?.build?.buildId : undefined);
+      const message = buildDriftWarning(RUNNING_CONTROL_BUILD.buildId, running, "desktop");
+      if (message) process.stderr.write(message);
+    } else if (command.action !== "app" || command.method === "status") {
+      // Pre-envelope daemons already report their startup manifest on ping.
+      // Probe read-only; a failed probe cannot replace the original result.
+      await requestProfilePilotManagement({ action: "ping" }, homeDir, env, 1500, signal).catch(() => {});
+    }
+  }
+  noteControlTraceResponse(result);
+  return result;
 }
 
 function writeCliOutput(

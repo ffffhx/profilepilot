@@ -1,3 +1,4 @@
+import processOutput from "../../../src/shared/process-output.json" with { type: "json" };
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { writeFile, rm } from 'node:fs/promises';
@@ -91,7 +92,7 @@ export function makeExtensionHost({ repoRoot, profileId, sessionId, privateDir, 
         const { stdout } = await exec(process.execPath, [path.join(repoRoot, 'dist/main/profilepilot-cli.cjs'),
           '--task-kind', 'verification', '--task-id', sessionId, '--operation-id', randomUUID(),
           'browser', '--connection', 'extension', '--profile', profileId, '--session', sessionId, ...args, ...(file ? ['--params-file', file] : [])],
-        { cwd: repoRoot, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, shell: false, timeout: Math.max(1, expiresAt - now()), maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' });
+        { cwd: repoRoot, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, shell: false, timeout: Math.max(1, expiresAt - now()), maxBuffer: processOutput.maxBuffer, encoding: 'utf8' });
         let parsed; try { parsed = JSON.parse(stdout.trim()); } catch { throw { code: 'HOST_INVALID_RESPONSE' }; }
         if (parsed.ok !== true) throw parsed;
         return parsed.result;

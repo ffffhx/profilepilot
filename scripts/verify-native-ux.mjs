@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Render the actual extension HTML/CSS/JS in isolated Electron windows.
 // Worker responses are fixtures; no user browser, account or control session is touched.
 import assert from 'node:assert/strict';
@@ -105,7 +106,7 @@ try {
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
   const result = await promisify(execFile)(require('electron'), [fixture, path.resolve('extensions/profilepilot'), output, root], {
-    env, windowsHide: true, timeout: 30000, maxBuffer: 1024 * 1024
+    env, windowsHide: true, timeout: 30000, maxBuffer: processOutput.maxBuffer
   });
   const report = JSON.parse(await readFile(path.join(output, 'result.json'), 'utf8'));
   assert.equal(report.status, 'passed');

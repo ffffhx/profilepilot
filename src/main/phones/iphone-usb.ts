@@ -36,13 +36,13 @@ export class IphoneUsb {
   private closed = false;
   constructor(private tools: IphoneTools, private hooks: Hooks, private forward = forwardIphone, private request: WdaRequest = requestWda) {}
   status(): IphoneUsbStatus[] { return [...this.jobs.values()].map(job => structuredClone(job.state)); }
-  start(raw: unknown): IphoneUsbStatus {
+  start(raw: unknown, profiles?: IphoneUsbStatus["profiles"]): IphoneUsbStatus {
     const input = iphoneUsbInput.parse(raw);
     if (this.closed) throw new Error("iPhone USB 服务已关闭。");
     const previous = this.jobs.get(input.udid);
     if (previous && !["error", "stopped"].includes(previous.state.phase)) throw new Error("该 iPhone 已在连接；请查看状态或先停止连接。");
     if (previous?.stopping) throw new Error("上次 USB 连接尚在清理，请稍后重试。");
-    const job: Job = { state: { udid: input.udid, name: input.name || "iPhone", bundleId: input.bundleId || "", phase: "checking", message: "检查 USB、信任状态与已安装的控制组件…" }, children: new Set(), abort: new AbortController() };
+    const job: Job = { state: { ...(profiles ? { profiles } : {}), udid: input.udid, name: input.name || "iPhone", bundleId: input.bundleId || "", phase: "checking", message: "检查 USB、信任状态与已安装的控制组件…" }, children: new Set(), abort: new AbortController() };
     this.jobs.set(input.udid, job); this.hooks.changed();
     job.work = this.run(job, input).catch(async error => {
       if (job.abort.signal.aborted) { await this.dispose(job); return; }
@@ -86,6 +86,11 @@ export class IphoneUsb {
     job.forward = await this.forward(input.udid); this.check(job); job.state.endpoint = job.forward.endpoint;
     const existing = await this.request(job.forward.endpoint, "/status", "GET", undefined, AbortSignal.any([job.abort.signal, AbortSignal.timeout(2000)])).catch(() => undefined); this.check(job);
     if (existing) {
+      const runningBundle = existing.value?.build?.productBundleIdentifier;
+      if (typeof runningBundle === "string" && iphoneBundleId.safeParse(runningBundle).success) {
+        job.state.bundleId = runningBundle;
+        job.state.profiles = job.state.profiles?.filter(p => p.bundleId === runningBundle);
+      }
       if (existing.value?.ready !== true) throw new Error("iPhone 上的控制组件尚未就绪。");
       if (wdaSessionId(existing)) throw new Error("该 iPhone 的控制组件正被其他会话使用，请先在原控制器中结束。");
     } else {
@@ -94,6 +99,7 @@ export class IphoneUsb {
       const app = input.bundleId ? candidates.find(app => app.CFBundleIdentifier === input.bundleId) : candidates.length === 1 ? candidates[0] : undefined;
       if (!app) throw new Error(candidates.length > 1 ? "手机有多个 WebDriverAgent，请填写要使用的 bundle ID。" : "未找到签名后的 WebDriverAgent。请先在「准备控制组件」中准备、签名并安装，然后重试。");
       job.state.bundleId = iphoneBundleId.parse(app.CFBundleIdentifier);
+      job.state.profiles = job.state.profiles?.filter(p => p.bundleId === job.state.bundleId);
       let common = [`--udid=${input.udid}`];
       if (tunnelMode !== "none") {
         const tunnelPort = await freePort(); this.check(job);

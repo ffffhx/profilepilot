@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -25,7 +26,7 @@ const bootstrap = `pp-native-bootstrap-${randomUUID()}`;
 const wrapper = path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs');
 const cli = async args => {
   try {
-    const result = await promisify(execFile)(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
+    const result = await promisify(execFile)(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer });
     return parseCliResult(result.stdout);
   } catch (error) { throw new Error(String(error.stderr || error.stdout || 'Browser fixture command failed').replace(/PP1\.[\w-]+/g, '[pairing code]')); }
 };

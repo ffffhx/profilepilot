@@ -21,3 +21,10 @@ function captureRuntimeIdentity() {
 
 // Capture once: rebuilding files cannot make an old process claim a new build.
 export const RUNNING_CONTROL_BUILD = Object.freeze(captureRuntimeIdentity());
+
+// Warn on stderr so structured CLI replies keep their protocol and exit code.
+export function buildDriftWarning(local: string | undefined, running: unknown, service: "desktop" | "browser"): string | undefined {
+  if (!local || typeof running !== "string" || !/^[a-f0-9]{64}$/.test(running) || local === running) return;
+  const reload = service === "desktop" ? "ppilot app restart --json（开发版：npm run dev -- --restart）" : "ppilot browser service stop，然后运行 ppilot browser service start";
+  return `[ProfilePilot] BUILD_ID_MISMATCH: CLI=${local} ${service} daemon=${running}。结束占用任务、确认 CLI 安装来源后，可运行 ${reload}。\n`;
+}

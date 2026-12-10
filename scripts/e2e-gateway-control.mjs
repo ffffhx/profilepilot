@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
@@ -357,7 +358,7 @@ async function waitForFixtureProcessesExit(fixtureRoot, timeoutMs = 10_000) {
 }
 
 async function processesContaining(token) {
-  const { stdout } = await execFileAsync("/bin/ps", ["axww", "-o", "pid=,command="]);
+  const { stdout } = await execFileAsync("/bin/ps", ["axww", "-o", "pid=,command="], processOutput);
   return stdout
     .split("\n")
     .map((line) => line.trim().match(/^(\d+)\s+(.+)$/))

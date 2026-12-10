@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -13,7 +14,7 @@ const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || (process
   : process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Android', 'sdk') : path.join(os.homedir(), 'Android', 'Sdk'));
 const adb = path.join(sdk, 'platform-tools', process.platform === 'win32' ? 'adb.exe' : 'adb');
 const exec = promisify(execFile);
-const run = async (...args) => (await exec(adb, ['-s', serial, ...args], { windowsHide: true, timeout: 120000, maxBuffer: 8 * 1024 * 1024 })).stdout.trim();
+const run = async (...args) => (await exec(adb, ['-s', serial, ...args], { windowsHide: true, timeout: 120000, maxBuffer: processOutput.maxBuffer })).stdout.trim();
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const shell = (...args) => run('shell', args.map(quote).join(' '));
 assert.equal((await run('emu', 'avd', 'name')).split(/\r?\n/)[0].trim(), 'profilepilot_mobile_test30');

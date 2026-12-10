@@ -1,3 +1,4 @@
+import processOutput from "../../shared/process-output.json";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -104,7 +105,7 @@ export const followCommandSchema = z.discriminatedUnion("op", [
 ]);
 type Python = { executable: string; args: string[] };
 function execute(executable: string, args: string[], timeout = 15000): Promise<string> {
-  return new Promise((resolve, reject) => execFile(executable, args, { windowsHide: true, timeout, maxBuffer: 1024 * 1024 },
+  return new Promise((resolve, reject) => execFile(executable, args, { windowsHide: true, timeout, maxBuffer: processOutput.maxBuffer },
     (error, stdout, stderr) => error ? reject(new Error(stderr.trim().slice(-800) || error.message)) : resolve(stdout.trim())));
 }
 export class VisionWorker {

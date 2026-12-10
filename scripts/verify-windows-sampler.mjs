@@ -103,7 +103,7 @@ export function loadLegacySampler(source, segments, options = {}) {
   }).outputText;
   const module = { exports: {} };
   const allowed = new Set(['node:os', 'node:path', 'node:child_process', 'node:util', 'node:crypto']);
-  vm.runInNewContext(transformed, { module, exports: module.exports, Buffer, process,
+  vm.runInNewContext(transformed, { module, exports: module.exports, Buffer, process: options.process || process,
     require: name => { check(allowed.has(name), 'SAMPLER_LEGACY_IMPORT_FORBIDDEN'); return name === 'node:child_process' ? { ...child, execFile: wrapped } : require(name); }
   }, { filename: 'owned-legacy-windows-platform.cjs' });
   return { getWindowsSystemSnapshot: module.exports.getWindowsSystemSnapshot, findWindowsProcessesLockingPaths: module.exports.findWindowsProcessesLockingPaths,

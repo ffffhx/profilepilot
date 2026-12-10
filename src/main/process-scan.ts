@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import { existsSync, promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 import os from "node:os";
@@ -223,7 +224,7 @@ export async function listRuntimeProcesses(options: RuntimeScanOptions = {}): Pr
     }));
   }
   const { stdout, stderr } = await execFileAsync("ps", [...(options.strict ? ['-ww'] : []), "-axo", "pid=,lstart=,command="], {
-    maxBuffer: 1024 * 1024 * 8,
+    maxBuffer: processOutput.maxBuffer,
     ...(options.strict ? { timeout: 8000 } : {}),
     env: POSIX_LOCALE_ENV
   });
@@ -330,7 +331,7 @@ export async function getListeningPortsByPid(targetPids: Set<number>, options: R
 
   try {
     const { stdout, stderr } = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN"], {
-      maxBuffer: 1024 * 1024 * 8,
+      maxBuffer: processOutput.maxBuffer,
       ...(options.strict ? { timeout: 8000 } : {})
     });
     if (options.strict && String(stderr || '').trim()) throw new Error('PROFILE_TCP_SCAN_INCOMPLETE');
@@ -427,7 +428,7 @@ export async function getOpenProfilePidsByPath(profilePaths: string[], options: 
     const result = await execFileAsync(
       "lsof",
       ["-nP", "-F", "pn", "--", ...profileByCandidatePath.keys()],
-      { maxBuffer: 1024 * 1024 * 8, ...(options.strict ? { timeout: 8000 } : {}) }
+      { maxBuffer: processOutput.maxBuffer, ...(options.strict ? { timeout: 8000 } : {}) }
     );
     if (options.strict && String(result.stderr || '').trim()) throw new Error('PROFILE_FILE_SCAN_INCOMPLETE');
     stdout = result.stdout;
@@ -526,7 +527,7 @@ export async function getCdpClientsByPort(
     let stdout = "";
     try {
       const result = await execFileAsync("lsof", ["-nP", "-iTCP", "-sTCP:ESTABLISHED", "-Fpcn"], {
-        maxBuffer: 1024 * 1024 * 8,
+        maxBuffer: processOutput.maxBuffer,
         ...(options.strict ? { timeout: 8000 } : {})
       });
       if (options.strict && String(result.stderr || '').trim()) throw new Error('PROFILE_TCP_SCAN_INCOMPLETE');
@@ -722,7 +723,7 @@ async function dropOwnAppClients(byPort: Map<number, CdpClientInfo[]>, options: 
   } else {
   try {
     const { stdout } = await execFileAsync("ps", ["-o", "pid=,comm=", "-p", pids.join(",")], {
-      maxBuffer: 1024 * 1024
+      maxBuffer: processOutput.maxBuffer
     });
     for (const line of stdout.split("\n")) {
       const match = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
@@ -1037,7 +1038,7 @@ export async function isChromeRunning(): Promise<boolean> {
   }
   try {
     const { stdout } = await execFileAsync("ps", ["-axo", "command="], {
-      maxBuffer: 1024 * 1024 * 8,
+      maxBuffer: processOutput.maxBuffer,
       env: POSIX_LOCALE_ENV
     });
     return stdout
@@ -1059,7 +1060,7 @@ export async function getChromeProcessPids(): Promise<number[]> {
   }
   try {
     const { stdout } = await execFileAsync("ps", ["-axo", "pid=,command="], {
-      maxBuffer: 1024 * 1024 * 8,
+      maxBuffer: processOutput.maxBuffer,
       env: POSIX_LOCALE_ENV
     });
 

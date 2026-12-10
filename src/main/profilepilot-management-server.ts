@@ -514,7 +514,7 @@ function errorResponse(id: string, code: string, message: string, details?: unkn
 
 function writeResponse(socket: net.Socket, response: ProfilePilotManagementResponse, maxResponseBytes = PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES): void {
   if (socket.destroyed) return;
-  const line = `${JSON.stringify(response)}\n`;
+  const line = `${JSON.stringify({ ...response, daemonBuildId: RUNNING_CONTROL_BUILD.buildId })}\n`;
   if (Buffer.byteLength(line, "utf8") > maxResponseBytes) {
     socket.end(`${JSON.stringify(errorResponse("unknown", "MANAGEMENT_RESPONSE_TOO_LARGE", "响应超过大小限制，请缩小分页或在桌面应用查看。"))}\n`);
     return;

@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import { execFile, spawn, spawnSync, type ExecFileOptionsWithStringEncoding, type ExecFileSyncOptionsWithStringEncoding, type SpawnOptions } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -65,6 +66,7 @@ export async function execPortableCommand(
   const sourceEnv = options.env || process.env;
   const invocation = portableCommandInvocation(executable, args, sourceEnv);
   const result = await execFileAsync(invocation.executable, invocation.args, {
+    maxBuffer: processOutput.maxBuffer,
     ...options,
     env: portableCommandEnvironment(executable, sourceEnv),
     windowsVerbatimArguments: invocation.windowsVerbatimArguments
@@ -80,6 +82,7 @@ export function execPortableCommandSync(
   const sourceEnv = options.env || process.env;
   const invocation = portableCommandInvocation(executable, args, sourceEnv);
   const result = spawnSync(invocation.executable, invocation.args, {
+    maxBuffer: processOutput.maxBuffer,
     ...options,
     env: portableCommandEnvironment(executable, sourceEnv),
     windowsVerbatimArguments: invocation.windowsVerbatimArguments

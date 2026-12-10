@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createRequire} from 'node:module';
@@ -24,14 +25,14 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const baseUrl=`
 const bootstrap=`debug-bootstrap-${randomUUID()}`,sessionId=`debug-${randomUUID()}`;
 let gateway,bridge,bootstrapDone=false,claimed=false;
 const bootstrapCli=async args=>{
-  const {stdout}=await promisify(execFile)(process.execPath,[path.resolve('dist/main/profilepilot-cli.cjs'),'browser','--session',bootstrap,'--cdp',String(gateway.port),'--json',...args],{env,windowsHide:true,timeout:60000,maxBuffer:4*1024*1024});
+  const {stdout}=await promisify(execFile)(process.execPath,[path.resolve('dist/main/profilepilot-cli.cjs'),'browser','--session',bootstrap,'--cdp',String(gateway.port),'--json',...args],{env,windowsHide:true,timeout:60000,maxBuffer:processOutput.maxBuffer});
   const result=JSON.parse(stdout);if(result.success===false||result.ok===false)throw Error(JSON.stringify(result));return result.data??result;
 };
 const connected=process.argv.includes('--connected');
 const command=async(method,params={})=>{
   if(!connected)return requestNativeControl({requestId:randomUUID(),sessionId,method,params},root);
   const args=method==='cdp'?['cdp',params.method,'--params',JSON.stringify(params.params||{})]:[method,'--params',JSON.stringify(params)];
-  const {stdout}=await promisify(execFile)(process.execPath,[path.resolve('dist/main/profilepilot-cli.cjs'),'browser','--session',sessionId,...args],{windowsHide:true,timeout:40000,maxBuffer:8*1024*1024});
+  const {stdout}=await promisify(execFile)(process.execPath,[path.resolve('dist/main/profilepilot-cli.cjs'),'browser','--session',sessionId,...args],{windowsHide:true,timeout:40000,maxBuffer:processOutput.maxBuffer});
   const result=JSON.parse(stdout);assert.equal(result.ok,true);return result.result;
 };
 try{

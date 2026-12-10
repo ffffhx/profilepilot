@@ -256,10 +256,7 @@ test("BrowserGatewayDaemon enforces 256-bit control.token on requests and subscr
     const authedStatus = await requestBrowserGateway({ action: "status" }, { homeDir: home });
     assert.equal(authedStatus.ok, true);
 
-    const sub = subscribeBrowserGatewayEvents({
-      homeDir: home,
-      onEvent: () => {}
-    });
+    const sub = subscribeBrowserGatewayEvents({ onEvent: () => {} }, { homeDir: home });
     await sub.ready;
     sub.close();
   } finally {

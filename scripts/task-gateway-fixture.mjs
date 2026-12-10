@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import { createRequire } from "node:module";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import os from "node:os";
@@ -61,7 +62,7 @@ export async function startTaskGatewayFixture({ extensionPaths = [] } = {}) {
     // concurrent fixtures may reserve the same currently-idle logical port.
     const bootstrapSession = `pp-fixture-${randomUUID()}`;
     const wrapper = path.resolve("dist/main/profilepilot-agent-browser-wrapper.cjs");
-    const run = args => promisify(execFile)(process.execPath, [wrapper, "--session", bootstrapSession, "--cdp", String(port), "--json", ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true, timeout: 45000, maxBuffer: 1024 * 1024 });
+    const run = args => promisify(execFile)(process.execPath, [wrapper, "--session", bootstrapSession, "--cdp", String(port), "--json", ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer });
     await run(["open", "about:blank"]);
     await run(["profilepilot", "complete"]);
     return { id, name: "Browser task fixture", port, home, manager, close };

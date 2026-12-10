@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
@@ -22,7 +23,7 @@ const task = { id: randomUUID(), sessionId: `blob-test-${randomUUID()}`, profile
 const bootstrap = `blob-bootstrap-${randomUUID()}`;
 let released = false, result, errorText;
 const cli = async args => {
-  const { stdout } = await promisify(execFile)(process.execPath, [path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs'), '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 4 * 1024 * 1024 });
+  const { stdout } = await promisify(execFile)(process.execPath, [path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs'), '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer });
   return parseCliResult(stdout);
 };
 bridge.onEvent(event => { if (event.type === 'cdp' && /download|exception|console|Log\.|Security\./.test(event.method)) events.push(event); });

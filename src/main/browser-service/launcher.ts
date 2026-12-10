@@ -1,3 +1,4 @@
+import { buildDriftWarning, RUNNING_CONTROL_BUILD } from '../runtime-identity';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { startService, type ServiceLaunchInfo } from '../cli/service-launcher';
@@ -53,6 +54,8 @@ async function ensure(root: string): Promise<BrowserServiceConnection> {
     if (connection.serviceVersion !== BROWSER_SERVICE_VERSION) throw new Error('浏览器服务版本不兼容，请结束浏览器会话后重启服务。');
     const { result } = await serviceRequest(connection, 'ping', [], 1500);
     if (result.service !== 'browser' || result.version !== BROWSER_SERVICE_VERSION || result.pid !== connection.pid || canonicalRoot(result.root) !== canonicalRoot(root)) throw new Error('浏览器服务身份不匹配。');
+    const warning = buildDriftWarning(RUNNING_CONTROL_BUILD.buildId, result.build?.buildId, "browser");
+    if (warning) process.stderr.write(warning);
     return connection;
   };
   const current = await probe(); if (current) return current;

@@ -1,4 +1,5 @@
-﻿import {execFileSync} from 'node:child_process';
+﻿import processOutput from "../shared/process-output.json";
+import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -47,7 +48,7 @@ export function driverProcessSnapshot(targetPid?: number): DriverProcess[] {
     const raw = execFileSync(
       windowsPowerShellExecutable(),
       ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process${filterClause} | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress`],
-      {encoding: 'utf8', windowsHide: true, timeout: 8000, maxBuffer: 8 * 1024 * 1024}
+      {encoding: 'utf8', windowsHide: true, timeout: 8000, maxBuffer: processOutput.maxBuffer}
     );
     if (!raw || !raw.trim()) return [];
     const rows = JSON.parse(raw);
@@ -57,7 +58,7 @@ export function driverProcessSnapshot(targetPid?: number): DriverProcess[] {
       command: r.CommandLine || ''
     }));
   }
-  return execFileSync('ps', ['-axo', 'pid=,ppid=,command='], {encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024})
+  return execFileSync('ps', ['-axo', 'pid=,ppid=,command='], {encoding: 'utf8', timeout: 5000, maxBuffer: processOutput.maxBuffer})
     .split('\n')
     .flatMap(line => {
       const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.+)$/);

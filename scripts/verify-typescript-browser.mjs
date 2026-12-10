@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
@@ -48,7 +49,7 @@ const url = `http://127.0.0.1:${server.address().port}`;
 const command = async (args, expected = 0, identity = session) => {
   try {
     const result = await promisify(execFile)(cliHost, [cliEntry, "browser", "--session", identity, "--cdp", String(port), "--json", "--no-auto-dialog", ...args],
-      { env, windowsHide: true, timeout: 60000, maxBuffer: 8 * 1024 * 1024 });
+      { env, windowsHide: true, timeout: 60000, maxBuffer: processOutput.maxBuffer });
     assert.equal(expected, 0, "command unexpectedly succeeded");
     return parseCliResult(result.stdout);
   } catch (error) {

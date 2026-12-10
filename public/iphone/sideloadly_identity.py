@@ -8,12 +8,44 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+async def device_profiles(udid):
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.misagent import MisagentService
+
+    if sys.platform != "win32" or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})", udid):
+        raise ValueError("invalid_target")
+    lockdown = await create_using_usbmux(serial=udid, connection_type="USB", usbmux_address="127.0.0.1:27015")
+    try:
+        async with MisagentService(lockdown=lockdown) as service:
+            return await service.copy_all()
+    finally:
+        await lockdown.close()
+
+
+async def profile_status(udid, requested_bundle=""):
+    records = []
+    for profile in await device_profiles(udid):
+        info = profile.plist
+        ent = info.get("Entitlements", {})
+        app_id = ent.get("application-identifier", "")
+        _, _, bundle = app_id.partition(".")
+        expiry = info.get("ExpirationDate")
+        if (udid not in info.get("ProvisionedDevices", []) or ent.get("get-task-allow") is not True
+                or not isinstance(expiry, datetime) or not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle)):
+            continue
+        if requested_bundle and bundle != requested_bundle:
+            continue
+        if not requested_bundle and not re.search(r"webdriveragent|(?:^|\.)wda(?:\.|$)", bundle, re.I):
+            continue
+        expiry = expiry if expiry.tzinfo else expiry.replace(tzinfo=timezone.utc)
+        records.append({"udid": udid, "bundleId": bundle, "expiresAt": expiry.astimezone(timezone.utc).isoformat()})
+    return sorted(records, key=lambda item: item["expiresAt"], reverse=True)
+
+
 async def prepare(udid, output, requested_bundle=""):
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.serialization import pkcs12
-    from pymobiledevice3.lockdown import create_using_usbmux
-    from pymobiledevice3.services.misagent import MisagentService
 
     if sys.platform != "win32" or not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[a-fA-F0-9]{16})", udid):
         raise ValueError("invalid_target")
@@ -32,12 +64,7 @@ async def prepare(udid, output, requested_bundle=""):
             continue
     if not certificates:
         raise ValueError("identity_missing")
-    lockdown = await create_using_usbmux(serial=udid, connection_type="USB", usbmux_address="127.0.0.1:27015")
-    try:
-        async with MisagentService(lockdown=lockdown) as service:
-            profiles = await service.copy_all()
-    finally:
-        await lockdown.close()
+    profiles = await device_profiles(udid)
     matches = []
     for profile in profiles:
         info = profile.plist
@@ -49,7 +76,7 @@ async def prepare(udid, output, requested_bundle=""):
         if not isinstance(expiry, datetime):
             continue
         expiry = expiry.replace(tzinfo=timezone.utc) if expiry.tzinfo is None else expiry
-        if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle) or "webdriveragent" not in bundle.lower():
+        if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle) or (not requested_bundle and not re.search(r"webdriveragent|(?:^|\.)wda(?:\.|$)", bundle, re.I)):
             continue
         if requested_bundle and requested_bundle != bundle:
             continue
@@ -74,7 +101,7 @@ async def prepare(udid, output, requested_bundle=""):
 
 if __name__ == "__main__":
     try:
-        result = asyncio.run(prepare(*sys.argv[1:]))
+        result = asyncio.run(profile_status(*sys.argv[2:]) if sys.argv[1:2] == ["--profile-status"] else prepare(*sys.argv[1:]))
         print(json.dumps(result))
     except Exception as error:
         # Pairing and signing libraries can include sensitive payloads in exceptions.

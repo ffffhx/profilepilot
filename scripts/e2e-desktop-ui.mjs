@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
@@ -165,7 +166,7 @@ async function ensureMainVisible(driver) {
 }
 
 async function processCommandsContaining(value) {
-  const { stdout } = await execFileAsync("ps", ["axww", "-o", "command="]);
+  const { stdout } = await execFileAsync("ps", ["axww", "-o", "command="], processOutput);
   return stdout
     .split("\n")
     .map((line) => line.trim())

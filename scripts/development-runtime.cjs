@@ -5,6 +5,7 @@ const {spawn} = require('node:child_process');
 
 function changeKind(file) {
   const name = file.replaceAll('\\', '/');
+  if (name.endsWith('.bak')) return null;
   if (name === 'public/app.css' || name.startsWith('public/phone-video/') || name.startsWith('public/vision/')) return null;
   if (name.startsWith('src/renderer/') || name.startsWith('public/') || name.startsWith('tailwind.')) return 'renderer';
   return 'backend';

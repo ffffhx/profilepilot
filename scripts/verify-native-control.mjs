@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -33,7 +34,7 @@ const session = `control-${randomUUID()}`;
 const exec = promisify(execFile);
 const wrapper = path.resolve('dist/main/profilepilot-agent-browser-wrapper.cjs');
 const bootstrapCli = async args => {
-  const { stdout } = await exec(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 8 * 1024 * 1024 });
+  const { stdout } = await exec(process.execPath, [wrapper, '--session', bootstrap, '--cdp', String(gateway.port), '--json', ...args], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer });
   const data = JSON.parse(stdout); if (data.success === false || data.ok === false) throw new Error(JSON.stringify(data)); return data.data ?? data;
 };
 const cli = async (method, params = {}, extra = []) => {

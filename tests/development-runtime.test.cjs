@@ -22,7 +22,9 @@ test('source edits really build then reload or restart; generated CSS never loop
     await wait(200);
     await fs.writeFile(path.join(root,'src/renderer/example.ts'),'first');
     await until(()=>reloads===1||errors.length);assert.deepEqual(errors,[]);
-    await fs.writeFile(path.join(root,'public/app.css'),'generated');await wait(1100);assert.equal(reloads,1);
+    const backup=path.join(root,'src/example.ts.bak');
+    await fs.writeFile(backup,'temporary backup');await fs.unlink(backup);
+    await fs.writeFile(path.join(root,'public/app.css'),'generated');await wait(1100);assert.equal(reloads,1);assert.equal(restarts,0);
     await fs.writeFile(path.join(root,'src/backend.ts'),'updated CLI');
     await until(()=>restarts===1||errors.length);assert.deepEqual(errors,[]);assert.equal(restarts,1);
     assert.equal(developmentProcess(root,process.pid),false);

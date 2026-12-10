@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import http from "node:http";
 import net from "node:net";
 import { POSIX_LOCALE_ENV, execFileAsync, isRecord, sleep, stringValue } from "./fs-util";
@@ -236,7 +237,7 @@ export async function describePortOwner(port: number): Promise<string | null> {
   }
   try {
     const { stdout } = await execFileAsync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN"], {
-      maxBuffer: 1024 * 1024
+      maxBuffer: processOutput.maxBuffer
     });
     const ownerLine = stdout
       .split("\n")

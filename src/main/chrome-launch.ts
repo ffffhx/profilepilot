@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import { execFileSync } from "node:child_process";
 import { readProfileAvatar } from "./profile-avatar";
 import { existsSync, promises as fs } from "node:fs";
@@ -272,7 +273,7 @@ tell application "System Events"
 `;
 
   try {
-    const { stdout } = await execFileAsync("osascript", ["-e", script], { signal });
+    const { stdout } = await execFileAsync("osascript", ["-e", script], { maxBuffer: processOutput.maxBuffer, signal });
     const raisedWindow = stdout.trim().toLowerCase() === "true";
     return raisedWindow || (await isFrontmostMacProcess(pid, signal));
   } catch (error) {
@@ -315,7 +316,7 @@ if (!front) {
 `;
 
   try {
-    const { stdout } = await execFileAsync("osascript", ["-l", "JavaScript", "-e", script], { signal });
+    const { stdout } = await execFileAsync("osascript", ["-l", "JavaScript", "-e", script], { maxBuffer: processOutput.maxBuffer, signal });
     return stdout.trim().toLowerCase() === "true";
   } catch (error) {
     if (signal?.aborted) {
@@ -343,6 +344,7 @@ front ? Number(front.processIdentifier) : 0;
 `;
   try {
     const { stdout } = await execFileAsync("osascript", ["-l", "JavaScript", "-e", script], {
+      maxBuffer: processOutput.maxBuffer,
       signal,
       timeout: 2_000,
       killSignal: "SIGKILL"
@@ -372,7 +374,7 @@ export async function hasRendererProcessForProfile(profilePath: string): Promise
   }
   try {
     const { stdout } = await execFileAsync("ps", ["-axo", "command="], {
-      maxBuffer: 1024 * 1024 * 8,
+      maxBuffer: processOutput.maxBuffer,
       env: POSIX_LOCALE_ENV
     });
 
@@ -583,7 +585,7 @@ if (!activated) {
 }
 `;
 
-  await execFileAsync("osascript", ["-l", "JavaScript", "-e", script], { signal });
+  await execFileAsync("osascript", ["-l", "JavaScript", "-e", script], { maxBuffer: processOutput.maxBuffer, signal });
 }
 
 export async function readIsolatedProfileUserName(profileRootPath: string): Promise<string | null> {
@@ -669,7 +671,7 @@ export async function launchTemporaryChromeWithCdp(userDataDir: string): Promise
   let stderr = "";
   let spawnError: Error | null = null;
   child.stderr?.on("data", (chunk: Buffer | string) => {
-    stderr += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+    stderr = (stderr + chunk.toString()).slice(-8192);
   });
   child.once("error", (error) => {
     spawnError = error instanceof Error ? error : new Error(String(error));

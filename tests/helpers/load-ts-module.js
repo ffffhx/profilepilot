@@ -40,7 +40,7 @@ function loadTsModule(relPath, options = {}) {
       }
 
       const resolvedTs = resolveRelativeTs(normalizedFile, request);
-      if (resolvedTs) {
+      if (resolvedTs && !resolvedTs.endsWith(".json")) {
         return loadFile(resolvedTs);
       }
 

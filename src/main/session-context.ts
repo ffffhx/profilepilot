@@ -1,3 +1,4 @@
+import processOutput from "../shared/process-output.json";
 import { createReadStream } from "node:fs";
 import { access, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -338,7 +339,7 @@ async function agentBrowserSockSession(pid: number): Promise<string | undefined>
   }
   try {
     const { stdout } = await execFileAsync("lsof", ["-a", "-p", String(pid), "-U", "-Fn"], {
-      maxBuffer: 1024 * 1024,
+      maxBuffer: processOutput.maxBuffer,
       timeout: PROCESS_LOOKUP_TIMEOUT_MS,
       killSignal: "SIGKILL"
     });
@@ -470,7 +471,7 @@ async function psCommand(pid: number): Promise<string | null> {
   }
   try {
     const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "command="], {
-      maxBuffer: 1024 * 1024,
+      maxBuffer: processOutput.maxBuffer,
       timeout: PROCESS_LOOKUP_TIMEOUT_MS,
       killSignal: "SIGKILL",
       env: POSIX_LOCALE_ENV
@@ -488,7 +489,7 @@ async function lsofCwd(pid: number): Promise<string | null> {
   }
   try {
     const { stdout } = await execFileAsync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], {
-      maxBuffer: 1024 * 1024,
+      maxBuffer: processOutput.maxBuffer,
       timeout: PROCESS_LOOKUP_TIMEOUT_MS,
       killSignal: "SIGKILL"
     });
@@ -552,7 +553,7 @@ async function lsofCodexRollouts(): Promise<string[]> {
   }
   try {
     const { stdout } = await execFileAsync("lsof", ["-c", "codex", "-Fn"], {
-      maxBuffer: 4 * 1024 * 1024,
+      maxBuffer: processOutput.maxBuffer,
       timeout: PROCESS_LOOKUP_TIMEOUT_MS,
       killSignal: "SIGKILL"
     });

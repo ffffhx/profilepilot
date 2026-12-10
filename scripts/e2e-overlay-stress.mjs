@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 #!/usr/bin/env node
 
 import { waitForTestChrome, cleanupRelaunchedTestChrome } from "./test-chrome-lifecycle.mjs";
@@ -566,7 +567,7 @@ async function sampleEstablishedConnections(port) {
   try {
     const { stdout } = await execFileAsync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:ESTABLISHED"], {
       timeout: 2500,
-      maxBuffer: 1024 * 1024
+      maxBuffer: processOutput.maxBuffer
     });
     const lines = stdout.split("\n").filter((line) => line.trim());
     const clientLines = lines

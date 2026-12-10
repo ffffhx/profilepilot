@@ -1,3 +1,4 @@
+import processOutput from "../../../src/shared/process-output.json" with { type: "json" };
 // All browser operations stay inside the user's ProfilePilot Gateway session.
 // Usage: node scripts/browser-check.mjs inspect|capture|integration --port 9225 --session NAME --extension ID
 import { spawnSync } from "node:child_process";
@@ -16,7 +17,7 @@ let restoreSettings;
 function cdp(method, params = {}, target) {
   const args = [cli, "browser", "--session", session, "--cdp", port, "cdp", "call", method, "--params-stdin"];
   if (target) args.push("--target", target);
-  const result = spawnSync(process.execPath, args, { input: JSON.stringify(params), encoding: "utf8", windowsHide: true, timeout: 35000, maxBuffer: 12 * 1024 * 1024 });
+  const result = spawnSync(process.execPath, args, { input: JSON.stringify(params), encoding: "utf8", windowsHide: true, timeout: 35000, maxBuffer: processOutput.maxBuffer });
   if (result.error) { controlInterrupted = true; throw result.error; }
   if (result.status !== 0) { controlInterrupted = true; throw new Error(result.stderr || result.stdout); }
   const parsed = JSON.parse(result.stdout);

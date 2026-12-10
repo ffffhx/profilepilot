@@ -1,3 +1,4 @@
+import processOutput from "../src/shared/process-output.json" with { type: "json" };
 // Explicit-target, installed-CLI acceptance. Creates only a local fixture tab.
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -14,7 +15,7 @@ const session = `acceptance-${randomUUID()}`;
 const output = path.resolve('artifacts/session-review-20261022'); await mkdir(output, {recursive:true});
 const invoke = async (args, expected = 0) => {
   let stdout='', stderr='', code=0;
-  try { ({stdout,stderr} = await promisify(execFile)(process.execPath,[cli,'browser',...args],{windowsHide:true,timeout:40000,maxBuffer:8*1024*1024})); }
+  try { ({stdout,stderr} = await promisify(execFile)(process.execPath,[cli,'browser',...args],{windowsHide:true,timeout:40000,maxBuffer:processOutput.maxBuffer})); }
   catch(e) { stdout=e.stdout||''; stderr=e.stderr||''; code=e.code; }
   if (expected === null) assert.ok(code === 0 || code === 1,stderr || stdout);
   else assert.equal(code,expected,stderr || stdout);

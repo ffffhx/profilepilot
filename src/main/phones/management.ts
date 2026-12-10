@@ -35,9 +35,9 @@ async function executeValidatedPhoneCommand(command: PhoneManagementCommand, ser
   if (command.method === "iphone-add") return service.iphones.add(command.params);
   if (command.method === "iphone-usb-start") return service.iphones.startUsb(command.params);
   if (command.method === "iphone-signing-setup") { z.object({}).strict().parse(command.params || {}); return service.iphones.signing.setup(); }
-  if (command.method === "iphone-sign-sideloadly") {
+  if (["iphone-sign-sideloadly", "iphone-renew-wda"].includes(command.method)) {
     const p = z.object({ udid: z.string(), bundleId: z.string().optional() }).strict().parse(command.params);
-    return service.iphones.maintain(p.udid, () => service.iphones.signing.repair(p.udid, p.bundleId));
+    return service.iphones.maintain(p.udid, () => command.method === "iphone-renew-wda" ? service.iphones.signing.renew(p.udid, p.bundleId) : service.iphones.signing.repair(p.udid, p.bundleId));
   }
   if (command.method === "iphone-usb-stop") return service.iphones.stopUsb(z.object({ udid: z.string() }).strict().parse(command.params).udid);
   if (command.method === "iphone-usb-status" || command.method === "iphone-prepare-wda") {

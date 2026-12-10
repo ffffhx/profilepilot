@@ -130,7 +130,7 @@ export interface PhonesApi {
   iphoneSelectFile(kind: "ipa"): Promise<string | null>;
   iphoneOpenGuide(kind: "driver" | "signer"): Promise<void>;
   iphoneShowArtifact(): Promise<void>;
-  iphoneSigningSetup(): Promise<{ ready: boolean }>;
+  iphoneSigningSetup(): Promise<{ ready: boolean; profiles?: import("./iphones").IphoneProfileStatus[] }>;
   iphoneSignSideloadly(udid: string, bundleId?: string): Promise<{ bundleId: string; expiresAt: string; nextStep: string }>;
   iphoneRevealDeveloperMode(udid: string): Promise<{ udid: string; nextStep: string }>;
   iphoneAdd(input: { endpoint: string; name?: string }): Promise<PhoneDevice>;

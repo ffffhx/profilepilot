@@ -7,7 +7,7 @@ import { phoneActionSchema, isPhoneRead } from "./actions";
 import { inspectScreenPng } from "./screenshot";
 import { iphoneAddSchema, iphoneSessionInput, requestWda, wdaSessionId, type WdaRequest } from "./iphone-wda";
 import { IphoneTools, iphoneUdid } from "./iphone-tools";
-import { IphoneUsb, iphoneBundleId } from "./iphone-usb";
+import { IphoneUsb, iphoneBundleId, iphoneUsbInput } from "./iphone-usb";
 import type { IphoneUsbStatus } from "../../shared/iphones";
 import { IphoneSigning } from "./iphone-signing";
 import { observeAfterAction } from '../action-feedback';
@@ -210,9 +210,12 @@ export class IphonesService {
     if (entry && active(entry)) await this.control(entry.device.id, "stop").catch(() => {});
     await this.usb.stop(udid);
   }
-  startUsb(input: unknown): IphoneUsbStatus {
+  async startUsb(raw: unknown): Promise<IphoneUsbStatus> {
+    const input = iphoneUsbInput.parse(raw);
     if (this.maintaining.size) throw new Error("正在安装或签名 iPhone 组件，请完成后再连接。");
-    return this.usb.start(input);
+    const profiles = await this.signing.profileStatuses(input.udid, input.bundleId);
+    if (this.maintaining.size) throw new Error("正在安装或签名 iPhone 组件，请完成后再连接。");
+    return this.usb.start(input, profiles);
   }
   async maintain<T>(udid: string, operation: () => Promise<T>): Promise<T> {
     iphoneUdid.parse(udid);
@@ -273,7 +276,7 @@ export class IphonesService {
   async connect(id: string): Promise<PhoneDevice> {
     const entry = this.entry(id);
     if (entry.saved.udid && this.usb.status().find(item => item.udid === entry.saved.udid)?.phase !== "ready") {
-      this.startUsb({ udid: entry.saved.udid, bundleId: entry.saved.bundleId, name: entry.saved.name });
+      await this.startUsb({ udid: entry.saved.udid, bundleId: entry.saved.bundleId, name: entry.saved.name });
       return structuredClone(entry.device);
     }
     entry.disconnected = false;

@@ -1,3 +1,4 @@
+import processOutput from "../../shared/process-output.json";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,7 +54,7 @@ export class Adb implements AdbRunner {
   runBinary(args: string[], timeout = 12000, signal?: AbortSignal): Promise<Buffer> {
     return new Promise((resolve, reject) => {
       const began = performance.now(), executable = this.executable, resolved = performance.now();
-      try { this.launch(executable, args, { windowsHide: true, timeout, signal, encoding: "buffer", maxBuffer: 24 * 1024 * 1024 }, (error, stdout, stderr) => {
+      try { this.launch(executable, args, { windowsHide: true, timeout, signal, encoding: "buffer", maxBuffer: processOutput.maxBuffer }, (error, stdout, stderr) => {
         if (error) reject(new Error(`手机画面获取失败：${error.code === "ENOENT" ? "未找到 Android Platform Tools" : stderr.toString("utf8").trim().slice(0, 300) || "连接中断或超时"}`));
         else resolve(stdout);
       }); } finally { recordLaunch(args, began, resolved); }
@@ -89,7 +90,7 @@ export class Adb implements AdbRunner {
     return new Promise((resolve, reject) => {
       const began = performance.now(), executable = this.executable, resolved = performance.now();
       let child;
-      try { child = this.launch(executable, args, { windowsHide: true, timeout, signal, encoding: "utf8", maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
+      try { child = this.launch(executable, args, { windowsHide: true, timeout, signal, encoding: "utf8", maxBuffer: processOutput.maxBuffer }, (error, stdout, stderr) => {
       if (error) {
         const wirelessEvidence: WirelessEvidence | undefined = ["pair", "connect", "mdns"].includes(args[0]) ? {
           exitCode: error.code ?? undefined,

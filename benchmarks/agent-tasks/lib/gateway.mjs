@@ -1,3 +1,4 @@
+import processOutput from "../../../src/shared/process-output.json" with { type: "json" };
 import { createRequire } from 'node:module';
 import { mkdtemp, mkdir, rm, readdir, readFile, writeFile } from 'node:fs/promises';
 import { execFile, spawn, spawnSync } from 'node:child_process';
@@ -266,7 +267,7 @@ export async function startEvaluationGateway({ headless = true } = {}, dependenc
     const command = async args => {
       const { stdout } = await runtime.exec(process.execPath, [cli, '--task-kind', 'verification', '--task-id', session, '--operation-id', randomUUID(),
         'browser', '--session', session, '--cdp', String(port), '--json', ...args], {
-        cwd: repo, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: 1024 * 1024, encoding: 'utf8'
+        cwd: repo, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, timeout: 45000, maxBuffer: processOutput.maxBuffer, encoding: 'utf8'
       });
       return JSON.parse(stdout.trim());
     };

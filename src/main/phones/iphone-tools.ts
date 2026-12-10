@@ -1,3 +1,4 @@
+import processOutput from "../../shared/process-output.json";
 import fs from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -19,12 +20,14 @@ export const iphoneUdid = z.string().regex(/^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{8}-[
 export type IphoneToolRunner = (executable: string, args: string[], timeoutMs?: number) => Promise<string>;
 const runTool: IphoneToolRunner = async (executable, args, timeoutMs = 15000) => {
   try {
-    const result = await exec(executable, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, encoding: "utf8",
+    const result = await exec(executable, args, { windowsHide: true, timeout: timeoutMs, maxBuffer: processOutput.maxBuffer, encoding: "utf8",
       env: toolEnvironment() });
     return result.stdout;
   } catch (error) {
     const failure = error as Error & { code?: string; killed?: boolean };
     // Command stderr can contain device pairing details. Return a bounded diagnosis instead.
+    if (failure.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+      throw Object.assign(new Error("iPhone USB 工具输出超过 32 MiB，请缩小查询范围。"), { code: failure.code });
     throw new Error(failure.killed ? "iPhone USB 查询超时，请解锁手机并确认已信任电脑。" : `iPhone USB 工具执行失败（${failure.code || "device-error"}），请确认 Apple 设备驱动、数据线和手机信任状态。`);
   }
 };

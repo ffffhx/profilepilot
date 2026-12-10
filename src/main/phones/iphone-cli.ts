@@ -7,6 +7,7 @@ ppilot phone iphone doctor
 ppilot phone iphone devices
 ppilot phone iphone prepare-wda
 ppilot phone iphone signing-setup
+ppilot phone iphone renew-wda --udid <UDID> [--bundle-id <bundleID>]  (macOS / Xcode)
 ppilot phone iphone sign-sideloadly --udid <UDID> [--bundle-id <bundleID>]
 ppilot phone iphone install-signed --udid <UDID> --ipa <已签名IPA路径>
 ppilot phone iphone usb-start --udid <UDID> [--bundle-id <bundleID>] [--name iPhone]

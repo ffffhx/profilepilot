@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import processOutput from "../../src/shared/process-output.json" with { type: "json" };
 import { mkdir, writeFile, readFile, rename, stat } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -68,7 +69,7 @@ async function codeVersion() {
   let commit = 'unavailable', dirty = null, dirtyStateHash = null;
   try {
     commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true }).trim();
-    const status = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+    const status = execFileSync('git', ['status', '--porcelain'], { cwd: repoRoot, encoding: 'utf8', windowsHide: true, maxBuffer: processOutput.maxBuffer });
     dirty = !!status.trim(); dirtyStateHash = hash(status);
   } catch {}
   return { commit, dirty, dirtyStateHash, codeHashes };

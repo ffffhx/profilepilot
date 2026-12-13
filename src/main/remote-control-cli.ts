@@ -1,8 +1,8 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import { RemoteControlConnection, RemoteSessionStore, remoteError, type RemoteSession } from "./remote-control-client";
 import { observeAfterAction } from './action-feedback';
 import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } from './control-cli-contract';
@@ -246,7 +246,7 @@ export async function runRemoteCli(args: string[], io: Io = process, runtime: Re
     }
   }
   if (!args.length || args.includes("--help") || args.includes("-h") || args[0] === "help") { io.stdout.write(remoteCliHelp()); return 0; }
-  const home = runtime.homeDir || os.homedir(), store = new RemoteSessionStore(home), connection = new RemoteControlConnection(runtime.env);
+  const home = runtime.homeDir || resolveProfilePilotHomeDir(undefined, runtime.env), store = new RemoteSessionStore(home, runtime.env), connection = new RemoteControlConnection(runtime.env);
   let command: RemoteCommand | undefined, saved: RemoteSession | undefined;
   const write = (value: unknown) => io.stdout.write(JSON.stringify(value, null, command?.json ? undefined : 2) + "\n");
   try {

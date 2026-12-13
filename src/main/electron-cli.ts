@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { parseBrowserCliRoute, runBrowserCli } from "./browser-cli";
@@ -26,9 +25,9 @@ export const electronCommands: ControlCliCommands = {
 
 interface ElectronTarget { id: string; name: string; port: number }
 
-export function listElectronTargets(homeDir = os.homedir()): ElectronTarget[] {
+export function listElectronTargets(homeDir?: string, env: NodeJS.ProcessEnv = process.env): ElectronTarget[] {
   let catalog;
-  try { catalog = JSON.parse(readFileSync(path.join(browserGatewayRoot(homeDir), "managed-profiles.json"), "utf8")); }
+  try { catalog = JSON.parse(readFileSync(path.join(browserGatewayRoot(homeDir, env), "managed-profiles.json"), "utf8")); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   if (!Array.isArray(catalog.profiles)) throw new Error("应用连接登记无法读取，请在 ProfilePilot 的本地应用中检查连接。");
   return catalog.profiles.filter((entry: Record<string, unknown>) =>
@@ -93,7 +92,7 @@ function normalizeManagementInput(input: string[]): string[] {
 export async function runElectronCli(
   rawInput: string[], io: Pick<NodeJS.Process, "stdout" | "stderr"> = process,
   env: NodeJS.ProcessEnv = process.env,
-  runtime: { targets?: () => ElectronTarget[]; browser?: typeof runBrowserCli; stdin?: Readable;
+  runtime: { targets?: () => ElectronTarget[]; browser?: typeof runBrowserCli; stdin?: Readable; homeDir?: string;
     request?: (command: LocalAppManagementCommand) => Promise<ProfilePilotManagementResponse> } = {}
 ): Promise<number> {
   const input = normalizeManagementInput(rawInput);
@@ -148,7 +147,7 @@ export async function runElectronCli(
     if (["profiles", "use", "connect", "disconnect", "close", "extension", "device", "bifrost", "profile"].includes(command)) {
       throw new Error("此命令属于浏览器管理；Electron 应用请用 list 查询目标，再用 --cdp 指定应用，结束任务用 complete 或 release。");
     }
-    const targets = () => (runtime.targets || (() => listElectronTargets(env.HOME || os.homedir())))();
+    const targets = () => (runtime.targets || (() => listElectronTargets(runtime.homeDir, env)))();
     if (command === "list") {
       if (route.port !== undefined || route.args.some((arg, index) => index !== route.commandIndex && arg !== "--json")) {
         throw new Error("用法：ppilot electron list [--json]");

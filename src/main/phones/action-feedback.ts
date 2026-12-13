@@ -1,11 +1,11 @@
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { PhoneActionResult } from '../../shared/phones';
+import { resolveProfilePilotHomeDir } from '../profilepilot-home';
 
 /** Keep binary images out of CLI text; a file error cannot turn input into failure. */
-export async function savePhoneFeedbackImage(value: PhoneActionResult, output?: string, home = os.homedir()): Promise<PhoneActionResult> {
+export async function savePhoneFeedbackImage(value: PhoneActionResult, output?: string, home = resolveProfilePilotHomeDir()): Promise<PhoneActionResult> {
   const image = value.observation as { base64?: string; mime?: string } | undefined;
   if (value.actionOutcome !== 'completed' || typeof image?.base64 !== 'string') return value;
   try {

@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { resolveProfilePilotDataDir } from "./profilepilot-home";
 
 const STATE_VERSION = 1;
 const TICKET_VERSION = 1;
@@ -183,8 +183,7 @@ export class BrowserGatewayControlPlane {
   private readonly onEvent?: (event: GatewayControlEvent) => void;
 
   constructor(options: BrowserGatewayControlOptions = {}) {
-    const homeDir = options.homeDir || os.homedir();
-    this.statePath = options.statePath || path.join(homeDir, ".profilepilot", "gateway", "state.json");
+    this.statePath = options.statePath || path.join(resolveProfilePilotDataDir(options.homeDir), "gateway", "state.json");
     this.secret = options.secret || randomBytes(32);
     this.ticketTtlMs = Math.max(1_000, options.ticketTtlMs || DEFAULT_TICKET_TTL_MS);
     this.now = options.now || Date.now;

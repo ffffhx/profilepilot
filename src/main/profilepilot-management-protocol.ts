@@ -14,6 +14,36 @@ export const PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES = 13 * 1024 * 1024;
 export const PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES = 9 * 1024 * 1024;
 // Basic mode returns native PNGs (at most 24 MiB), encoded as base64.
 export const PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES = 33 * 1024 * 1024;
+export const PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS = 35_000;
+export const PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS = 125_000;
+const MANAGEMENT_SERVER_TIMEOUT_HEADROOM_MS = 5_000;
+
+export function profilePilotManagementCommandTimeoutMs(
+  command: Partial<ProfilePilotManagementCommand> | undefined,
+  defaultTimeoutMs = PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS
+): number {
+  if (command?.action === "phone") {
+    const method = (command as { method?: unknown }).method;
+    if (method === "iphone-renew-wda") return 720_000;
+    if (method === "iphone-signing-setup" || method === "iphone-sign-sideloadly") return 360_000;
+    if (method === "iphone-setup" || method === "iphone-prepare-wda" || method === "iphone-install-signed") return 180_000;
+    if (method === "follow-command" && (command as { params?: { op?: unknown } }).params?.op === "setup") return 360_000;
+  }
+  if (command?.action === "desktop") return Math.max(defaultTimeoutMs, 60_000);
+  if (command?.action === "gpui" || command?.action === "local-app") return Math.max(defaultTimeoutMs, 90_000);
+  if (command?.action === "task.compact" || command?.action === "task.connection.test") return Math.max(defaultTimeoutMs, 120_000);
+  return defaultTimeoutMs;
+}
+
+export function profilePilotManagementServerTimeoutMs(
+  command: Partial<ProfilePilotManagementCommand> | undefined,
+  defaultTimeoutMs = PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS
+): number {
+  const commandTimeoutMs = profilePilotManagementCommandTimeoutMs(command, defaultTimeoutMs);
+  return commandTimeoutMs > defaultTimeoutMs
+    ? commandTimeoutMs + MANAGEMENT_SERVER_TIMEOUT_HEADROOM_MS
+    : defaultTimeoutMs;
+}
 
 export type ProfilePilotTaskCommand =
   | { action: "task.review.status" }

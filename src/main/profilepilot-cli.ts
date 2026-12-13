@@ -28,10 +28,12 @@ import {
   type DiagnosticLogLevel
 } from "./diagnostic-log";
 import {
+  PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES,
   PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
+  profilePilotManagementCommandTimeoutMs,
   profilePilotManagementSecretPath,
   profilePilotManagementSocketPath,
   type ProfilePilotManagementCommand,
@@ -49,7 +51,7 @@ import {
 import { controlRecovery } from "../shared/control-recovery";
 
 export const PROFILEPILOT_CLI_VERSION = packageMetadata.version;
-const REQUEST_TIMEOUT_MS = 35_000;
+const REQUEST_TIMEOUT_MS = PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS;
 const USAGE_EXIT_CODE = 2;
 const SERVER_UNAVAILABLE_EXIT_CODE = 69;
 const COMMAND_FAILED_EXIT_CODE = 1;
@@ -125,10 +127,16 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
     return args[0] === "adb" || phoneAdb ? runAdbCli(args.slice(phoneAdb ? 2 : 1), request, io, effectiveEnv) : runPhoneWrap(args.slice(2), request, io, effectiveEnv);
   }
   if (args[0] === "phone") {
-    return runPhoneCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 125_000)), io, runtime.stdin);
+    return runPhoneCli(
+      args.slice(1),
+      runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, profilePilotManagementCommandTimeoutMs(command, 125_000))),
+      io,
+      runtime.stdin
+    );
   }
   if (args[0] === "electron") {
     return runElectronCli(args.slice(1), io, effectiveEnv, {
+      homeDir: runtime.homeDir,
       request: runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000))
     });
   }
@@ -673,8 +681,8 @@ export async function requestProfilePilotManagement(
   homeDir?: string,
   env: NodeJS.ProcessEnv = process.env,
   // Desktop action --observe includes two admission checks, the input and two
-  // native reads. Its bounded stages can exceed the generic 35-second window.
-  timeoutMs = command.action === "phone" && command.method === "iphone-renew-wda" ? 720_000 : command.action === "phone" && ["iphone-signing-setup", "iphone-sign-sideloadly"].includes(command.method) ? 360_000 : command.action === "phone" && ["iphone-setup", "iphone-prepare-wda", "iphone-install-signed"].includes(command.method) ? 180_000 : command.action === "phone" && command.method === "follow-command" && (command.params as { op?: string })?.op === "setup" ? 360_000 : command.action === "desktop" ? 60_000 : REQUEST_TIMEOUT_MS,
+  // native reads. Long iPhone setup/signing/renew commands can take several minutes.
+  timeoutMs = profilePilotManagementCommandTimeoutMs(command, REQUEST_TIMEOUT_MS),
   signal?: AbortSignal
 ): Promise<ProfilePilotManagementResponse> {
   noteControlTraceCommand(command);

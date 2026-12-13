@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { resolveProfilePilotHomeDir } from "../profilepilot-home";
 import { xianyuSearchSchema, xianyuDetailSchema, xianyuRegionsSchema } from "./xianyu-schema";
 
 const query = z.string().trim().min(1).max(200);
@@ -134,7 +134,11 @@ export function siteAdaptersDirectory(options?: SiteCatalogOptions): string {
   if (envDir) {
     return path.resolve(envDir);
   }
-  const baseHome = options?.homeDir || process.env.PROFILEPILOT_GATEWAY_HOME || os.homedir();
+  const baseHome = options?.homeDir?.trim()
+    ? path.resolve(options.homeDir.trim())
+    : process.env.PROFILEPILOT_GATEWAY_HOME?.trim()
+      ? path.resolve(process.env.PROFILEPILOT_GATEWAY_HOME.trim())
+      : resolveProfilePilotHomeDir();
   return path.join(baseHome, ".profilepilot", "site-adapters");
 }
 

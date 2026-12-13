@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import os from "node:os";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import {
   assertConfiguredAgentAccessAllowedSync
 } from "./agent-browser-lease";
@@ -19,16 +19,21 @@ export async function ensureConfiguredGatewayProfileRunning(
   publicPort: number,
   status: GatewayControlResponse,
   env: NodeJS.ProcessEnv = process.env,
-  homeDir = env.HOME || os.homedir()
+  homeDir?: string
 ): Promise<GatewayControlResponse> {
-  const configured = assertConfiguredAgentAccessAllowedSync(publicPort, env, homeDir);
-  assertProtectedElectronPort(publicPort, homeDir);
+  const resolvedHome = homeDir?.trim()
+    ? path.resolve(homeDir.trim())
+    : env.PROFILEPILOT_GATEWAY_HOME?.trim()
+      ? path.resolve(env.PROFILEPILOT_GATEWAY_HOME.trim())
+      : resolveProfilePilotHomeDir(undefined, env);
+  const configured = assertConfiguredAgentAccessAllowedSync(publicPort, env, resolvedHome);
+  assertProtectedElectronPort(publicPort, resolvedHome);
   const activePorts = Array.isArray(status.ports) ? status.ports.map(Number) : [];
   if (activePorts.includes(publicPort)) return status;
-  const electron = managedElectronPorts(homeDir).find(profile => profile.publicPort === publicPort);
+  const electron = managedElectronPorts(resolvedHome).find(profile => profile.publicPort === publicPort);
   if (electron) {
-    await requestBrowserGateway({ action: "reconnect-electron", publicPort }, { homeDir, timeoutMs: 5000 });
-    return requestBrowserGateway({ action: "status" }, { homeDir, timeoutMs: 1500 });
+    await requestBrowserGateway({ action: "reconnect-electron", publicPort }, { homeDir: resolvedHome, timeoutMs: 5000 });
+    return requestBrowserGateway({ action: "status" }, { homeDir: resolvedHome, timeoutMs: 1500 });
   }
 
   if (!configured) {
@@ -70,12 +75,12 @@ export async function ensureConfiguredGatewayProfileRunning(
       ...proxyArgs,
       ...launchPlan.launchArgs
     ]
-  }, { homeDir, timeoutMs: 8_000 });
-  await waitForCdp(publicPort, 6_000, homeDir);
+  }, { homeDir: resolvedHome, timeoutMs: 8_000 });
+  await waitForCdp(publicPort, 6_000, resolvedHome);
   if (launchPlan.runtimeLoadPaths.length) {
-    await loadUnpackedExtensionsOverCdp(publicPort, launchPlan.runtimeLoadPaths, homeDir);
+    await loadUnpackedExtensionsOverCdp(publicPort, launchPlan.runtimeLoadPaths, resolvedHome);
   }
-  return requestBrowserGateway({ action: "status" }, { homeDir, timeoutMs: 1_500 });
+  return requestBrowserGateway({ action: "status" }, { homeDir: resolvedHome, timeoutMs: 1_500 });
 }
 
 export function gatewayDriverError(
@@ -87,14 +92,14 @@ export function gatewayDriverError(
   return error;
 }
 
-export function managedElectronPorts(homeDir = os.homedir()): Array<{ publicPort: number; electronCdpPort: number }> {
+export function managedElectronPorts(homeDir?: string): Array<{ publicPort: number; electronCdpPort: number }> {
   try {
     const catalog = JSON.parse(readFileSync(path.join(browserGatewayRoot(homeDir), "managed-profiles.json"), "utf8"));
     return (Array.isArray(catalog.profiles) ? catalog.profiles : []).filter((item: { publicPort: number; electronCdpPort: number }) =>
       validPort(item.publicPort) && validPort(item.electronCdpPort));
   } catch { return []; }
 }
-export function assertProtectedElectronPort(publicPort: number, homeDir = os.homedir()): void {
+export function assertProtectedElectronPort(publicPort: number, homeDir?: string): void {
   const electron = managedElectronPorts(homeDir).find(profile => profile.electronCdpPort === publicPort);
   if (electron) throw gatewayDriverError("ELECTRON_USE_GATEWAY_PORT", `这是 Electron 原始调试端口；请使用受保护的 Agent 端口：--cdp ${electron.publicPort}`);
 }

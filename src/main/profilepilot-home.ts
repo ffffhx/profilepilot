@@ -56,7 +56,15 @@ function hasActiveProfilePilotArtifacts(
     path.join(dotDir, "management", "secret"),
     path.join(dotDir, "cli", "profilepilot-cli.cjs"),
     path.join(dotDir, "cli", "browser-service-launch.json"),
-    path.join(dotDir, "gateway", "state.json")
+    path.join(dotDir, "gateway", "state.json"),
+    path.join(dotDir, "gateway", "managed-profiles.json"),
+    path.join(dotDir, "gateway", "control.sock"),
+    path.join(dotDir, "runtime-profiles.json"),
+    path.join(dotDir, "profile-leases"),
+    path.join(dotDir, "agent-control"),
+    path.join(dotDir, "agent-sessions"),
+    path.join(dotDir, "remote", "sessions"),
+    path.join(candidateHome, ".agent-browser")
   ];
   if (platform === "darwin") {
     const appDir = path.join(candidateHome, "Library", "Application Support", "ProfilePilot");
@@ -91,6 +99,18 @@ function canonicalizeSymlinkedHome(
       const realDot = realpathSync(dotDir);
       if (path.basename(realDot) === ".profilepilot") {
         return { homeDir: path.dirname(realDot), profilePilotDir: realDot };
+      }
+    }
+  } catch {
+    // Ignore missing or unreadable symlink.
+  }
+  const agentBrowserDir = path.join(candidateHome, ".agent-browser");
+  try {
+    if (lstatSync(agentBrowserDir).isSymbolicLink()) {
+      const realAgentBrowser = realpathSync(agentBrowserDir);
+      if (path.basename(realAgentBrowser) === ".agent-browser") {
+        const homeDir = path.dirname(realAgentBrowser);
+        return { homeDir, profilePilotDir: path.join(homeDir, ".profilepilot") };
       }
     }
   } catch {

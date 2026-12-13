@@ -1,6 +1,6 @@
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
+import { resolveProfilePilotHomeDir } from "../profilepilot-home";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { appendFile, mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { watch } from "node:fs";
@@ -38,8 +38,11 @@ function isBearerAuthorized(authorization: string | undefined, expectedToken: st
   const expected = Buffer.from(expectedToken, "utf8");
   return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
-const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-export const engineRoot = (env = process.env) => path.resolve(env.AGENT_BROWSER_SOCKET_DIR || path.join(env.HOME || os.homedir(), ".agent-browser"));
+const alive = (pid: number) => {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { const code = (error as NodeJS.ErrnoException)?.code; return code === "EPERM" || code === "EACCES"; }
+};
+export const engineRoot = (env = process.env) => path.resolve(env.AGENT_BROWSER_SOCKET_DIR || path.join(resolveProfilePilotHomeDir(undefined, env), ".agent-browser"));
 function recordPath(root: string, session: string) { return path.join(root, `${session}.engine.json`); }
 async function readRecord(root: string, session: string): Promise<ServiceRecord | undefined> {
   try {

@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
-import os from "node:os";
+import path from "node:path";
+import { resolveProfilePilotHomeDir } from "../profilepilot-home";
 import {
   acquireAgentBrowserProfileLeaseSync,
   releaseAgentBrowserProfileLeaseSync
@@ -40,7 +41,9 @@ export async function runGatewaySiteCli(
   if (tail.length !== 2 || !["--params", "--params-file"].includes(tail[0])) throw new Error("site 需要 --params-file PATH 或 --params JSON。");
   const raw = tail[0] === "--params-file" ? readFileSync(tail[1], "utf8") : tail[1];
   if (raw.length > 16000) throw new Error("网站读取参数过大。");
-  const homeDir = env.PROFILEPILOT_GATEWAY_HOME || env.HOME || os.homedir();
+  const homeDir = env.PROFILEPILOT_GATEWAY_HOME?.trim()
+    ? path.resolve(env.PROFILEPILOT_GATEWAY_HOME.trim())
+    : resolveProfilePilotHomeDir(undefined, env);
   const adaptersDir = env.PROFILEPILOT_SITE_ADAPTERS_DIR?.trim() || undefined;
   const input = JSON.parse(raw.replace(/^\uFEFF/, ""));
   planSiteAdapter(input, { homeDir, adaptersDir });

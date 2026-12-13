@@ -3,8 +3,8 @@ import { randomBytes } from "node:crypto";
 import { accessSync, chmodSync, constants as fsConstants, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import net, { type Socket } from "node:net";
-import os from "node:os";
 import path from "node:path";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import {
   BrowserGatewayControlError,
   BrowserGatewayControlPlane,
@@ -92,12 +92,14 @@ export class BrowserGatewayDaemon {
   private routeRegistration: Promise<unknown> = Promise.resolve();
 
   constructor(
-    homeDir = process.env.PROFILEPILOT_GATEWAY_HOME || os.homedir(),
+    homeDir?: string,
     options: BrowserGatewayDaemonOptions = {}
   ) {
-    this.homeDir = homeDir;
-    this.root = browserGatewayRoot(homeDir);
-    this.socketPath = browserGatewaySocketPath(homeDir);
+    const explicitHome = homeDir?.trim() || process.env.PROFILEPILOT_GATEWAY_HOME?.trim() || undefined;
+    const resolvedHome = explicitHome ? path.resolve(explicitHome) : resolveProfilePilotHomeDir(undefined, process.env);
+    this.homeDir = resolvedHome;
+    this.root = browserGatewayRoot(resolvedHome);
+    this.socketPath = browserGatewaySocketPath(resolvedHome);
     this.pidPath = path.join(this.root, "daemon.pid");
     this.lockPath = path.join(this.root, "daemon.lock");
     this.managedProfilesPath = path.join(this.root, "managed-profiles.json");
@@ -111,17 +113,17 @@ export class BrowserGatewayDaemon {
     this.driverReconnectGraceMs = Number.isFinite(options.driverReconnectGraceMs) && Number(options.driverReconnectGraceMs) > 0
       ? Math.floor(Number(options.driverReconnectGraceMs))
       : DEFAULT_DRIVER_RECONNECT_GRACE_MS;
-    this.driverLifecycle = options.driverLifecycle || createBrowserGatewayDriverLifecycle(homeDir);
+    this.driverLifecycle = options.driverLifecycle || createBrowserGatewayDriverLifecycle(resolvedHome);
     this.allowTestBrowserExecutable = options.allowTestBrowserExecutable ?? (
       process.env.PROFILEPILOT_ALLOW_TEST_BROWSER_EXECUTABLE === "1" || Boolean(options.focusProfileWindow)
     );
     mkdirSync(this.root, { recursive: true, mode: 0o700 });
     this.loadManagedProfiles();
-    this.internalSecret = loadOrCreateSecret(browserGatewaySecretPath(homeDir));
-    this.controlToken = loadOrCreateSecret(browserGatewayControlTokenPath(homeDir));
+    this.internalSecret = loadOrCreateSecret(browserGatewaySecretPath(resolvedHome));
+    this.controlToken = loadOrCreateSecret(browserGatewayControlTokenPath(resolvedHome));
     let gatewayRef: BrowserGatewayServer | null = null;
     this.control = new BrowserGatewayControlPlane({
-      homeDir,
+      homeDir: resolvedHome,
       statePath: path.join(this.root, "state.json"),
       onEvent: (event) => {
         gatewayRef?.handleControlEvent(event);

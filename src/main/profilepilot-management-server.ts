@@ -4,7 +4,7 @@ import { writeControlTrace } from "./control-trace";
 import { controlRecovery, parseControlRecovery, type ControlRecovery } from "../shared/control-recovery";
 import { promises as fs } from "node:fs";
 import net from "node:net";
-import os from "node:os";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import type { AppState, PublicProfile, StoredProfile } from "../shared/types";
 import type { ProfileManager } from "./profile-manager";
 import { normalizeCdpPortInput } from "./cdp-client";
@@ -20,6 +20,7 @@ import type { GpuiService } from "./gpui/service";
 import type { LocalAppsService } from "./local-apps/service";
 import { executeLocalAppManagementCommand } from "./local-apps/management";
 import {
+  PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
   PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
@@ -27,13 +28,14 @@ import {
   PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
   profilePilotManagementRoot,
   profilePilotManagementSecretPath,
+  profilePilotManagementServerTimeoutMs,
   profilePilotManagementSocketPath,
   type ProfilePilotManagementCommand,
   type ProfilePilotManagementRequest,
   type ProfilePilotManagementResponse
 } from "./profilepilot-management-protocol";
 
-const REQUEST_TIMEOUT_MS = 125_000;
+const REQUEST_TIMEOUT_MS = PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS;
 const CLOSE_TIMEOUT_MS = 2_000;
 
 type ManagementProfileManager = Pick<
@@ -50,6 +52,7 @@ export interface ProfilePilotManagementServerOptions {
   getLocalAppsService?: () => LocalAppsService | undefined;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
+  requestTimeoutMs?: number;
   appVersion?: string;
   appLifecycle?: { status(): Record<string, unknown>; request(method: "quit" | "restart"): void };
   onMutation?: () => void;
@@ -63,8 +66,11 @@ export interface ProfilePilotManagementServerHandle {
 export async function startProfilePilotManagementServer(
   options: ProfilePilotManagementServerOptions
 ): Promise<ProfilePilotManagementServerHandle> {
-  const homeDir = options.homeDir || os.homedir();
   const env = options.env || process.env;
+  const homeDir = options.homeDir || resolveProfilePilotHomeDir(undefined, env);
+  const requestTimeoutMs = Number.isFinite(options.requestTimeoutMs) && Number(options.requestTimeoutMs) > 0
+    ? Math.floor(Number(options.requestTimeoutMs))
+    : REQUEST_TIMEOUT_MS;
   const root = profilePilotManagementRoot(homeDir, env);
   const socketPath = profilePilotManagementSocketPath(homeDir, env);
   const token = await ensureManagementSecret(homeDir, env);
@@ -85,7 +91,7 @@ export async function startProfilePilotManagementServer(
     // A reset connection must not turn into an uncaught desktop error.
     socket.on("error", () => socket.destroy());
     socket.setEncoding("utf8");
-    socket.setTimeout(REQUEST_TIMEOUT_MS, () => socket.destroy());
+    socket.setTimeout(requestTimeoutMs, () => socket.destroy());
     let buffer = "";
     let handled = false;
     socket.on("data", (chunk: string) => {
@@ -108,7 +114,8 @@ export async function startProfilePilotManagementServer(
         if (!follow && Buffer.byteLength(line, "utf8") > PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES) {
           writeResponse(socket, errorResponse("unknown", "MANAGEMENT_REQUEST_TOO_LARGE", "管理请求超过大小限制。")); return;
         }
-        if (follow && command.params?.op === "setup") socket.setTimeout(360_000);
+        const serverTimeoutMs = profilePilotManagementServerTimeoutMs(command, requestTimeoutMs);
+        if (serverTimeoutMs > requestTimeoutMs) socket.setTimeout(serverTimeoutMs);
         if (command?.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method)) maxResponseBytes = PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES;
         if (command?.action === "phone" && (command.method === "basic-action" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) maxResponseBytes = PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES;
         if (command?.action === "desktop") maxResponseBytes = 4 * 1024 * 1024;
@@ -388,7 +395,7 @@ async function handleRequestLine(
     if (["phone", "desktop", "gpui", "local-app"].includes(request.command.action)) {
       const command = request.command as any, params = command.params;
       const route = command.action === "local-app" ? "electron" : command.action;
-      writeControlTrace(profilePilotManagementRoot(options.homeDir || os.homedir(), options.env || process.env), route, {
+      writeControlTrace(profilePilotManagementRoot(options.homeDir, options.env || process.env), route, {
         requestId: id, sessionId: params?.sessionId || command.session, target: params?.id || command.windowId || command.target || command.selector, generation: params?.generation,
         method: command.method, actionKind: params?.action?.kind || params?.kind || command.tool,
         actionRequestId: params?.requestId || command.requestId, durationMs: Date.now() - startedAt, code: failureCode,

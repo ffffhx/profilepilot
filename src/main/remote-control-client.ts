@@ -1,8 +1,8 @@
 import { promises as fs } from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
+import { resolveProfilePilotDataDir } from "./profilepilot-home";
 
 export const remoteError = (code: string, message = code) => Object.assign(new Error(message), { code });
 const idPattern = /^[a-f0-9]{32}$/;
@@ -11,7 +11,7 @@ export interface RemoteSession {
 }
 export class RemoteSessionStore {
   readonly directory: string;
-  constructor(home = os.homedir()) { this.directory = path.join(home, ".profilepilot", "remote", "sessions"); }
+  constructor(home?: string, env: NodeJS.ProcessEnv = process.env) { this.directory = path.join(resolveProfilePilotDataDir(home, env), "remote", "sessions"); }
   private file(id: string) {
     if (!idPattern.test(id)) throw remoteError("REMOTE_INVALID_SESSION", "请使用 connect 返回的会话 ID。");
     return path.join(this.directory, `${id}.json`);

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
+import { resolveProfilePilotHomeDir } from '../profilepilot-home';
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from '../profilepilot-management-protocol';
 import { desktopCommandSchema, type DesktopCommand } from './service';
 import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } from '../control-cli-contract';
@@ -97,7 +97,7 @@ function normalizeDesktopArgs(args: string[]): string[] {
 }
 
 type Request = (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>;
-export async function runDesktopCli(rawArgs: string[], request: Request, io: Pick<NodeJS.Process, 'stdout' | 'stderr'> = process, input: Readable = process.stdin, home = os.homedir()): Promise<number> {
+export async function runDesktopCli(rawArgs: string[], request: Request, io: Pick<NodeJS.Process, 'stdout' | 'stderr'> = process, input: Readable = process.stdin, home = resolveProfilePilotHomeDir()): Promise<number> {
   const args = normalizeDesktopArgs(rawArgs);
   const write = (value: unknown) => io.stdout.write(JSON.stringify(value, null, args.includes('--json') ? undefined : 2) + '\n');
   try {

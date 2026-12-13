@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import type { GatewayControlEvent } from "./browser-gateway-control";
 import type { GatewayDriverKind } from "./browser-gateway-control";
@@ -128,7 +127,7 @@ export interface GatewayEventSubscription {
   close(): void;
 }
 
-import { resolveProfilePilotDataDir } from "./profilepilot-home";
+import { resolveProfilePilotDataDir, resolveProfilePilotHomeDir } from "./profilepilot-home";
 
 export function browserGatewayRoot(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
   return path.join(resolveProfilePilotDataDir(homeDir, env), "gateway");
@@ -159,12 +158,12 @@ export function readBrowserGatewayControlToken(homeDir?: string, env: NodeJS.Pro
   }
 }
 
-export function browserGatewayDaemonIdentityPath(sessionId: string, homeDir = os.homedir()): string {
+export function browserGatewayDaemonIdentityPath(sessionId: string, homeDir?: string): string {
   const safeSession = safeGatewayId(sessionId, "sessionId");
   return path.join(browserGatewayRoot(homeDir), "agent-daemons", `${safeSession}.id`);
 }
 
-export function readOrCreateBrowserGatewayDaemonIdentity(sessionId: string, homeDir = os.homedir()): string {
+export function readOrCreateBrowserGatewayDaemonIdentity(sessionId: string, homeDir?: string): string {
   const filePath = browserGatewayDaemonIdentityPath(sessionId, homeDir);
   try {
     const current = readFileSync(filePath, "utf8").trim();
@@ -191,11 +190,11 @@ export function readOrCreateBrowserGatewayDaemonIdentity(sessionId: string, home
   return value;
 }
 
-export function clearBrowserGatewayDaemonIdentity(sessionId: string, homeDir = os.homedir()): void {
+export function clearBrowserGatewayDaemonIdentity(sessionId: string, homeDir?: string): void {
   rmSync(browserGatewayDaemonIdentityPath(sessionId, homeDir), { force: true });
 }
 
-export function readBrowserGatewayInternalSecret(homeDir = os.homedir()): string | null {
+export function readBrowserGatewayInternalSecret(homeDir?: string): string | null {
   try {
     const value = readFileSync(browserGatewaySecretPath(homeDir), "utf8").trim();
     return value || null;
@@ -213,7 +212,7 @@ export function requestBrowserGateway(
   if (request.action === "raw-cdp" && !isRawCdpMethodAllowed(request.method)) {
     return Promise.reject(gatewayClientError("RAW_CDP_METHOD_DENIED", `Raw CDP method denied: ${request.method}`));
   }
-  const homeDir = options.homeDir || os.homedir();
+  const homeDir = options.homeDir;
   const socketPath = browserGatewaySocketPath(homeDir);
   const timeoutMs = options.timeoutMs || DEFAULT_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
@@ -268,7 +267,7 @@ export function subscribeBrowserGatewayEvents(
   },
   options: { homeDir?: string; timeoutMs?: number } = {}
 ): GatewayEventSubscription {
-  const homeDir = options.homeDir || os.homedir();
+  const homeDir = options.homeDir;
   const socket = net.createConnection(browserGatewaySocketPath(homeDir));
   let buffer = "";
   let closedByCaller = false;
@@ -364,7 +363,7 @@ interface GatewayStartOptions {
 const pendingStarts = new Map<string, Promise<GatewayControlResponse>>();
 
 export function ensureBrowserGatewayDaemon(options: GatewayStartOptions = {}): Promise<GatewayControlResponse> {
-  const key = JSON.stringify([browserGatewayRoot(options.homeDir || os.homedir()), options.runtimePath, options.daemonScriptPath, options.timeoutMs]);
+  const key = JSON.stringify([browserGatewayRoot(options.homeDir), options.runtimePath, options.daemonScriptPath, options.timeoutMs]);
   const existing = pendingStarts.get(key);
   if (existing) return existing;
   const pending = startBrowserGateway(options).finally(() => pendingStarts.delete(key));
@@ -373,7 +372,7 @@ export function ensureBrowserGatewayDaemon(options: GatewayStartOptions = {}): P
 }
 
 async function startBrowserGateway(options: GatewayStartOptions): Promise<GatewayControlResponse> {
-  const homeDir = options.homeDir || os.homedir();
+  const homeDir = resolveProfilePilotHomeDir(options.homeDir);
   let incompatiblePid: number | null = null;
   try {
     const current = await requestBrowserGateway({ action: "ping" }, { homeDir, timeoutMs: 500 });
@@ -447,7 +446,7 @@ async function startBrowserGateway(options: GatewayStartOptions): Promise<Gatewa
   throw lastError instanceof Error ? lastError : gatewayClientError("GATEWAY_UNAVAILABLE", "无法启动 ProfilePilot Gateway");
 }
 
-export function gatewayHttpHeaders(homeDir = os.homedir()): Record<string, string> {
+export function gatewayHttpHeaders(homeDir?: string): Record<string, string> {
   const secret = readBrowserGatewayInternalSecret(homeDir);
   return secret ? { "x-profilepilot-internal": secret } : {};
 }

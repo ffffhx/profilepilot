@@ -29,6 +29,7 @@ import {
   writeAgentBrowserCommandStateSync,
   writeAgentBrowserSessionActivitySync
 } from "./agent-browser-session";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import {
   acquireAgentBrowserProfileLeaseSync,
   assertConfiguredAgentAccessAllowedSync,
@@ -128,7 +129,9 @@ const OPTIONS_WITH_VALUES = new Set([
 ]);
 const SAFE_SESSION_RE = /^[A-Za-z0-9._-]+$/;
 function gatewayHome(env: NodeJS.ProcessEnv = process.env): string {
-  return env.PROFILEPILOT_GATEWAY_HOME || env.HOME || os.homedir();
+  const explicitGatewayHome = env.PROFILEPILOT_GATEWAY_HOME?.trim();
+  if (explicitGatewayHome) return path.resolve(explicitGatewayHome);
+  return resolveProfilePilotHomeDir(undefined, env);
 }
 // Handoff can drain a command, clear emulation, and reveal/focus the target in
 // three separately bounded phases. Do not abandon the control RPC mid-transition.

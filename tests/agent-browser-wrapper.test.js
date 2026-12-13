@@ -1616,7 +1616,7 @@ test("agent-browser wrapper hard-stops when no available alternative Profile exi
     acquiredAt: "2026-07-10T00:00:00.000Z",
     updatedAt: "2026-07-10T00:00:00.000Z",
     expiresAt: "2026-07-10T00:30:00.000Z"
-  }, "cc-second", ["snapshot"], { HOME: home });
+  }, "cc-second", ["snapshot"], { HOME: home, PROFILEPILOT_HOME: home });
 
   assert.match(output, /"hard_stop": true/);
   assert.match(output, /"retryable_with_alternative_profile": false/);

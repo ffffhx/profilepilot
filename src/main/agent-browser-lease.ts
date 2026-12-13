@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   mkdirSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync
@@ -31,6 +33,8 @@ const LEASE_FILE_RE = /^cdp-(\d+)\.json$/;
 const MUTEX_STALE_MS = 5_000;
 const MUTEX_WAIT_MS = 2_000;
 const MUTEX_POLL_MS = 10;
+const MUTEX_OWNER_FILE = "owner.json";
+const MUTEX_RECLAIM_FILE = ".reclaim";
 const RUNTIME_SNAPSHOT_VERSION = 1;
 const RUNTIME_SNAPSHOT_MAX_AGE_MS = 30_000;
 const RUNTIME_SNAPSHOT_HEARTBEAT_MS = 10_000;
@@ -1100,39 +1104,206 @@ function normalizeLease(input: Partial<AgentBrowserProfileLease>): AgentBrowserP
   return lease;
 }
 
-function withLeaseMutexSync<T>(homeDir: string, cdpPort: number, action: () => T): T {
+export interface LeaseMutexOwner {
+  pid: number;
+  nonce: string;
+  createdAt: number;
+}
+
+export interface LeaseMutexOptions {
+  staleMs?: number;
+  waitMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  isPidAlive?: (pid: number) => boolean;
+  createNonce?: () => string;
+}
+
+export function withLeaseMutexSync<T>(
+  homeDir: string,
+  cdpPort: number,
+  action: () => T,
+  options: LeaseMutexOptions = {}
+): T {
   const dir = agentBrowserProfileLeaseDir(homeDir);
   const lockPath = path.join(dir, `cdp-${cdpPort}.lock`);
+  const staleMs = options.staleMs ?? MUTEX_STALE_MS;
+  const waitMs = options.waitMs ?? MUTEX_WAIT_MS;
+  const pollMs = options.pollMs ?? MUTEX_POLL_MS;
+  const now = options.now ?? Date.now;
+  const isPidAlive = options.isPidAlive ?? isProcessAlive;
+  const nonce = options.createNonce ? options.createNonce() : randomUUID();
   mkdirSync(dir, { recursive: true });
-  const deadline = Date.now() + MUTEX_WAIT_MS;
+  const deadline = now() + waitMs;
+  let ownerWritten = false;
   while (true) {
     try {
       mkdirSync(lockPath);
+      try {
+        writeLeaseMutexOwnerSync(lockPath, { pid: process.pid, nonce, createdAt: now() });
+        ownerWritten = true;
+      } catch (writeError) {
+        // Only remove the lock dir if it is still empty; never recursively delete another owner's dir.
+        try { rmdirSync(lockPath); } catch { /* ignore */ }
+        throw writeError;
+      }
       break;
     } catch (error) {
       if (errorCode(error) !== "EEXIST") {
         throw error;
       }
-      if (isStaleMutex(lockPath)) {
-        const stalePath = `${lockPath}.stale-${process.pid}-${Date.now()}`;
-        try {
-          renameSync(lockPath, stalePath);
-          rmSync(stalePath, { recursive: true, force: true });
-          continue;
-        } catch {
-          // 另一个进程先释放/回收了锁，继续正常等待。
-        }
+      if (tryReclaimStaleMutexSync(lockPath, staleMs, now, isPidAlive)) {
+        continue;
       }
-      if (Date.now() >= deadline) {
+      if (now() >= deadline) {
         throw new Error(`Profile lease mutex timeout for CDP ${cdpPort}`);
       }
-      sleepSync(MUTEX_POLL_MS);
+      sleepSync(pollMs);
     }
   }
   try {
     return action();
   } finally {
-    rmSync(lockPath, { recursive: true, force: true });
+    if (ownerWritten) {
+      releaseLeaseMutexSync(lockPath, process.pid, nonce);
+    }
+  }
+}
+
+function writeLeaseMutexOwnerSync(lockPath: string, owner: LeaseMutexOwner): void {
+  const ownerPath = path.join(lockPath, MUTEX_OWNER_FILE);
+  const tempPath = path.join(lockPath, `owner.${owner.nonce}.tmp`);
+  try {
+    writeFileSync(tempPath, `${JSON.stringify(owner)}\n`, { mode: 0o600 });
+    renameSync(tempPath, ownerPath);
+  } finally {
+    rmSync(tempPath, { force: true });
+  }
+}
+
+export function readLeaseMutexOwnerSync(lockPath: string): LeaseMutexOwner | null {
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(lockPath, MUTEX_OWNER_FILE), "utf8")) as Partial<LeaseMutexOwner>;
+    const pid = normalizePid(parsed.pid);
+    const nonce = nonEmptyString(parsed.nonce);
+    const createdAt = typeof parsed.createdAt === "number" && Number.isFinite(parsed.createdAt) ? parsed.createdAt : undefined;
+    if (!pid || !nonce || createdAt === undefined) {
+      return null;
+    }
+    return { pid, nonce, createdAt };
+  } catch {
+    return null;
+  }
+}
+
+function inspectMutexStaleness(
+  lockPath: string,
+  staleMs: number,
+  now: () => number,
+  isPidAlive: (pid: number) => boolean
+): { stale: false } | { stale: true; expectedNonce: string | null } {
+  const owner = readLeaseMutexOwnerSync(lockPath);
+  if (owner) {
+    // Never reclaim a lock whose holder process is still alive (even after staleMs).
+    if (isPidAlive(owner.pid)) {
+      return { stale: false };
+    }
+    return { stale: true, expectedNonce: owner.nonce };
+  }
+  // Missing or corrupt owner metadata (legacy lock or crash between mkdir and owner write):
+  // wait for staleMs so we never race with a fresh holder currently writing owner.json.
+  try {
+    if (now() - statSync(lockPath).mtimeMs >= staleMs) {
+      return { stale: true, expectedNonce: null };
+    }
+  } catch {
+    return { stale: false };
+  }
+  return { stale: false };
+}
+
+function acquireReclaimClaimSync(claimPath: string, staleMs: number, now: () => number): boolean {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(claimPath, `${process.pid}:${now()}\n`, { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST" || attempt > 0) {
+        return false;
+      }
+      try {
+        if (now() - statSync(claimPath).mtimeMs < staleMs) {
+          return false;
+        }
+        rmSync(claimPath, { force: true });
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+function tryReclaimStaleMutexSync(
+  lockPath: string,
+  staleMs: number,
+  now: () => number,
+  isPidAlive: (pid: number) => boolean
+): boolean {
+  const verdict = inspectMutexStaleness(lockPath, staleMs, now, isPidAlive);
+  if (!verdict.stale) {
+    return false;
+  }
+  const claimPath = path.join(lockPath, MUTEX_RECLAIM_FILE);
+  if (!acquireReclaimClaimSync(claimPath, staleMs, now)) {
+    return false;
+  }
+  // Re-verify after claiming so a newly created live lock is never renamed away.
+  const currentOwner = readLeaseMutexOwnerSync(lockPath);
+  const stillMatches = verdict.expectedNonce !== null
+    ? currentOwner?.nonce === verdict.expectedNonce && !isPidAlive(currentOwner.pid)
+    : currentOwner === null;
+  if (!stillMatches) {
+    rmSync(claimPath, { force: true });
+    return false;
+  }
+  const stalePath = `${lockPath}.stale-${process.pid}-${now()}-${randomUUID().slice(0, 8)}`;
+  try {
+    renameSync(lockPath, stalePath);
+    rmSync(stalePath, { recursive: true, force: true });
+    return true;
+  } catch {
+    rmSync(claimPath, { force: true });
+    return false;
+  }
+}
+
+export function releaseLeaseMutexSync(lockPath: string, expectedPid: number, expectedNonce: string): boolean {
+  const owner = readLeaseMutexOwnerSync(lockPath);
+  if (!owner || owner.pid !== expectedPid || owner.nonce !== expectedNonce) {
+    return false;
+  }
+  const releasingPath = `${lockPath}.release-${expectedPid}-${expectedNonce}`;
+  try {
+    renameSync(lockPath, releasingPath);
+    rmSync(releasingPath, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return false;
+    }
+    // Windows fallback when a concurrent reader briefly holds a handle inside lockPath:
+    // re-verify ownership immediately before deleting.
+    const confirmed = readLeaseMutexOwnerSync(lockPath);
+    if (!confirmed || confirmed.pid !== expectedPid || confirmed.nonce !== expectedNonce) {
+      return false;
+    }
+    try {
+      rmSync(lockPath, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -1245,21 +1416,27 @@ function waitUntilProcessGoneSync(pid: number, timeoutMs: number): boolean {
   return !isProcessAlive(pid);
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
+  if (!normalizePid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return errorCode(error) === "EPERM";
+    const code = errorCode(error);
+    return code === "EPERM" || code === "EACCES";
   }
 }
 
-function isStaleMutex(lockPath: string): boolean {
-  try {
-    return Date.now() - statSync(lockPath).mtimeMs >= MUTEX_STALE_MS;
-  } catch {
-    return false;
-  }
+export function isStaleMutex(
+  lockPath: string,
+  options: { staleMs?: number; now?: () => number; isPidAlive?: (pid: number) => boolean } = {}
+): boolean {
+  return inspectMutexStaleness(
+    lockPath,
+    options.staleMs ?? MUTEX_STALE_MS,
+    options.now ?? Date.now,
+    options.isPidAlive ?? isProcessAlive
+  ).stale;
 }
 
 function sleepSync(ms: number): void {

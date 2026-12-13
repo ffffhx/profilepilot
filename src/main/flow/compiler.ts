@@ -602,15 +602,27 @@ export function compileTraceToFlow(
     if (kind === "open") {
       const rawUrl = String(ev.url || "").trim();
       if (!rawUrl) continue;
+      let parsedUrl: URL | undefined;
       try {
-        const parsedUrl = new URL(rawUrl);
+        parsedUrl = new URL(rawUrl);
         if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
           allowedOriginSet.add(parsedUrl.origin);
         }
       } catch {
         // leave URL validation to validateFlow
       }
-      let url = replaceParams(rawUrl);
+      // Never corrupt URL origin (e.g. "127.0.0.1" when a short param value like "0" is passed),
+      // unless a parameter value explicitly matches the full URL.
+      const exactFullUrlParam = paramEntries.find(([, v]) => v === rawUrl);
+      let url: string;
+      if (exactFullUrlParam) {
+        url = `{{${exactFullUrlParam[0]}}}`;
+      } else if (parsedUrl && (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:")) {
+        const suffix = `${parsedUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+        url = `${parsedUrl.origin}${replaceParams(suffix)}`;
+      } else {
+        url = replaceParams(rawUrl);
+      }
       const secretHit = detectSensitiveValue(url, `${stepId} url`, false);
       if (secretHit) {
         if (secretMode === "reject") {
@@ -738,8 +750,19 @@ export function compileTraceToFlow(
       if (Object.keys(inferredPost).length > 0) {
         postcondition = inferredPost;
       }
-    } else if (postcondition.urlMatches) {
-      postcondition.urlMatches = replaceParams(postcondition.urlMatches);
+    } else {
+      if (postcondition.urlMatches) {
+        postcondition.urlMatches = replaceParams(postcondition.urlMatches);
+      }
+      if (postcondition.textAppears) {
+        postcondition.textAppears = replaceParams(postcondition.textAppears);
+      }
+      if (postcondition.textDisappears) {
+        postcondition.textDisappears = replaceParams(postcondition.textDisappears);
+      }
+      if (postcondition.fieldValueEquals !== undefined) {
+        postcondition.fieldValueEquals = replaceParams(postcondition.fieldValueEquals);
+      }
     }
 
     const intent =

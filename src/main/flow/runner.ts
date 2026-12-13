@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { controlRecovery, type ControlRecovery } from "../../shared/control-recovery";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "../profilepilot-management-protocol";
+import { createProfilePilotBrowserExecutor, type BrowserFlowExecutor } from "./browser-adapter";
 import { attemptBoundedStepHeal, createCanaryPatchFromHeal, type FlowHealMode, type HealResolver } from "./healer";
 import { locateElementInObservation, type FlowObservation, type ObservationElement } from "./locator";
 import {
@@ -92,6 +93,7 @@ export interface FlowExecutionAdapter {
   execute(request: FlowAdapterActionRequest): Promise<FlowAdapterActionResult>;
   waitSmsCode(request: FlowSmsWaitRequest): Promise<FlowSmsWaitResult>;
   runSite?(request: FlowSiteRequest): Promise<FlowSiteResult>;
+  cleanup?(): Promise<void>;
 }
 
 export interface RunFlowOptions {
@@ -340,14 +342,16 @@ function extractSmsCodeFromMessage(message: string, customPattern?: string): str
 
 /**
  * Real ProfilePilot execution adapter bridging `ppilot flow` onto ProfilePilot's
- * management socket (desktop/phone/sms) and optional browser executor.
+ * native browser (Extension / Gateway), desktop, phone, and SMS routes.
  */
 export function createProfilePilotFlowAdapter(options: {
   request?: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>;
-  browserExecutor?: {
-    observe: (ctx: { session?: string; profile?: string }) => Promise<FlowObservation>;
-    execute: (req: FlowAdapterActionRequest) => Promise<FlowAdapterActionResult>;
-  };
+  env?: NodeJS.ProcessEnv;
+  cdpPort?: number;
+  profile?: string;
+  session?: string;
+  flowName?: string;
+  browserExecutor?: BrowserFlowExecutor;
 } = {}): FlowExecutionAdapter {
   const requireRequest = () => {
     if (!options.request) {
@@ -358,14 +362,24 @@ export function createProfilePilotFlowAdapter(options: {
     return options.request;
   };
 
+  let lazyBrowserExecutor: BrowserFlowExecutor | undefined = options.browserExecutor;
+  const getBrowserExecutor = (): BrowserFlowExecutor => {
+    if (!lazyBrowserExecutor) {
+      lazyBrowserExecutor = createProfilePilotBrowserExecutor({
+        env: options.env,
+        cdpPort: options.cdpPort,
+        profile: options.profile,
+        session: options.session,
+        flowName: options.flowName
+      });
+    }
+    return lazyBrowserExecutor;
+  };
+
   return {
     async observe(route, ctx): Promise<FlowObservation> {
       if (route === "browser") {
-        if (options.browserExecutor) return options.browserExecutor.observe(ctx);
-        throw Object.assign(
-          new Error("实时 browser 执行需要已连接的扩展/Gateway 会话；可使用 --dry-run 预演或传入 --session/--profile。"),
-          { code: "FLOW_BROWSER_SESSION_REQUIRED" }
-        );
+        return getBrowserExecutor().observe(ctx);
       }
 
       const request = requireRequest();
@@ -414,13 +428,7 @@ export function createProfilePilotFlowAdapter(options: {
 
     async execute(req): Promise<FlowAdapterActionResult> {
       if (req.route === "browser") {
-        if (options.browserExecutor) return options.browserExecutor.execute(req);
-        return {
-          ok: false,
-          actionOutcome: "not-executed",
-          code: "FLOW_BROWSER_SESSION_REQUIRED",
-          message: "未连接到 browser 执行器；请使用已连接的 ProfilePilot 浏览器会话或 --dry-run。"
-        };
+        return getBrowserExecutor().execute(req);
       }
 
       const request = requireRequest();
@@ -540,6 +548,20 @@ export function createProfilePilotFlowAdapter(options: {
         sender: data.message?.sender,
         messageId: data.message?.messageId
       };
+    },
+
+    async runSite(req): Promise<FlowSiteResult> {
+      const browser = getBrowserExecutor();
+      if (!browser.runSite) {
+        return { ok: false, errorCode: "FLOW_SITE_ADAPTER_UNAVAILABLE", message: "当前浏览器执行器未提供 site 适配器能力。" };
+      }
+      return browser.runSite(req);
+    },
+
+    async cleanup(): Promise<void> {
+      if (lazyBrowserExecutor?.cleanup) {
+        await lazyBrowserExecutor.cleanup();
+      }
     }
   };
 }
@@ -1152,8 +1174,14 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
       let postObs = actionResult.observation;
       if (postObs) {
         latestObsByRoute.set(step.route, postObs);
-      } else if (step.postcondition) {
-        postObs = await getObservation(step.route, true);
+      } else {
+        // Consume/invalidate stale observation version after any mutating/navigating action
+        if (step.op.kind !== "extract") {
+          latestObsByRoute.delete(step.route);
+        }
+        if (step.postcondition) {
+          postObs = await getObservation(step.route, true);
+        }
       }
 
       // J. Record extracted value (for extract steps)
@@ -1249,5 +1277,12 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
   } finally {
     // Scrub in-memory secret slots immediately upon completion
     secretSlots.clear();
+    if (options.adapter?.cleanup) {
+      try {
+        await options.adapter.cleanup();
+      } catch {
+        // Never mask flow outcome with cleanup errors
+      }
+    }
   }
 }

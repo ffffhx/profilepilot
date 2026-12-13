@@ -16,6 +16,10 @@ const { compileTraceToFlow, parseRawTracePayload } = require("../dist/main/flow/
 const { locateElementInObservation } = require("../dist/main/flow/locator.js");
 const { detectBusinessErrorBanner } = require("../dist/main/flow/healer.js");
 const { runFlow, createProfilePilotFlowAdapter } = require("../dist/main/flow/runner.js");
+const {
+  normalizeBrowserObservation,
+  createProfilePilotBrowserExecutor
+} = require("../dist/main/flow/browser-adapter.js");
 const { runFlowCli } = require("../dist/main/flow/cli.js");
 const { runProfilePilotCli } = require("../dist/main/profilepilot-cli.js");
 
@@ -1099,4 +1103,273 @@ test("runner enforces healBudget ceiling, allowedOrigins runtime drift guard, us
   assert.equal(parsed.ok, true);
   assert.equal(parsed.flows.length, 2);
 });
+
+test("browser adapter normalizes Extension/Gateway observations, handles auto-claim cleanup, stale cache invalidation, URL origin protection, and --var/--cdp CLI flags", async t => {
+  const home = makeTempHome(t);
+  const store = new FlowStore({ homeDir: home, env: {} });
+
+  // 1. normalizeBrowserObservation maps Extension fast.candidates + snapshot + delete semantics
+  const extObs = normalizeBrowserObservation({
+    version: "obs-ext-1",
+    at: "2026-12-13T14:50:00.000Z",
+    url: "http://127.0.0.1:54637/?drift=0",
+    title: "控制台",
+    snapshot: "云账单控制台\n查询完成 | 月份=2026-12 | 命中 1 条",
+    fast: {
+      candidates: [
+        {
+          ref: "e1",
+          role: "textbox",
+          label: "账单月份",
+          kind: "fill",
+          value: "2026-12",
+          inputType: "text",
+          offscreen: false,
+          semantics: { effect: "edit", search: false, command: "", ignoredNull: null }
+        },
+        {
+          ref: "e6",
+          role: "button",
+          label: "永久删除记录",
+          kind: "click",
+          offscreen: false,
+          semantics: { effect: "delete", download: false }
+        }
+      ]
+    }
+  });
+  assert.equal(extObs.version, "obs-ext-1");
+  assert.ok(extObs.text.includes("月份=2026-12"));
+  assert.equal(extObs.elements.length, 2);
+  assert.equal(extObs.elements[0].name, "账单月份");
+  assert.equal(extObs.elements[0].value, "2026-12");
+  assert.equal(extObs.elements[0].attributes.type, "text");
+  assert.equal(extObs.elements[0].semantics.ignoredNull, undefined);
+  assert.equal(extObs.elements[1].semantics.isDestructive, true);
+
+  // 2. normalizeBrowserObservation extracts textbox value from Gateway snapshot when absent on candidate
+  const gwObs = normalizeBrowserObservation({
+    version: "obs-gw-1",
+    url: "http://127.0.0.1:54637/",
+    snapshot: '- textbox "账单月份" [ref=e1]: 2026-11\n- button "查询账单记录" [ref=e2]',
+    fast: {
+      candidates: [
+        { ref: "e1", role: "textbox", label: "账单月份", kind: "fill" },
+        { ref: "e2", role: "button", label: "查询账单记录", kind: "click" }
+      ]
+    }
+  });
+  assert.equal(gwObs.elements[0].value, "2026-11");
+
+  // 3. Extension executor auto-claims ephemeral background tab and cleans up with closeCreatedTabs
+  const nativeCalls = [];
+  const extExec = createProfilePilotBrowserExecutor({
+    profile: "native:Default",
+    flowName: "ephemeral-check",
+    nativeRoot: home,
+    ensureBrowserServiceFn: async () => ({ pid: 1, port: 1, token: "t" }),
+    requestNativeControlFn: async cmd => {
+      nativeCalls.push(cmd);
+      if (cmd.method === "claim") {
+        return { sessionId: cmd.sessionId, profileId: "native:Default" };
+      }
+      if (cmd.method === "open") {
+        return {
+          actionOutcome: "completed",
+          observationStatus: "available",
+          observation: {
+            version: "v-open-1",
+            url: cmd.params.url,
+            snapshot: "loaded",
+            fast: { candidates: [{ ref: "e1", role: "button", label: "查询账单记录", kind: "click" }] }
+          }
+        };
+      }
+      if (cmd.method === "action") {
+        return {
+          actionOutcome: "completed",
+          observationStatus: "available",
+          observation: {
+            version: "v-act-2",
+            url: "http://127.0.0.1:54637/?queried=1",
+            snapshot: "查询完成",
+            fast: { candidates: [] }
+          }
+        };
+      }
+      if (cmd.method === "control") {
+        return { ok: true };
+      }
+      throw new Error(`unexpected method ${cmd.method}`);
+    }
+  });
+  const extAdapter = createProfilePilotFlowAdapter({ browserExecutor: extExec });
+  const extFlow = {
+    version: 1,
+    name: "ephemeral-check",
+    revision: "sha256:tmp",
+    status: "stable",
+    allowedOrigins: ["http://127.0.0.1:54637"],
+    parameters: {},
+    healBudget: { maxStepsPerRun: 1, maxRetriesPerStep: 1 },
+    steps: [
+      { id: "open", route: "browser", effect: "read", healPolicy: "never", intent: "打开页", op: { kind: "open", url: "http://127.0.0.1:54637/" } },
+      {
+        id: "click",
+        route: "browser",
+        effect: "read",
+        healPolicy: "read-only",
+        intent: "点击查询",
+        locator: { browser: { role: "button", name: "查询账单记录" } },
+        op: { kind: "click" },
+        postcondition: { textAppears: "查询完成" }
+      }
+    ]
+  };
+  const extRun = await runFlow(extFlow, { store, adapter: extAdapter });
+  assert.equal(extRun.ok, true);
+  assert.equal(nativeCalls[0].method, "claim");
+  assert.equal(nativeCalls[0].params.newTab, true);
+  assert.equal(nativeCalls[1].method, "open");
+  assert.equal(nativeCalls[2].method, "action");
+  assert.equal(nativeCalls[2].params.ref, "e1");
+  assert.equal(nativeCalls[2].params.version, "v-open-1");
+  assert.equal(nativeCalls[3].method, "control");
+  assert.equal(nativeCalls[3].params.action, "complete");
+  assert.equal(nativeCalls[3].params.closeCreatedTabs, true);
+
+  // 4. Gateway executor (--cdp PORT) routes observe/open/action via runBrowserCli
+  const gwCommands = [];
+  const gwExec = createProfilePilotBrowserExecutor({
+    cdpPort: 9223,
+    session: "gw-test",
+    runBrowserCliFn: async (args, io) => {
+      gwCommands.push(args);
+      if (args.includes("open")) {
+        io.stdout.write(JSON.stringify({
+          success: true,
+          data: {
+            observation: {
+              version: "gw-v1",
+              url: "http://127.0.0.1:54637/",
+              snapshot: "ready",
+              fast: { candidates: [{ ref: "e1", role: "button", label: "查询账单记录", kind: "click" }] }
+            }
+          }
+        }) + "\n");
+        return 0;
+      }
+      if (args.includes("action")) {
+        io.stdout.write(JSON.stringify({
+          ok: true,
+          result: {
+            actionOutcome: "completed",
+            observation: { version: "gw-v2", url: "http://127.0.0.1:54637/?queried=1", snapshot: "查询完成", fast: { candidates: [] } }
+          }
+        }) + "\n");
+        return 0;
+      }
+      return 1;
+    }
+  });
+  const gwRun = await runFlow(extFlow, { store, adapter: createProfilePilotFlowAdapter({ browserExecutor: gwExec }) });
+  assert.equal(gwRun.ok, true);
+  assert.ok(gwCommands[0].includes("--cdp") && gwCommands[0].includes("9223"));
+  assert.ok(gwCommands[1].includes("action"));
+
+  // 5. Runner invalidates stale observation cache when an action returns no observation
+  let observeCalls = 0;
+  const seenVersions = [];
+  const staleRes = await runFlow(
+    {
+      ...extFlow,
+      name: "stale-invalidation-check",
+      steps: [
+        {
+          id: "s1",
+          route: "browser",
+          effect: "read",
+          healPolicy: "never",
+          intent: "点击第一步",
+          locator: { browser: { role: "button", name: "第一步" } },
+          op: { kind: "click" }
+        },
+        {
+          id: "s2",
+          route: "browser",
+          effect: "read",
+          healPolicy: "never",
+          intent: "点击第二步",
+          locator: { browser: { role: "button", name: "第二步" } },
+          op: { kind: "click" }
+        }
+      ]
+    },
+    {
+      store,
+      adapter: {
+        observe: async () => {
+          observeCalls += 1;
+          return {
+            route: "browser",
+            version: `fresh-v${observeCalls}`,
+            url: "http://127.0.0.1:54637/",
+            elements: [
+              { ref: "e1", role: "button", name: "第一步" },
+              { ref: "e2", role: "button", name: "第二步" }
+            ]
+          };
+        },
+        execute: async req => {
+          seenVersions.push(req.version);
+          // Return completed WITHOUT observation -> runner MUST invalidate cache before s2
+          return { ok: true, actionOutcome: "completed" };
+        },
+        waitSmsCode: async () => ({ ok: false })
+      }
+    }
+  );
+  assert.equal(staleRes.ok, true);
+  assert.equal(observeCalls, 2);
+  assert.deepEqual(seenVersions, ["fresh-v1", "fresh-v2"]);
+
+  // 6. Compiler protects URL origin from short param substitution & parameterizes explicit postconditions
+  const compiled = compileTraceToFlow(
+    [
+      { id: "open", route: "browser", method: "open", url: "http://127.0.0.1:54637/?drift=0", ok: true },
+      {
+        id: "fill-month",
+        route: "browser",
+        method: "fill",
+        value: "2026-12",
+        element: { role: "textbox", label: "账单月份" },
+        postcondition: { fieldValueEquals: "2026-12", textAppears: "月份=2026-12" },
+        ok: true
+      }
+    ],
+    { name: "origin-safe-compile", params: { driftMode: "0", month: "2026-12" } }
+  );
+  assert.equal(compiled.flow.steps[0].op.url, "http://127.0.0.1:54637/?drift={{driftMode}}");
+  assert.equal(compiled.flow.steps[1].postcondition.fieldValueEquals, "{{month}}");
+  assert.equal(compiled.flow.steps[1].postcondition.textAppears, "月份={{month}}");
+
+  // 7. CLI accepts --var alias and rejects conflicting --cdp + --profile
+  store.saveFlow(compiled.flow);
+  const dryVarCap = captureIo();
+  assert.equal(
+    await runFlowCli(["run", "origin-safe-compile", "--var", "driftMode=1", "--var", "month=2026-11", "--dry-run", "--json"], dryVarCap.io, { homeDir: home, env: {} }),
+    0
+  );
+  assert.equal(dryVarCap.json().ok, true);
+  assert.ok(dryVarCap.json().plan[0].opSummary.includes("http://127.0.0.1:54637/?drift=1"));
+
+  const conflictCap = captureIo();
+  assert.equal(
+    await runFlowCli(["run", "origin-safe-compile", "--cdp", "9223", "--profile", "native:Default", "--json"], conflictCap.io, { homeDir: home, env: {} }),
+    2
+  );
+  assert.equal(conflictCap.json().ok, false);
+  assert.equal(conflictCap.json().code, "FLOW_INVALID_ARGUMENTS");
+});
+
 

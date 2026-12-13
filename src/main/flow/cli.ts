@@ -29,12 +29,12 @@ export const flowCommands: ControlCliCommands = {
   },
   compile: {
     summary: "从录制 Trace 提纯最短成功路径、参数化变量并脱敏编译为 Flow IR v1",
-    options: ["--name", "--goal", "--param", "--allowed-origin", "--strict-secrets", "--output", "--no-save", "--json"],
+    options: ["--name", "--goal", "--param", "--var", "--allowed-origin", "--strict-secrets", "--output", "--no-save", "--json"],
     required: ["--name"],
     example: ["compile", "./trace.json", "--name", "cloud-invoice-export", "--param", "billingMonth=2026-12", "--json"],
     notes: [
       "兼容 control-trace JSONL 与标准事件 Trace JSON。",
-      "可重复传入多个 --param KEY=VALUE；默认自动将疑似密码/Token/6位验证码脱敏为 {{secret:...}}，附加 --strict-secrets 则直接拒绝编译。"
+      "可重复传入多个 --param KEY=VALUE（亦支持 --var KEY=VALUE 别名）；默认自动将疑似密码/Token/6位验证码脱敏为 {{secret:...}}，附加 --strict-secrets 则直接拒绝编译。"
     ]
   },
   run: {
@@ -42,9 +42,11 @@ export const flowCommands: ControlCliCommands = {
     options: [
       "--session",
       "--profile",
+      "--cdp",
       "--device",
       "--window",
       "--param",
+      "--var",
       "--params-file",
       "--params-stdin",
       "--heal",
@@ -54,6 +56,7 @@ export const flowCommands: ControlCliCommands = {
     ],
     example: ["run", "cloud-invoice-export", "--param", "billingMonth=2026-12", "--dry-run", "--json"],
     notes: [
+      "--profile / --session 走原生扩展后台路由；--cdp <端口> 走托管 Chrome / Electron Gateway 路由；--var 为 --param 的兼容别名。",
       "--heal 仅支持 off（默认）或 read-only；irreversible_critical 步骤永远禁止自愈且默认硬刹停（退出码 75）。",
       "附加 --approve-writes 显式放行不可逆高危写操作；遇到 unknown 执行态严禁自动重放或自愈（automaticReplay: false）。",
       "运行时密钥槽与 SMS 验证码仅驻留内存，绝不写入 runs/<runId>.receipt.json。"
@@ -78,10 +81,10 @@ export const flowHelp = `ppilot flow · ProfilePilot 原生跨端 AI 肌肉记�
   ppilot flow show <名称> [--version <版本号>] [--json]
   ppilot flow validate <名称|文件路径> [--json]
   ppilot flow compile <Trace文件> --name <名称> [--goal <目标>]
-                      [--param KEY=VALUE]... [--allowed-origin ORIGIN]...
+                      [--param KEY=VALUE | --var KEY=VALUE]... [--allowed-origin ORIGIN]...
                       [--strict-secrets] [--output <文件>] [--no-save] [--json]
-  ppilot flow run <名称|文件路径> [--session TASK] [--profile ID] [--device ID] [--window ID]
-                  [--param KEY=VALUE]... [--params-file <JSON文件> | --params-stdin]
+  ppilot flow run <名称|文件路径> [--session TASK] [--profile ID] [--cdp PORT] [--device ID] [--window ID]
+                  [--param KEY=VALUE | --var KEY=VALUE]... [--params-file <JSON文件> | --params-stdin]
                   [--heal off|read-only] [--dry-run] [--approve-writes] [--json]
   ppilot flow patches list <名称> [--json]
   ppilot flow patches approve <名称> --patch <补丁ID> [--json]
@@ -367,7 +370,7 @@ export async function runFlowCli(
       const parsed = parseCommandArgs(args.slice(1), {
         booleans: ["--json", "--strict-secrets", "--no-save"],
         valueFlags: ["--name", "--goal", "--output"],
-        multiFlags: ["--param", "--allowed-origin"]
+        multiFlags: ["--param", "--var", "--allowed-origin"]
       });
       if (parsed.positionals.length !== 1) {
         throw new CliUsageError("用法：ppilot flow compile <Trace文件> --name <名称> [--param KEY=VALUE] [--json]");
@@ -382,12 +385,13 @@ export async function runFlowCli(
       if (!name) {
         throw new CliUsageError("compile 需要 --name <Flow名称>。");
       }
+      const rawParamArgs = [...(parsed.multi.get("--param") || []), ...(parsed.multi.get("--var") || [])];
       const compiled = compileTraceToFlow(
         { ...meta, events },
         {
           name,
           goal: parsed.values.get("--goal") || meta.goal,
-          params: parseKeyValueParams(parsed.multi.get("--param")),
+          params: parseKeyValueParams(rawParamArgs),
           allowedOrigins: parsed.multi.get("--allowed-origin"),
           secretMode: parsed.booleans.has("--strict-secrets") ? "reject" : "sanitize"
         }
@@ -426,8 +430,8 @@ export async function runFlowCli(
     if (subcommand === "run") {
       const parsed = parseCommandArgs(args.slice(1), {
         booleans: ["--json", "--dry-run", "--approve-writes", "--params-stdin"],
-        valueFlags: ["--session", "--profile", "--device", "--window", "--params-file", "--heal"],
-        multiFlags: ["--param"]
+        valueFlags: ["--session", "--profile", "--cdp", "--device", "--window", "--params-file", "--heal"],
+        multiFlags: ["--param", "--var"]
       });
       if (parsed.positionals.length !== 1) {
         throw new CliUsageError("用法：ppilot flow run <名称|文件路径> [--param KEY=VALUE] [--heal off|read-only] [--dry-run] [--approve-writes] [--json]");
@@ -435,6 +439,17 @@ export async function runFlowCli(
       const healRaw = parsed.values.get("--heal") || "off";
       if (healRaw !== "off" && healRaw !== "read-only") {
         throw new CliUsageError("--heal 只支持 off 或 read-only。");
+      }
+      let cdpPort: number | undefined;
+      if (parsed.values.has("--cdp")) {
+        const rawCdp = parsed.values.get("--cdp")!;
+        if (!/^\d+$/.test(rawCdp) || Number(rawCdp) < 1 || Number(rawCdp) > 65535) {
+          throw new CliUsageError("--cdp 需要有效的 ProfilePilot 逻辑端口（1–65535）。");
+        }
+        cdpPort = Number(rawCdp);
+      }
+      if (cdpPort !== undefined && parsed.values.has("--profile")) {
+        throw new CliUsageError("--cdp（Gateway 路由）与 --profile（扩展路由）不能同时指定。");
       }
       if (parsed.values.has("--params-file") && parsed.booleans.has("--params-stdin")) {
         throw new CliUsageError("--params-file 与 --params-stdin 不能同时使用。");
@@ -459,7 +474,8 @@ export async function runFlowCli(
         }
         mergedParams = { ...loaded };
       }
-      Object.assign(mergedParams, parseKeyValueParams(parsed.multi.get("--param")));
+      const rawRunParams = [...(parsed.multi.get("--param") || []), ...(parsed.multi.get("--var") || [])];
+      Object.assign(mergedParams, parseKeyValueParams(rawRunParams));
 
       const { raw } = loadFlowFromNameOrFile(parsed.positionals[0], store);
       const validated = validateFlow(raw);
@@ -479,7 +495,14 @@ export async function runFlowCli(
         return 2;
       }
 
-      const adapter = runtime.adapter || createProfilePilotFlowAdapter({ request: runtime.request });
+      const adapter = runtime.adapter || createProfilePilotFlowAdapter({
+        request: runtime.request,
+        env: runtime.env,
+        cdpPort,
+        profile: parsed.values.get("--profile"),
+        session: parsed.values.get("--session"),
+        flowName: validated.flow.name
+      });
       const result = await runFlow(validated.flow, {
         params: mergedParams,
         healMode: healRaw as FlowHealMode,

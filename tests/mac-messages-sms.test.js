@@ -45,7 +45,7 @@ function fixture(t) {
   };
 }
 
-test('starts at the live tail, reads inbound SMS from the WAL, and filters other Messages traffic', t => {
+test('starts at the live tail, reads inbound SMS/RCS and previewed text from the WAL, and filters other Messages traffic', t => {
   const f = fixture(t);
   assert.equal(f.sync.status().state, 'off');
   f.sync.start();
@@ -57,17 +57,20 @@ test('starts at the live tail, reads inbound SMS from the WAL, and filters other
   f.add('普通短信'.repeat(500), { receivedAt });
   f.add(null, { body: archive, seconds: true });
   f.add('iMessage', { service: 'iMessage' });
-  f.add('RCS', { service: 'RCS' });
+  f.add('RCS verification code 654321', { service: 'RCS' });
   f.add('sent', { sent: 1 });
   f.add('reaction', { reaction: 2001 });
   f.add('system', { type: 1 });
-  f.add('MMS caption', { attachments: 1 });
+  f.add('SMS with link preview https://example.com code 112233', { attachments: 1 });
+  f.add('\uFFFC', { attachments: 1 });
   f.add('MMS with a subject', { subject: 'subject' });
   f.add('old iCloud backfill', { receivedAt: Date.now() - 3600000 });
   f.add('\uFFFC');
   f.sync.poll();
-  const [attributed, ordinary] = f.inbox.list();
-  assert.equal(f.notices.length, 2);
+  const [previewSms, rcsSms, attributed, ordinary] = f.inbox.list();
+  assert.equal(f.notices.length, 4);
+  assert.equal(previewSms.message, 'SMS with link preview https://example.com code 112233');
+  assert.equal(rcsSms.message, 'RCS verification code 654321');
   assert.equal(attributed.message, '合成 test 😀');
   assert.equal(ordinary.message, '普通短信'.repeat(500));
   assert.equal(ordinary.receivedAt, receivedAt);

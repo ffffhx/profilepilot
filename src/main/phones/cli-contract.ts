@@ -5,7 +5,7 @@ import { phoneFailure } from "./errors";
 import { cameraCommandSchema, cameraStartSchema, cameraLeaseSchema } from "./screen-camera";
 import { followCommandSchema } from "./game-follow";
 
-export const phoneBooleanFlags = new Set(["--stored", "--save", "--forget", "--params-stdin", "--clear", "--no-observe"]);
+export const phoneBooleanFlags = new Set(["--stored", "--save", "--forget", "--params-stdin", "--clear", "--no-observe", "--code-only", "--wait", "--json"]);
 const jsonFlags = ["--params-file", "--params-stdin"];
 export const phoneCommandFlags: Record<string, string[]> = {
   list: [], default: ["--device", "--clear"], "emulator-list": [], "emulator-connect": ["--name"],
@@ -28,7 +28,8 @@ export const phoneGroupFlags: Record<string, Record<string, string[]>> = {
   internet: { status: [], configure: [...jsonFlags], pair: ["--output"], forget: ["--device"], "install-status": ["--device", "--job"] },
   camera: { probe: ["--device"], sources: [], start: [...jsonFlags], status: [...jsonFlags], apps: [...jsonFlags], launch: [...jsonFlags], tap: [...jsonFlags], key: [...jsonFlags], stop: [...jsonFlags], preview: [...jsonFlags, "--output"], frame: [...jsonFlags, "--file"] },
   follow: { runtime: [], setup: [], status: [], load: [], save: ["--config"], start: ["--device", "--mode", "--backend", "--config", "--recover-transport"], stop: ["--run-id"], analyze: [...jsonFlags], "camera-sample": ["--device", "--x", "--y", "--output", "--steps-file"] },
-  iphone: { setup: [], doctor: [], devices: [], "prepare-wda": [], "signing-setup": [], "renew-wda": ["--udid", "--bundle-id"], "usb-status": [], "usb-start": ["--udid", "--bundle-id", "--name", "--launcher"], "usb-stop": ["--udid"], "devmode-reveal": ["--udid"], "sign-sideloadly": ["--udid", "--bundle-id"], "install-signed": ["--udid", "--ipa"], add: ["--endpoint", "--name"], remove: ["--device"] }
+  iphone: { setup: [], doctor: [], devices: [], "prepare-wda": [], "signing-setup": [], "renew-wda": ["--udid", "--bundle-id"], "usb-status": [], "usb-start": ["--udid", "--bundle-id", "--name", "--launcher", "--wait", "--timeout"], "usb-stop": ["--udid"], "devmode-reveal": ["--udid"], "sign-sideloadly": ["--udid", "--bundle-id"], "install-signed": ["--udid", "--ipa"], add: ["--endpoint", "--name"], remove: ["--device"] },
+  sms: { list: ["--device", "--limit", "--since", "--sender", "--query", "--code-only"], wait: ["--device", "--timeout", "--since", "--sender", "--query", "--code-only"] }
 };
 export const phoneExecParamsSchema = z.object({ args: z.array(z.string()).min(1).max(512), input: z.string().optional(), output: z.string().optional(),
   stdin: z.boolean().optional(), timeoutMs: z.number().int().min(100).max(3600000).optional() }).strict();
@@ -44,7 +45,9 @@ const paramsSchemas: Record<string, z.ZodType> = { action: phoneActionParamsSche
   "internet configure": z.object({ enabled: z.boolean(), port: z.number().int().min(0).max(65535).optional(), advertisedUrl: z.string().max(2048).optional() }).strict() };
 const notes: Record<string, string> = {
   "iphone renew-wda": "macOS：Xcode 为所选 iPhone 的原 WDA bundle ID 更新描述文件，重签并安装。先结束 USB 任务。",
-  "iphone usb-start": "优先连接已运行的 WDA。auto 在有完整 Xcode 的 Mac 使用 Xcode，其他环境使用 go-ios。用 usb-status 查看实际启动方式。",
+  "iphone usb-start": "优先连接已运行的 WDA。auto 在有完整 Xcode 的 Mac 使用 Xcode，其他环境使用 go-ios。加 --wait 可等待直至就绪或失败，否则用 usb-status 查看阶段。",
+  "sms list": "只读列出 Android 与 iPhone（Mac 信息）短信收件箱。支持 --device、--limit(1-100)、--since、--sender、--query、--code-only、--json。",
+  "sms wait": "等待匹配条件的新短信到达（兼容 Android 与 iPhone Mac 信息）。默认从当前时刻开始等待，超时默认 60000ms，超时退出码 75。",
   "internet status": "读取本电脑 HTTPS 监听与已配对手机。外网连接不需要本地电脑、同一 Wi-Fi 或 Tailscale。",
   "internet configure": "在云端电脑配置 enabled、port 和 advertisedUrl（HTTPS origin）；需允许手机访问此端口。更改端口或停用会断开现有连接，不自动恢复控制。",
   "internet pair": "配对链接仅写入 --output 指定的新文件，有效期三分钟。经手机确认后固定证书身份；删除临时配对文件，不打印链接或凭据。",
@@ -72,7 +75,7 @@ export function phoneCommandContract(command: string) {
   const [group, op] = method.split(" ");
   const flags = phoneCommandFlags[method] || phoneGroupFlags[group]?.[op];
   if (!flags) throw phoneFailure("PHONE_INVALID_REQUEST", `未知手机命令：${command}。运行 ppilot phone schema 查看命令列表。`);
-  const required = flags.includes("--device") && !["default", "wireless-discover", "wireless-connect"].includes(method) ? ["--device"] : [];
+  const required = flags.includes("--device") && !["default", "wireless-discover", "wireless-connect", "sms list", "sms wait"].includes(method) ? ["--device"] : [];
   if (method === "emulator-connect" || method === "rename") required.push("--name");
   if (method === "install") required.push("--apk");
   if (method === "internet pair") required.push("--output");

@@ -43,8 +43,61 @@ import { FollowRecovery } from "./follow-recovery";
 import { PhoneVideoStream } from "./screen-video";
 import { IphonesService } from "./iphone";
 import type { WdaRequest } from "./iphone-wda";
+import { readJsonFileSafe, writeJsonFileAtomic } from "./json-store";
+import { extractVerificationCode, type PhoneSmsStoredEntry } from "./sms-inbox";
+import type { IphoneSmsStatus, PhoneSmsEntry } from "../../shared/phone-sms";
 export { phoneActionSchema } from "./actions";
 export type PhoneCommandSource = "desktop" | "external";
+
+export interface PhonesSmsInbox {
+  receive: import("./sms-inbox").SmsInbox["receive"];
+  list?: import("./sms-inbox").SmsInbox["list"];
+  listWithSource?: import("./sms-inbox").SmsInbox["listWithSource"];
+  subscribe?: (listener: () => void) => () => void;
+  sync?: () => Promise<void>;
+  iphoneSmsStatus?: () => IphoneSmsStatus;
+  close(): void;
+}
+
+export interface PhoneSmsItem extends PhoneSmsEntry {
+  sourceDevice: string;
+  platform: "android" | "ios";
+  code: string | null;
+}
+
+export interface PhoneSmsListOptions {
+  device?: string;
+  limit?: number;
+  since?: number;
+  sender?: string;
+  query?: string;
+  codeOnly?: boolean;
+}
+
+export interface PhoneSmsListResult {
+  messages: PhoneSmsItem[];
+  count: number;
+  iphoneSmsStatus?: IphoneSmsStatus;
+}
+
+export interface PhoneSmsWaitOptions {
+  device?: string;
+  timeoutMs?: number;
+  since?: number;
+  sender?: string;
+  query?: string;
+  codeOnly?: boolean;
+}
+
+export interface PhoneSmsWaitResult {
+  matched: boolean;
+  timedOut: boolean;
+  message: PhoneSmsItem | null;
+  code: string | null;
+  since: number;
+  waitedMs: number;
+  iphoneSmsStatus?: IphoneSmsStatus;
+}
 
 const sessionSchema = z.object({
   statusDeviceId: z.string().uuid().optional(),
@@ -62,7 +115,7 @@ type PhoneIdentity = z.infer<typeof identitySchema>;
 type Route = { smsAck?: string; port: number; token: string; internetConnection?: string; success?: { sequence: number; at: number } };
 type InstallJob = { abort: AbortController; done?: Promise<void>; result: { status: "running" | "installed" | "awaiting-user" | "failed" | "interrupted"; jobId?: string; phase?: string; sha256: string; bytes: number; error?: string; code?: string; recovery?: ReturnType<typeof phoneErrorResult>["recovery"] } };
 export interface PhonesOptions {
-  smsInbox?: Pick<import("./sms-inbox").SmsInbox, "receive" | "close">;
+  smsInbox?: PhonesSmsInbox;
   iphoneRequest?: WdaRequest;
   iphoneFetch?: typeof fetch;
   root: string;
@@ -161,12 +214,16 @@ export class PhonesService {
     this.androidSetup = options.androidSetup || new AndroidSetup();
     fs.mkdirSync(options.root, { recursive: true });
     const disconnectedFile = path.join(options.root, "app-disconnected.json");
-    if (fs.existsSync(disconnectedFile)) this.appDisconnected = new Set(z.array(z.string().min(1).max(240)).parse(JSON.parse(fs.readFileSync(disconnectedFile, "utf8"))));
+    this.appDisconnected = new Set(readJsonFileSafe(disconnectedFile, raw => z.array(z.string().min(1).max(240)).parse(raw), []));
     this.cloud = new PhoneCloud(options.root, () => this.changed(), undefined, undefined, this.companion.pairingScheme);
     this.registry = new PhoneRegistry(options.root);
     this.iphones = new IphonesService(options.root, this.computer, () => this.changed(), options.iphoneRequest, options.now, options.iphoneFetch);
     const file = path.join(options.root, "devices.json");
-    this.saved = fs.existsSync(file) ? z.record(z.string(), z.object({ statusDeviceId: z.string().uuid().optional(), token: z.string().regex(/^[a-f0-9]{64}$/), name: z.string().max(80).optional(), installedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), hardwareId: z.string().max(200).optional(), model: z.string().max(200).optional(), transport: z.enum(["usb", "wifi", "emulator"]).optional() })).parse(JSON.parse(fs.readFileSync(file, "utf8"))) : {};
+    this.saved = readJsonFileSafe(
+      file,
+      raw => z.record(z.string(), z.object({ statusDeviceId: z.string().uuid().optional(), token: z.string().regex(/^[a-f0-9]{64}$/), name: z.string().max(80).optional(), installedHash: z.string().regex(/^[a-f0-9]{64}$/).optional(), hardwareId: z.string().max(200).optional(), model: z.string().max(200).optional(), transport: z.enum(["usb", "wifi", "emulator"]).optional() })).parse(raw),
+      {}
+    );
     // Remember paired devices across app restarts, but never persist permissions,
     // screenshots or session authority as though they were current observations.
     for (const [id, saved] of Object.entries(this.saved)) {
@@ -175,13 +232,11 @@ export class PhonesService {
       this.reconcile.add(id);
     }
     // A verified pattern geometry is layout evidence, never a credential.
-    try {
-      const patternFile = path.join(options.root, "pattern-layout.json");
-      if (fs.existsSync(patternFile)) this.patternLayouts = z.record(z.string(), z.object({ cx: z.number(), cy: z.number(), stepX: z.number(), stepY: z.number() })).parse(JSON.parse(fs.readFileSync(patternFile, "utf8")));
-    } catch { this.patternLayouts = {}; }
+    const patternFile = path.join(options.root, "pattern-layout.json");
+    this.patternLayouts = readJsonFileSafe(patternFile, raw => z.record(z.string(), z.object({ cx: z.number(), cy: z.number(), stepX: z.number(), stepY: z.number() })).parse(raw), {});
     // Remember verified basic-mode devices without creating companion credentials.
     const identitiesFile = path.join(options.root, "device-identities.json");
-    this.identities = fs.existsSync(identitiesFile) ? z.record(z.string(), identitySchema).parse(JSON.parse(fs.readFileSync(identitiesFile, "utf8"))) : {};
+    this.identities = readJsonFileSafe(identitiesFile, raw => z.record(z.string(), identitySchema).parse(raw), {});
     for (const [id, identity] of Object.entries(this.identities)) {
       try { validateDeviceId(id); } catch { continue; }
       const device = this.devices.get(id);
@@ -494,8 +549,7 @@ export class PhonesService {
     } finally { this.emulatorBusy = false; }
   }
   private persist(): void {
-    const file = path.join(this.options.root, "devices.json"), tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.saved, null, 2), { mode: 0o600 }); fs.renameSync(tmp, file);
+    writeJsonFileAtomic(path.join(this.options.root, "devices.json"), this.saved, { pretty: true, mode: 0o600 });
   }
   private now(): number { return this.options.now?.() ?? Date.now(); }
   private device(id: string): PhoneDevice { validateDeviceId(id); const device = this.devices.get(id); if (!device) throw phoneFailure("PHONE_DEVICE_NOT_FOUND", "手机不存在，请刷新设备列表。"); return device; }
@@ -724,8 +778,7 @@ export class PhonesService {
       for (const [alias, identity] of Object.entries(this.identities)) if (identity.hardwareId === hardware) keys.add(`route:${alias}`);
     }
     for (const key of keys) { if (disabled) this.appDisconnected.add(key); else this.appDisconnected.delete(key); }
-    const file = path.join(this.options.root, "app-disconnected.json"), tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify([...this.appDisconnected]), { mode: 0o600 }); fs.renameSync(tmp, file);
+    writeJsonFileAtomic(path.join(this.options.root, "app-disconnected.json"), [...this.appDisconnected], { mode: 0o600 });
   }
   /** Disconnect the App on every route for this phone, keeping discovery available. */
   async disconnect(id: string): Promise<PhoneDevice> {
@@ -770,8 +823,7 @@ export class PhonesService {
       const identity: PhoneIdentity = { hardwareId: id, model: device.model.slice(0, 200), transport: device.transport };
       if (JSON.stringify(this.identities[device.id]) !== JSON.stringify(identity)) {
         this.identities[device.id] = identity;
-        const file = path.join(this.options.root, "device-identities.json"), tmp = `${file}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(this.identities, null, 2), { mode: 0o600 }); fs.renameSync(tmp, file);
+        writeJsonFileAtomic(path.join(this.options.root, "device-identities.json"), this.identities, { pretty: true, mode: 0o600 });
       }
     }
   }
@@ -811,14 +863,13 @@ export class PhonesService {
     // against a removed forward. No tokens, request bodies or screen data.
     try {
       const file = path.join(this.options.root, "connection-events.json");
-      const previous = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
-      const events = Array.isArray(previous) ? previous.slice(-63) : [];
+      const previous = readJsonFileSafe(file, raw => (Array.isArray(raw) ? raw : []), [] as unknown[]);
+      const events = previous.slice(-63);
       const fault = error as { message?: string; code?: string };
       events.push({ at: this.now(), device: device.id, port: route.port, method, outcome,
         phase: device.state?.phase, generation: device.state?.generation,
         code: String(fault.code || "").slice(0, 80), reason: String(fault.message || error).replace(/[a-f0-9]{64}/gi, "[redacted]").slice(0, 400) });
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(events, null, 2), { mode: 0o600 }); fs.renameSync(tmp, file);
+      writeJsonFileAtomic(file, events, { pretty: true, mode: 0o600 });
     } catch { /* Diagnostics cannot interfere with control revocation. */ }
   }
   private async rpc(id: string, method: string, body: unknown = {}, background = false, signal?: AbortSignal): Promise<{ state: PhoneSessionState; result?: unknown }> {
@@ -1302,10 +1353,7 @@ export class PhonesService {
     const keys = Object.keys(this.patternLayouts);
     for (const extra of keys.slice(0, Math.max(0, keys.length - 50))) delete this.patternLayouts[extra];
     try {
-      const file = path.join(this.options.root, "pattern-layout.json");
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(this.patternLayouts), { mode: 0o600 });
-      fs.renameSync(tmp, file);
+      writeJsonFileAtomic(path.join(this.options.root, "pattern-layout.json"), this.patternLayouts, { mode: 0o600 });
     } catch { /* A cached geometry is optional. */ }
   }
   /** Best-effort dot detection from the lock-screen framebuffer; never required. */
@@ -1852,6 +1900,168 @@ export class PhonesService {
       this.installs.delete(lease);
     });
   }
+  private smsSourceMatches(entry: PhoneSmsStoredEntry, deviceFilter: string): boolean {
+    if (deviceFilter === "mac-messages" || deviceFilter === "iphone" || deviceFilter.startsWith("iphone-") || this.iphones.has(deviceFilter)) {
+      return entry.sourceDevice === "mac-messages" || entry.sourceDevice === deviceFilter;
+    }
+    const candidateSources = new Set<string>([deviceFilter]);
+    const candidateNames = new Set<string>();
+    const device = this.devices.get(deviceFilter);
+    const saved = this.saved[deviceFilter];
+    if (saved?.statusDeviceId) candidateSources.add(saved.statusDeviceId);
+    if (device?.state?.statusDeviceId) candidateSources.add(device.state.statusDeviceId);
+    if (device?.name) candidateNames.add(device.name);
+    if (saved?.name) candidateNames.add(saved.name);
+    const hardwareId = device?.hardwareId || saved?.hardwareId || this.identities[deviceFilter]?.hardwareId;
+    if (hardwareId) {
+      for (const [aliasId, aliasSaved] of Object.entries(this.saved)) {
+        if (aliasSaved.hardwareId === hardwareId) {
+          candidateSources.add(aliasId);
+          if (aliasSaved.statusDeviceId) candidateSources.add(aliasSaved.statusDeviceId);
+          if (aliasSaved.name) candidateNames.add(aliasSaved.name);
+        }
+      }
+      for (const aliasDevice of this.devices.values()) {
+        if (aliasDevice.hardwareId === hardwareId) {
+          candidateSources.add(aliasDevice.id);
+          if (aliasDevice.state?.statusDeviceId) candidateSources.add(aliasDevice.state.statusDeviceId);
+          if (aliasDevice.name) candidateNames.add(aliasDevice.name);
+        }
+      }
+    }
+    if (entry.sourceDevice && candidateSources.has(entry.sourceDevice)) return true;
+    if (!entry.sourceDevice && candidateNames.has(entry.deviceName)) return true;
+    return false;
+  }
+
+  private querySmsEntries(options: PhoneSmsListOptions = {}): PhoneSmsItem[] {
+    const inbox = this.options.smsInbox;
+    if (!inbox || (!inbox.listWithSource && !inbox.list)) {
+      throw phoneFailure("PHONE_SERVICE_UNAVAILABLE", "短信收件箱服务暂不可用。");
+    }
+    const raw: PhoneSmsStoredEntry[] = inbox.listWithSource
+      ? inbox.listWithSource()
+      : inbox.list!().map(item => ({ ...item, sourceDevice: "" }));
+    const senderFilter = options.sender?.trim().toLowerCase();
+    const queryFilter = options.query?.trim().toLowerCase();
+    const limit = Math.min(100, Math.max(1, options.limit ?? 20));
+    const matched: PhoneSmsItem[] = [];
+    for (const entry of raw) {
+      if (options.device && !this.smsSourceMatches(entry, options.device)) continue;
+      if (options.since !== undefined && entry.receivedAt < options.since) continue;
+      if (senderFilter && !entry.sender.toLowerCase().includes(senderFilter)) continue;
+      if (queryFilter && !entry.message.toLowerCase().includes(queryFilter) && !entry.sender.toLowerCase().includes(queryFilter)) continue;
+      const code = extractVerificationCode(entry.message);
+      if (options.codeOnly && !code) continue;
+      matched.push({
+        ...entry,
+        platform: entry.sourceDevice === "mac-messages" ? "ios" : "android",
+        code
+      });
+    }
+    matched.sort((a, b) => b.receivedAt - a.receivedAt);
+    return matched.slice(0, limit);
+  }
+
+  /** Read-only query over Android and iPhone (Mac Messages) SMS inbox entries. */
+  async listSms(options: PhoneSmsListOptions = {}): Promise<PhoneSmsListResult> {
+    if (!this.options.smsInbox || (!this.options.smsInbox.listWithSource && !this.options.smsInbox.list)) {
+      throw phoneFailure("PHONE_SERVICE_UNAVAILABLE", "短信收件箱服务暂不可用。");
+    }
+    if (this.options.smsInbox.sync) {
+      await this.options.smsInbox.sync().catch(() => {});
+    }
+    const messages = this.querySmsEntries(options);
+    const iphoneSmsStatus = this.options.smsInbox.iphoneSmsStatus?.();
+    return {
+      messages,
+      count: messages.length,
+      ...(iphoneSmsStatus ? { iphoneSmsStatus } : {})
+    };
+  }
+
+  /** Wait for a matching inbound SMS from Android or iPhone (Mac Messages) up to timeoutMs. */
+  async waitSms(options: PhoneSmsWaitOptions = {}): Promise<PhoneSmsWaitResult> {
+    const inbox = this.options.smsInbox;
+    if (!inbox || (!inbox.listWithSource && !inbox.list)) {
+      throw phoneFailure("PHONE_SERVICE_UNAVAILABLE", "短信收件箱服务暂不可用。");
+    }
+    const startedAt = this.now();
+    const since = options.since ?? startedAt;
+    const timeoutMs = Math.min(115_000, Math.max(100, options.timeoutMs ?? 30_000));
+    const filter: PhoneSmsListOptions = {
+      device: options.device,
+      since,
+      sender: options.sender,
+      query: options.query,
+      codeOnly: options.codeOnly,
+      limit: 1
+    };
+    const status = () => inbox.iphoneSmsStatus?.();
+    const checkNow = (): PhoneSmsItem | undefined => this.querySmsEntries(filter)[0];
+    if (inbox.sync) await inbox.sync().catch(() => {});
+    const immediate = checkNow();
+    if (immediate) {
+      const iphoneSmsStatus = status();
+      return {
+        matched: true,
+        timedOut: false,
+        message: immediate,
+        code: immediate.code,
+        since,
+        waitedMs: Math.max(0, this.now() - startedAt),
+        ...(iphoneSmsStatus ? { iphoneSmsStatus } : {})
+      };
+    }
+    return await new Promise<PhoneSmsWaitResult>(resolve => {
+      let settled = false;
+      let syncTimer: NodeJS.Timeout | undefined;
+      let syncing = false;
+      const finish = (message: PhoneSmsItem | null, timedOut: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadlineTimer);
+        if (syncTimer) clearInterval(syncTimer);
+        unsubscribe?.();
+        const iphoneSmsStatus = status();
+        resolve({
+          matched: !!message,
+          timedOut,
+          message,
+          code: message?.code ?? null,
+          since,
+          waitedMs: Math.max(0, this.now() - startedAt),
+          ...(iphoneSmsStatus ? { iphoneSmsStatus } : {})
+        });
+      };
+      const tryMatch = () => {
+        if (settled) return;
+        if (this.closed) { finish(null, true); return; }
+        const found = checkNow();
+        if (found) finish(found, false);
+      };
+      const unsubscribe = inbox.subscribe?.(tryMatch);
+      const deadlineTimer = setTimeout(() => finish(null, true), timeoutMs);
+      if (inbox.sync || !inbox.subscribe) {
+        const intervalMs = inbox.sync ? 500 : 250;
+        syncTimer = setInterval(() => {
+          if (settled || syncing) return;
+          if (this.closed) { finish(null, true); return; }
+          if (inbox.sync) {
+            syncing = true;
+            void inbox.sync().catch(() => {}).finally(() => {
+              syncing = false;
+              tryMatch();
+            });
+          } else {
+            tryMatch();
+          }
+        }, intervalMs);
+        syncTimer.unref?.();
+      }
+    });
+  }
+
   async close(): Promise<void> {
     await this.iphones.close();
     await this.gameFollower.close();

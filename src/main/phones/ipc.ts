@@ -34,7 +34,15 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
   const macSms = process.platform === "darwin"
     ? new MacMessagesSync(smsRoot, path.join(os.homedir(), "Library", "Messages", "chat.db"), inbox)
     : undefined;
-  const smsInbox = { receive, close() { macSms?.close(); inbox.close(); } };
+  const smsInbox = {
+    receive,
+    list: () => inbox.list(),
+    listWithSource: () => inbox.listWithSource(),
+    subscribe: (listener: () => void) => inbox.subscribe(listener),
+    sync: macSms ? () => macSms.pollAsync() : undefined,
+    iphoneSmsStatus: macSms ? () => macSms.status() : undefined,
+    close() { macSms?.close(); inbox.close(); }
+  };
   const service = new PhonesService({ root, apkPath, smsInbox, iphoneFetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init), cameraCapture: desktopCameraCapture(), androidSetup: new AndroidSetup({
     fetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
     proxy: async () => {
@@ -58,7 +66,7 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
       if (method === "iphone-sms-status") return macSms.status();
       if (method === "iphone-sms-sync") {
         const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(params);
-        return macSms.configure(enabled);
+        return macSms.configureAsync(enabled);
       }
       return shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
     }
@@ -134,7 +142,7 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
   });
   if (poll) {
     service.startPolling();
-    macSms?.start();
+    macSms?.start({ background: true });
   }
   return service;
 }

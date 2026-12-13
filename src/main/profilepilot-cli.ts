@@ -867,7 +867,7 @@ function helpText(): string {
   ppilot phone --help                         ppilot phone CLI：Android / iPhone 设备、会话与手机控制
   ppilot phone wrap --help                    为脚本或工具建立手机控制会话
   ppilot phone adb --help                     ADB 兼容命令
-  ppilot flow --help                          ppilot flow CLI：跨端 AI 肌肉记忆（编译、校验、回放与补丁治理）
+  ppilot flow --help                          ppilot flow CLI v1.0：跨 6 端 AI 肌肉记忆（录制、编译、校验、回放、导入导出与自愈治理）
   ppilot <run|chat|list|show|watch|reply|resume|pause|cancel|takeover|send> [参数]
   ppilot schedule <list|delete <ID> --yes> [--json]
   ppilot template list [--json]

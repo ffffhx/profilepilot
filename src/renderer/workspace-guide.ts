@@ -17,6 +17,8 @@ const steps: GuideStep[] = [
   { id: "phone-connect", workspace: "phones", selector: '.phone-list-tools [data-action="add-device"]', side: "bottom", title: "先添加一台设备", description: "选择 Android 或 iPhone，按指引完成连接。iPhone 可以先准备电脑端工具，连接并签名后再开始查看或控制会话。" },
   { id: "phone-mobile", workspace: "phones", selector: '.phone-mobile-entry-link', side: "top", optional: true, title: "也可以用手机管理电脑任务", description: "从这个入口连接移动版，在手机上发任务、查看进度和处理确认。使用时需要电脑保持运行，手机能访问这台电脑。" },
   tab("tools", "配套工具：完成连接与安装", "第一次使用日常 Chrome，可以先来这里。浏览器扩展负责连接，CLI 和使用指引方便外部 Agent 调用 ProfilePilot。"),
+  tab("flows", "工作流：跨端肌肉记忆与可视化编排", "在这里录制、编辑、模拟演练与运行 ppilot flow v1.0 跨端工作流，并查看条件分支、变量提取与语义自愈历史。"),
+  { id: "flows-actions", workspace: "flows", selector: ".flows-topbar-actions", side: "bottom", optional: true, title: "一键录制、演练与执行", description: "先用 Dry-Run 模拟演练并检查高危安全门禁，再正式执行或一键导入/导出工作流 JSON。" },
   { id: "tools-extension", workspace: "tools", selector: '[data-action="connect-browser-extension"]', side: "bottom", title: "连接你日常使用的 Chrome", description: "先在这一栏选择常用 Profile，再点击此按钮，按 Chrome 中的提示完成扩展安装与连接，就能沿用已有登录状态。" },
   { id: "tools-cli", workspace: "tools", selector: '[data-action="install-profilepilot-cli"]', side: "bottom", title: "让外部 Agent 使用 ProfilePilot", description: "需要从外部 Agent 操作浏览器或手机时，在这里安装 CLI 和配套使用指引。安装状态和更新入口也会显示在这一栏。" },
   tab("agent", "Agent：把任务交给 AI", "在这个 Tab 描述目标、查看执行过程和结果。任务进行中也可以补充要求、暂停或接管。"),

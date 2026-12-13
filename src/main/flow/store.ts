@@ -11,102 +11,53 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync
 } from "node:fs";
 import path from "node:path";
+import {
+  type CanaryPatch,
+  type CanaryPatchStatus,
+  type FlowHealHistoryEntry,
+  type FlowHealTier,
+  type FlowRunReceipt,
+  type FlowStepReceipt,
+  type FlowSummary,
+  type FlowVersionSnapshotInfo
+} from "../../shared/flows";
 import { resolveProfilePilotHomeDir } from "../profilepilot-home";
 import {
+  collectFlowRoutes,
   computeFlowRevision,
   detectSensitiveValue,
   isValidFlowName,
   validateFlow,
   type FlowIRv1,
-  type FlowLocator
+  type FlowLocator,
+  type FlowStep
 } from "./schema";
+
+export {
+  type CanaryPatch,
+  type CanaryPatchStatus,
+  type FlowHealHistoryEntry,
+  type FlowRunReceipt,
+  type FlowStepReceipt,
+  type FlowSummary,
+  type FlowVersionSnapshotInfo
+};
 
 export const FLOW_FILE_MAX_BYTES = 512 * 1024;
 export const FLOW_PATCH_REQUIRED_PASSES = 2;
-
-export type CanaryPatchStatus = "canary" | "approved" | "rejected" | "superseded";
-
-export interface CanaryPatch {
-  patchId: string;
-  flowName: string;
-  baseRevision: string;
-  stepId: string;
-  status: CanaryPatchStatus;
-  originalLocator?: FlowLocator;
-  proposedLocator: FlowLocator;
-  reason: string;
-  passCount: number;
-  requiredPasses: number;
-  createdAt: string;
-  updatedAt: string;
-  approvedAt?: string;
-}
+const MAX_HEAL_HISTORY_ENTRIES = 200;
 
 export interface FlowPatchStoreFile {
   version: 1;
   flowName: string;
   consecutiveHealFailures: number;
   patches: CanaryPatch[];
-}
-
-export interface FlowVersionSnapshotInfo {
-  flowVersion: number;
-  revision: string;
-  fileName: string;
-  filePath: string;
-  savedAt?: string;
-}
-
-export interface FlowStepReceipt {
-  id: string;
-  route: string;
-  effect: string;
-  opKind: string;
-  status: "completed" | "skipped" | "paused_for_approval" | "reconcile_required" | "paused_user_takeover" | "failed" | "dry_run";
-  durationMs: number;
-  matchedRef?: string;
-  matchedVersion?: string;
-  healed?: boolean;
-  patchId?: string;
-  postconditionPassed?: boolean;
-  skipReason?: string;
-  errorCode?: string;
-  errorMessage?: string;
-  actionOutcome?: "completed" | "not-executed" | "unknown" | "not-applicable";
-  usedSecretSlot?: boolean;
-}
-
-export interface FlowRunReceipt {
-  version: 1;
-  runId: string;
-  flowName: string;
-  flowRevision: string;
-  flowVersion?: number;
-  status: "completed" | "dry_run" | "paused_for_approval" | "reconcile_required" | "paused_user_takeover" | "failed";
-  startedAt: string;
-  finishedAt: string;
-  durationMs: number;
-  healMode: "off" | "read-only";
-  dryRun: boolean;
-  approveWrites: boolean;
-  steps: FlowStepReceipt[];
-  extracted?: Record<string, unknown>;
-  canaryPatches?: string[];
-  pausedStep?: {
-    id: string;
-    route: string;
-    effect: string;
-    intent: string;
-    opSummary: string;
-    locatorSummary?: string;
-  };
-  errorCode?: string;
-  errorMessage?: string;
-  recovery?: Record<string, unknown>;
+  healHistory?: FlowHealHistoryEntry[];
 }
 
 export interface FlowStoreOptions {
@@ -129,7 +80,7 @@ export function resolveFlowsDir(options: FlowStoreOptions = {}): string {
   return path.join(home, ".profilepilot", "flows");
 }
 
-function assertSafeDir(dirPath: string, platform: NodeJS.Platform): string {
+export function assertSafeDir(dirPath: string, platform: NodeJS.Platform): string {
   const resolved = path.resolve(dirPath);
   if (!existsSync(resolved)) {
     mkdirSync(resolved, { recursive: true, mode: 0o700 });
@@ -139,12 +90,16 @@ function assertSafeDir(dirPath: string, platform: NodeJS.Platform): string {
     throw Object.assign(new Error(`Flow 目录不能是软链接或非目录：${resolved}`), { code: "FLOW_STORAGE_UNSAFE" });
   }
   if (platform !== "win32") {
-    try { chmodSync(resolved, 0o700); } catch { /* best effort on non-owner FS */ }
+    try {
+      chmodSync(resolved, 0o700);
+    } catch {
+      /* best effort on non-owner FS */
+    }
   }
   return realpathSync(resolved);
 }
 
-function assertSafeExistingFile(filePath: string): void {
+export function assertSafeExistingFile(filePath: string): void {
   if (!existsSync(filePath)) return;
   const info = lstatSync(filePath);
   if (!info.isFile() || info.isSymbolicLink() || info.nlink > 1) {
@@ -188,7 +143,7 @@ function redactSecretsDeep(value: unknown, secretValues: string[], keyHint = "")
   return value;
 }
 
-function atomicWritePrivateText(filePath: string, content: string, platform: NodeJS.Platform): void {
+export function atomicWritePrivateText(filePath: string, content: string, platform: NodeJS.Platform): void {
   if (Buffer.byteLength(content, "utf8") > FLOW_FILE_MAX_BYTES) {
     throw Object.assign(new Error(`写入内容超过大小上限（${FLOW_FILE_MAX_BYTES} 字节）。`), {
       code: "FLOW_FILE_TOO_LARGE"
@@ -208,7 +163,11 @@ function atomicWritePrivateText(filePath: string, content: string, platform: Nod
     fd = undefined;
 
     if (platform !== "win32") {
-      try { chmodSync(tempPath, 0o600); } catch { /* ignore */ }
+      try {
+        chmodSync(tempPath, 0o600);
+      } catch {
+        /* ignore */
+      }
     }
 
     try {
@@ -225,21 +184,85 @@ function atomicWritePrivateText(filePath: string, content: string, platform: Nod
     }
 
     if (platform !== "win32") {
-      try { chmodSync(filePath, 0o600); } catch { /* ignore */ }
+      try {
+        chmodSync(filePath, 0o600);
+      } catch {
+        /* ignore */
+      }
     }
   } finally {
     if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* ignore */ }
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore */
+      }
     }
     if (existsSync(tempPath)) {
-      try { unlinkSync(tempPath); } catch { /* ignore */ }
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        /* ignore */
+      }
     }
   }
 }
 
+function updateStepLocatorRecursive(
+  steps: FlowStep[],
+  stepId: string,
+  proposedLocator: FlowLocator
+): { updated: FlowStep[]; found: FlowStep | null } {
+  let found: FlowStep | null = null;
+  const updated = steps.map(step => {
+    if (step.id === stepId) {
+      found = step;
+      return { ...step, locator: proposedLocator };
+    }
+    if (step.op.kind === "branch") {
+      const thenRes = updateStepLocatorRecursive(step.op.thenSteps, stepId, proposedLocator);
+      if (thenRes.found) found = thenRes.found;
+      let elseSteps = step.op.elseSteps;
+      if (step.op.elseSteps) {
+        const elseRes = updateStepLocatorRecursive(step.op.elseSteps, stepId, proposedLocator);
+        if (elseRes.found) found = elseRes.found;
+        elseSteps = elseRes.updated;
+      }
+      if (thenRes.found || (elseSteps && elseSteps !== step.op.elseSteps)) {
+        return {
+          ...step,
+          op: {
+            ...step.op,
+            thenSteps: thenRes.updated,
+            ...(elseSteps ? { elseSteps } : {})
+          }
+        };
+      }
+    }
+    return step;
+  });
+  return { updated, found };
+}
+
+function mergeHealHistory(
+  primary: FlowHealHistoryEntry[] = [],
+  secondary: FlowHealHistoryEntry[] = []
+): FlowHealHistoryEntry[] {
+  const byId = new Map<string, FlowHealHistoryEntry>();
+  for (const entry of secondary) {
+    if (entry && typeof entry.id === "string") byId.set(entry.id, entry);
+  }
+  for (const entry of primary) {
+    if (entry && typeof entry.id === "string") byId.set(entry.id, entry);
+  }
+  return Array.from(byId.values())
+    .sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""))
+    .slice(0, MAX_HEAL_HISTORY_ENTRIES);
+}
+
 export class FlowStore {
   public readonly rootDir: string;
-  private readonly platform: NodeJS.Platform;
+  public readonly platform: NodeJS.Platform;
 
   constructor(options: FlowStoreOptions = {}) {
     this.rootDir = resolveFlowsDir(options);
@@ -277,35 +300,87 @@ export class FlowStore {
     return assertSafeDir(path.join(this.ensureRoot(), "runs"), this.platform);
   }
 
-  listFlows(): Array<{
-    name: string;
-    status: FlowIRv1["status"];
-    revision: string;
-    flowVersion: number;
-    stepsCount: number;
-    allowedOrigins: string[];
-    updatedAt?: string;
-    filePath: string;
-  }> {
+  private latestRunByFlowMap(): Map<string, FlowSummary["lastRun"]> {
+    const map = new Map<string, NonNullable<FlowSummary["lastRun"]>>();
+    const dir = path.join(this.rootDir, "runs");
+    if (!existsSync(dir)) return map;
+    try {
+      const safeDir = assertSafeDir(dir, this.platform);
+      const files = readdirSync(safeDir).filter(f => f.endsWith(".receipt.json"));
+      for (const fileName of files) {
+        const fullPath = path.join(safeDir, fileName);
+        try {
+          assertSafeExistingFile(fullPath);
+          const rec = JSON.parse(readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "")) as FlowRunReceipt;
+          if (!rec?.flowName || !rec.runId) continue;
+          const finishedAt = rec.finishedAt || rec.startedAt || "";
+          const prev = map.get(rec.flowName);
+          if (!prev || finishedAt > prev.finishedAt) {
+            map.set(rec.flowName, {
+              runId: rec.runId,
+              status: rec.status,
+              finishedAt,
+              durationMs: typeof rec.durationMs === "number" ? rec.durationMs : 0
+            });
+          }
+        } catch {
+          // ignore unreadable receipt
+        }
+      }
+    } catch {
+      // ignore runs dir read error
+    }
+    return map;
+  }
+
+  listFlows(): FlowSummary[] {
     if (!existsSync(this.rootDir)) return [];
     const root = this.ensureRoot();
-    const entries = readdirSync(root).filter(f => f.endsWith(".flow.json")).sort();
-    const result = [];
+    const entries = readdirSync(root)
+      .filter(f => f.endsWith(".flow.json"))
+      .sort();
+    const latestRuns = this.latestRunByFlowMap();
+    const result: FlowSummary[] = [];
     for (const fileName of entries) {
       const name = fileName.slice(0, -".flow.json".length);
       if (!isValidFlowName(name)) continue;
       const fullPath = path.join(root, fileName);
       try {
         assertSafeExistingFile(fullPath);
-        const parsed = JSON.parse(readFileSync(fullPath, "utf8")) as FlowIRv1;
+        const parsed = JSON.parse(readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "")) as FlowIRv1;
+        const flowName = parsed.name || name;
+        const patchFile = path.join(root, "patches", `${flowName}.patches.json`);
+        let pendingPatchesCount = 0;
+        let patchHistory: FlowHealHistoryEntry[] = [];
+        if (existsSync(patchFile)) {
+          try {
+            assertSafeExistingFile(patchFile);
+            const ps = JSON.parse(readFileSync(patchFile, "utf8").replace(/^\uFEFF/, "")) as Partial<FlowPatchStoreFile>;
+            if (Array.isArray(ps.patches)) {
+              pendingPatchesCount = ps.patches.filter(p => p.status === "canary").length;
+            }
+            if (Array.isArray(ps.healHistory)) {
+              patchHistory = ps.healHistory;
+            }
+          } catch {
+            // ignore corrupt patch file during listing
+          }
+        }
+        const mergedHistory = mergeHealHistory(patchHistory, Array.isArray(parsed.healHistory) ? parsed.healHistory : []);
+        const lastRun = latestRuns.get(flowName);
         result.push({
-          name: parsed.name || name,
+          name: flowName,
+          ...(parsed.description ? { description: parsed.description } : {}),
           status: parsed.status || "stable",
           revision: parsed.revision,
           flowVersion: parsed.flowVersion ?? 1,
           stepsCount: Array.isArray(parsed.steps) ? parsed.steps.length : 0,
+          routes: collectFlowRoutes(parsed),
           allowedOrigins: Array.isArray(parsed.allowedOrigins) ? parsed.allowedOrigins : [],
           updatedAt: parsed.updatedAt,
+          ...(lastRun ? { lastRun } : {}),
+          healCount: mergedHistory.length,
+          pendingPatchesCount,
           filePath: fullPath
         });
       } catch {
@@ -354,7 +429,7 @@ export class FlowStore {
     }
 
     const now = new Date().toISOString();
-    const nextVersion = existing ? (existing.flowVersion ?? 1) + 1 : (validated.flow.flowVersion ?? 1);
+    const nextVersion = existing ? (existing.flowVersion ?? 1) + 1 : validated.flow.flowVersion ?? 1;
     const prepared: FlowIRv1 = {
       ...validated.flow,
       flowVersion: nextVersion,
@@ -372,6 +447,93 @@ export class FlowStore {
     // Always ensure the newly written version is also snapshotted so rollback to any version works
     this.writeVersionSnapshot(prepared);
     return prepared;
+  }
+
+  deleteFlow(name: string): boolean {
+    if (!isValidFlowName(name)) {
+      throw Object.assign(new Error(`无效的 Flow 名称：${name}`), { code: "FLOW_INVALID_NAME" });
+    }
+    if (!existsSync(this.rootDir)) return false;
+    const root = this.ensureRoot();
+    const filePath = path.join(root, `${name}.flow.json`);
+    if (!existsSync(filePath)) return false;
+    assertSafeExistingFile(filePath);
+    unlinkSync(filePath);
+
+    const patchFile = path.join(root, "patches", `${name}.patches.json`);
+    if (existsSync(patchFile)) {
+      assertSafeExistingFile(patchFile);
+      unlinkSync(patchFile);
+    }
+
+    const histDir = path.join(root, "history", name);
+    if (existsSync(histDir)) {
+      const info = lstatSync(histDir);
+      if (info.isDirectory() && !info.isSymbolicLink()) {
+        rmSync(histDir, { recursive: true, force: true });
+      }
+    }
+
+    return true;
+  }
+
+  exportFlow(name: string, version?: number): { flow: FlowIRv1; json: string } {
+    const flow = version !== undefined ? this.getFlowVersion(name, version) : this.getFlow(name);
+    if (!flow) {
+      if (version !== undefined) {
+        throw Object.assign(new Error(`未找到 Flow "${name}" 的历史版本 v${version}。`), { code: "FLOW_VERSION_NOT_FOUND" });
+      }
+      throw Object.assign(new Error(`未找到 Flow "${name}"。`), { code: "FLOW_NOT_FOUND" });
+    }
+    return {
+      flow,
+      json: `${JSON.stringify(flow, null, 2)}\n`
+    };
+  }
+
+  importFlow(
+    rawJsonOrObj: string | unknown,
+    options: { nameOverride?: string; overwrite?: boolean } = {}
+  ): FlowIRv1 {
+    let parsed: unknown;
+    if (typeof rawJsonOrObj === "string") {
+      try {
+        parsed = JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ""));
+      } catch (err) {
+        throw Object.assign(new Error(`导入的 JSON 格式无效：${err instanceof Error ? err.message : String(err)}`), {
+          code: "FLOW_SCHEMA_INVALID"
+        });
+      }
+    } else {
+      parsed = rawJsonOrObj;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw Object.assign(new Error("导入内容必须是 Flow JSON 对象。"), { code: "FLOW_SCHEMA_INVALID" });
+    }
+
+    const candidate: Record<string, unknown> = { ...(parsed as Record<string, unknown>) };
+    if (options.nameOverride && options.nameOverride.trim()) {
+      candidate.name = options.nameOverride.trim();
+    }
+
+    const validated = validateFlow({ ...candidate, revision: (candidate.revision as string) || "sha256:pending" });
+    if (!validated.ok || !validated.flow) {
+      const msg = validated.errors.map(e => `${e.path}: ${e.message}`).join("; ");
+      throw Object.assign(new Error(`导入 Flow 校验失败：${msg}`), {
+        code: validated.errors[0]?.code || "FLOW_SCHEMA_INVALID",
+        errors: validated.errors
+      });
+    }
+
+    const filePath = this.flowFilePath(validated.flow.name);
+    if (existsSync(filePath) && !options.overwrite) {
+      throw Object.assign(new Error(`Flow "${validated.flow.name}" 已存在，如需覆盖请指定 overwrite / --overwrite。`), {
+        code: "FLOW_ALREADY_EXISTS"
+      });
+    }
+
+    return this.saveFlow(validated.flow);
   }
 
   private writeVersionSnapshot(flow: FlowIRv1): string {
@@ -398,7 +560,7 @@ export class FlowStore {
       const fullPath = path.join(safeDir, fileName);
       try {
         assertSafeExistingFile(fullPath);
-        const doc = JSON.parse(readFileSync(fullPath, "utf8")) as FlowIRv1;
+        const doc = JSON.parse(readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "")) as FlowIRv1;
         const match = /^v(\d+)-/.exec(fileName);
         versions.push({
           flowVersion: doc.flowVersion ?? (match ? Number(match[1]) : 1),
@@ -418,7 +580,7 @@ export class FlowStore {
     const match = this.listVersions(name).find(v => v.flowVersion === targetVersion);
     if (!match) return null;
     assertSafeExistingFile(match.filePath);
-    const parsed = JSON.parse(readFileSync(match.filePath, "utf8")) as FlowIRv1;
+    const parsed = JSON.parse(readFileSync(match.filePath, "utf8").replace(/^\uFEFF/, "")) as FlowIRv1;
     const validated = validateFlow(parsed);
     return validated.ok && validated.flow ? validated.flow : null;
   }
@@ -472,15 +634,16 @@ export class FlowStore {
   readPatchStore(name: string): FlowPatchStoreFile {
     const filePath = this.patchesFilePath(name);
     if (!existsSync(filePath)) {
-      return { version: 1, flowName: name, consecutiveHealFailures: 0, patches: [] };
+      return { version: 1, flowName: name, consecutiveHealFailures: 0, patches: [], healHistory: [] };
     }
     assertSafeExistingFile(filePath);
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as Partial<FlowPatchStoreFile>;
+    const parsed = JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, "")) as Partial<FlowPatchStoreFile>;
     return {
       version: 1,
       flowName: name,
       consecutiveHealFailures: typeof parsed.consecutiveHealFailures === "number" ? parsed.consecutiveHealFailures : 0,
-      patches: Array.isArray(parsed.patches) ? parsed.patches : []
+      patches: Array.isArray(parsed.patches) ? parsed.patches : [],
+      healHistory: Array.isArray(parsed.healHistory) ? parsed.healHistory : []
     };
   }
 
@@ -493,6 +656,24 @@ export class FlowStore {
     return this.readPatchStore(name).patches;
   }
 
+  getHealHistory(name: string): FlowHealHistoryEntry[] {
+    const patchHistory = this.readPatchStore(name).healHistory || [];
+    let flowHistory: FlowHealHistoryEntry[] = [];
+    try {
+      const flow = this.getFlow(name);
+      if (flow?.healHistory) flowHistory = flow.healHistory;
+    } catch {
+      // ignore if flow absent
+    }
+    return mergeHealHistory(patchHistory, flowHistory);
+  }
+
+  appendHealHistory(name: string, entry: FlowHealHistoryEntry): void {
+    const patchStore = this.readPatchStore(name);
+    patchStore.healHistory = mergeHealHistory([entry], patchStore.healHistory || []);
+    this.writePatchStore(patchStore);
+  }
+
   addCanaryPatch(input: {
     flowName: string;
     baseRevision: string;
@@ -500,6 +681,8 @@ export class FlowStore {
     originalLocator?: FlowLocator;
     proposedLocator: FlowLocator;
     reason: string;
+    tier?: FlowHealTier;
+    confidence?: number;
     requiredPasses?: number;
   }): CanaryPatch {
     const store = this.readPatchStore(input.flowName);
@@ -513,6 +696,8 @@ export class FlowStore {
       originalLocator: input.originalLocator,
       proposedLocator: input.proposedLocator,
       reason: input.reason,
+      ...(input.tier ? { tier: input.tier } : {}),
+      ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
       passCount: 1,
       requiredPasses: input.requiredPasses ?? FLOW_PATCH_REQUIRED_PASSES,
       createdAt: now,
@@ -521,6 +706,39 @@ export class FlowStore {
     store.patches.push(patch);
     this.writePatchStore(store);
     return patch;
+  }
+
+  writeBackHealedLocator(
+    flowName: string,
+    stepId: string,
+    proposedLocator: FlowLocator,
+    entry: FlowHealHistoryEntry
+  ): FlowIRv1 {
+    const flow = this.getFlow(flowName);
+    if (!flow) {
+      throw Object.assign(new Error(`未找到 Flow "${flowName}"。`), { code: "FLOW_NOT_FOUND" });
+    }
+    const { updated, found } = updateStepLocatorRecursive(flow.steps, stepId, proposedLocator);
+    if (!found) {
+      throw Object.assign(new Error(`Flow "${flowName}" 中已不存在步骤 "${stepId}"。`), {
+        code: "FLOW_STEP_NOT_FOUND"
+      });
+    }
+    if (found.effect === "irreversible_critical") {
+      throw Object.assign(new Error(`不可逆步骤 "${stepId}" 禁止通过自愈修改定位器。`), {
+        code: "FLOW_IRREVERSIBLE_HEAL_FORBIDDEN"
+      });
+    }
+
+    const writtenEntry: FlowHealHistoryEntry = { ...entry, writtenBack: true };
+    const nextHealHistory = mergeHealHistory([writtenEntry], flow.healHistory || []);
+    const updatedFlow = this.saveFlow(
+      { ...flow, status: "stable", steps: updated, healHistory: nextHealHistory },
+      { expectedRevision: flow.revision, createSnapshot: true }
+    );
+
+    this.appendHealHistory(flowName, writtenEntry);
+    return updatedFlow;
   }
 
   recordHealFailure(flowName: string): { consecutiveHealFailures: number; degraded: boolean } {
@@ -561,27 +779,40 @@ export class FlowStore {
       });
     }
 
-    const stepIndex = flow.steps.findIndex(s => s.id === patch.stepId);
-    if (stepIndex < 0) {
+    const { updated: updatedSteps, found } = updateStepLocatorRecursive(flow.steps, patch.stepId, patch.proposedLocator);
+    if (!found) {
       throw Object.assign(new Error(`Flow "${flowName}" 中已不存在步骤 "${patch.stepId}"。`), {
         code: "FLOW_STEP_NOT_FOUND"
       });
     }
-    if (flow.steps[stepIndex].effect === "irreversible_critical") {
+    if (found.effect === "irreversible_critical") {
       throw Object.assign(new Error(`不可逆步骤 "${patch.stepId}" 禁止通过自愈补丁修改定位器。`), {
         code: "FLOW_IRREVERSIBLE_HEAL_FORBIDDEN"
       });
     }
 
-    const updatedSteps = flow.steps.map((step, idx) =>
-      idx === stepIndex ? { ...step, locator: patch.proposedLocator } : step
-    );
+    const now = new Date().toISOString();
+    const healEntry: FlowHealHistoryEntry = {
+      id: `heal_approve_${patch.patchId}`,
+      timestamp: now,
+      runId: "approval",
+      stepId: patch.stepId,
+      route: found.route,
+      tier: patch.tier || "resolver",
+      confidence: patch.confidence ?? 0.9,
+      ...(patch.originalLocator ? { previousLocator: patch.originalLocator } : {}),
+      healedLocator: patch.proposedLocator,
+      reason: patch.reason,
+      writtenBack: true,
+      patchId: patch.patchId
+    };
+
+    const nextHealHistory = mergeHealHistory([healEntry], flow.healHistory || []);
     const updatedFlow = this.saveFlow(
-      { ...flow, status: "stable", steps: updatedSteps },
+      { ...flow, status: "stable", steps: updatedSteps, healHistory: nextHealHistory },
       { expectedRevision: flow.revision, createSnapshot: true }
     );
 
-    const now = new Date().toISOString();
     patch.status = "approved";
     patch.approvedAt = now;
     patch.updatedAt = now;
@@ -592,6 +823,7 @@ export class FlowStore {
       }
     }
     patchStore.consecutiveHealFailures = 0;
+    patchStore.healHistory = mergeHealHistory([healEntry], patchStore.healHistory || []);
     this.writePatchStore(patchStore);
     return { flow: updatedFlow, patch };
   }
@@ -624,6 +856,27 @@ export class FlowStore {
     const filePath = path.join(this.rootDir, "runs", `${safeRunId}.receipt.json`);
     if (!existsSync(filePath)) return null;
     assertSafeExistingFile(filePath);
-    return JSON.parse(readFileSync(filePath, "utf8")) as FlowRunReceipt;
+    return JSON.parse(readFileSync(filePath, "utf8").replace(/^\uFEFF/, "")) as FlowRunReceipt;
+  }
+
+  listReceipts(flowName?: string, limit = 20): FlowRunReceipt[] {
+    const dir = path.join(this.rootDir, "runs");
+    if (!existsSync(dir)) return [];
+    const safeDir = assertSafeDir(dir, this.platform);
+    const files = readdirSync(safeDir).filter(f => f.endsWith(".receipt.json"));
+    const receipts: FlowRunReceipt[] = [];
+    for (const fileName of files) {
+      const fullPath = path.join(safeDir, fileName);
+      try {
+        assertSafeExistingFile(fullPath);
+        const rec = JSON.parse(readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "")) as FlowRunReceipt;
+        if (flowName && rec.flowName !== flowName) continue;
+        receipts.push(rec);
+      } catch {
+        // skip corrupt receipt
+      }
+    }
+    receipts.sort((a, b) => (b.finishedAt || b.startedAt || "").localeCompare(a.finishedAt || a.startedAt || ""));
+    return receipts.slice(0, Math.max(1, limit));
   }
 }

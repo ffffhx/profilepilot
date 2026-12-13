@@ -3,6 +3,7 @@ export const workspacePages = {
   phones: { file: "phones.html", label: "控制台 · 手机设备" },
   desktop: { file: "desktop.html", label: "控制台 · Windows 桌面" },
   gpui: { file: "gpui.html", label: "控制台 · GPUI 应用" },
+  flows: { file: "flows.html", label: "工作流" },
   tools: { file: "tools.html", label: "配套工具" },
   agent: { file: "tasks.html", label: "Agent" },
   "local-apps": { file: "local-apps.html", label: "控制台 · Electron 应用" },

@@ -16,6 +16,8 @@ import type { MobileService } from "./mobile/service";
 import { registerLocalApps } from "./local-apps/ipc";
 import { registerDesktop } from "./desktop/ipc";
 import { registerGpui } from "./gpui/ipc";
+import { registerFlows } from "./flow/ipc";
+import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "./profilepilot-management-protocol";
 import { WindowsInputRuntime, closeInputControl } from "./desktop/input-runtime";
 import { initializeAppUpdates, finishRequestedAppUpdate } from './app-update';
 import { createRuntimeDesktopAdmission, createWindowsDesktopDiscovery } from "./desktop/runtime-admission";
@@ -97,6 +99,7 @@ import {
   requestInputGuardPermission
 } from "./input-guard-companion";
 import {
+  executeProfilePilotManagementCommand,
   startProfilePilotManagementServer,
   type ProfilePilotManagementServerHandle
 } from "./profilepilot-management-server";
@@ -128,6 +131,7 @@ let phonesService: PhonesService | undefined;
 let desktopService: DesktopService | undefined;
 let localAppsService: ReturnType<typeof registerLocalApps> | undefined;
 let gpuiService: ReturnType<typeof registerGpui> | undefined;
+let flowsService: ReturnType<typeof registerFlows> | undefined;
 let mobileService: MobileService | undefined;
 let startupSettingsManager: StartupSettingsManager;
 let shutdownReason = "electron";
@@ -2362,6 +2366,37 @@ if (!app.requestSingleInstanceLock()) {
       } });
     phonesService = registerPhones(path.join(process.env.CPM_DATA_DIR || defaultDataDir(), "phones"), path.join(__dirname, "../android/profilepilot-phone.apk"), !IS_ELECTRON_SMOKE_TEST);
     mobileService = registerMobile(path.join(process.env.CPM_DATA_DIR || defaultDataDir(), "mobile"), () => taskService, profileManager, path.join(__dirname, "../android/profilepilot-phone.apk"));
+    flowsService = registerFlows({
+      flowsDir: process.env.PROFILEPILOT_FLOWS_DIR,
+      request: async (command: ProfilePilotManagementCommand): Promise<ProfilePilotManagementResponse> => {
+        const id = `flow_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        try {
+          const data = await executeProfilePilotManagementCommand(command, {
+            profileManager,
+            getTaskService: () => taskService,
+            getPhoneService: () => phonesService,
+            getDesktopService: () => desktopService,
+            getLocalAppsService: () => localAppsService,
+            getGpuiService: () => gpuiService,
+            appVersion: app.getVersion(),
+            onMutation: () => scheduleAppStateBroadcast(0)
+          });
+          return { version: 1, id, ok: true, data };
+        } catch (error) {
+          const candidate = error as { code?: unknown; message?: unknown; details?: unknown };
+          return {
+            version: 1,
+            id,
+            ok: false,
+            error: {
+              code: typeof candidate?.code === "string" ? candidate.code : "PROFILEPILOT_MANAGEMENT_ERROR",
+              message: typeof candidate?.message === "string" ? candidate.message : String(error),
+              ...(candidate?.details === undefined ? {} : { details: candidate.details })
+            }
+          };
+        }
+      }
+    });
     if (!IS_BACKGROUND_E2E && (!IS_ELECTRON_SMOKE_TEST || process.env.CPM_E2E_ENABLE_GLOBAL_SHORTCUTS === "1")) {
       await registerGlobalShortcuts();
     }
@@ -2420,6 +2455,7 @@ app.on("window-all-closed", () => {
 const shutdown = new ShutdownCoordinator({
   stages: [
     { name: "gpui-sessions", run: () => gpuiService?.close() },
+    { name: "flows-service", run: () => flowsService?.close() },
     { name: "phone-sessions", run: () => phonesService?.close() },
     { name: "input-control", run: () => closeInputControl({
       closeDesktop: () => desktopService?.close(),

@@ -257,7 +257,7 @@ function connectionSection(status?: ReturnType<typeof phoneConnectionPresentatio
   return `<section class="phone-card phone-connection-section" aria-label="连接手机"><header class="phone-section-heading"><div><h2>${emulator ? "连接模拟器" : "连接手机"}</h2><p>${emulator ? "启动本机模拟器，即可使用下方控制功能。" : "USB 或 Wi-Fi，任选一种即可"}</p></div></header>
     ${emulator ? `<div class="phone-emulator-connection"><span class="phone-route-badge" data-tone="${status?.connected ? "ready" : "neutral"}">${status?.connected ? "模拟器已连接" : current()?.connection === "device" ? "可连接" : "模拟器未连接"}</span><button data-action="emulator">启动 / 连接模拟器</button></div>` : `<div class="phone-route-grid">${(["usb", "wifi"] as const).map(transport => routeCard(transport, status?.routes.find(route => route.transport === transport), status?.occupied)).join("")}</div>`}
     ${!status ? `<p class="phone-mode-hint phone-empty">${loaded ? "连接后会自动识别手机，无需安装 App。" : "正在查找手机…"}</p>` : ""}
-    ${snapshot.error ? `<p class="phone-error" role="alert">${esc(snapshot.error)}</p>` : ""}</section>`;
+    ${snapshot.adbError || snapshot.error ? `<p class="phone-error" role="alert">${esc(snapshot.adbError || snapshot.error)}</p>` : ""}</section>`;
 }
 function enhancement(device?: PhoneDevice, disabledReason = "请先在上方连接手机，再直接安装 App。"): string {
   const app = phoneEnhancementPresentation(device);
@@ -312,7 +312,7 @@ function render(): void {
     queueMicrotask(() => { if (version === previewVersion) void capture(true); });
   }
   if (!drawer.open) return;
-  const nextKey = JSON.stringify([snapshot.devices.map(({ confirmedAt, ...rest }) => rest), snapshot.error, snapshot.adbAvailable, selected, busy, image?.at, previewLoading, previewError, view?.directKnown, view?.known, status?.condition, status?.routes.map(route => route.connected), loaded, wirelessDiscovery.state]);
+  const nextKey = JSON.stringify([snapshot.devices.map(({ confirmedAt, ...rest }) => rest), snapshot.error, snapshot.adbError, snapshot.adbAvailable, selected, busy, image?.at, previewLoading, previewError, view?.directKnown, view?.known, status?.condition, status?.routes.map(route => route.connected), loaded, wirelessDiscovery.state]);
   if (nextKey === key) return; key = nextKey;
   const activeElement = document.activeElement;
   const focusedAction = activeElement instanceof HTMLButtonElement && drawer.contains(activeElement) ? activeElement.dataset.action : undefined;
@@ -354,7 +354,7 @@ function render(): void {
       </div>
       ${hasTask ? `<div class="phone-task-strip" data-paused="${view.paused}"><div class="phone-task-heading"><span class="phone-dot"></span><strong>${esc(taskLabel)}</strong><span data-elapsed></span></div><p>${esc(state?.task || "手机会话")}</p><div class="phone-task-actions">${view.awaitingUnlock ? `<button data-action="wake" ${disabled}>点亮屏幕</button>` : view.paused ? `<button data-action="resume" ${disabled}>继续任务</button>` : `<button data-action="pause" ${disabled}>${icon("pause")}暂停</button>`}<button data-action="stop" ${disabled}>结束任务</button></div></div>` : ""}
       ${status.issue ? `<section class="phone-connection-help" role="status" aria-label="手机连接恢复提示"><strong>${esc(status.issue.title)}</strong><p>${esc(status.issue.description)}</p>${status.issue.lastState ? `<p>${esc(status.issue.lastState)}</p>` : ""}<ol>${status.issue.steps.map(step => `<li>${esc(step)}</li>`).join("")}</ol>${status.issue.detail ? `<details class="phone-error-details"><summary>技术详情</summary><p>${esc(status.issue.detail)}</p></details>` : ""}</section>` : ""}
-      ${(device.transport !== "cloud" && snapshot.error) || fallbackError ? `<p class="phone-error" role="alert">${esc((device.transport !== "cloud" && snapshot.error) || fallbackError)}</p>` : ""}
+      ${(device.transport !== "cloud" && (snapshot.adbError || snapshot.error)) || fallbackError ? `<p class="phone-error" role="alert">${esc((device.transport !== "cloud" && (snapshot.adbError || snapshot.error)) || fallbackError)}</p>` : ""}
       <div class="phone-debug-settings">${settingsRows(view.settings, view.canSetup)}</div>
       <footer class="phone-screen-bar"><span title="${esc(previewError)}">${taskIcon("phone")}${previewNote}</span><button class="phone-text-button" data-action="screenshot" ${disabled} ${view.canPreview && !previewLoading ? "" : "disabled"}>${icon("refresh")}${previewLoading ? "获取中…" : previewError ? "重试" : image ? "刷新画面" : "查看手机画面"}</button></footer>
       ${image ? `<section class="phone-preview"><button class="phone-screen-image" data-action="enlarge" aria-label="放大${view.subject}画面"><img src="${image.src}" alt="${esc(device.name)}最近一次的画面" draggable="false"></button><p>采集于 ${new Date(image.at).toLocaleTimeString()} · 非实时画面</p></section>` : ""}

@@ -17,7 +17,11 @@ export interface SmsProtection {
 /** Only receipt IDs and arrival order are searchable. All user-visible fields are encrypted. */
 export class SmsInbox {
   private db?: DatabaseSync;
+  private replaySource?: { device: string; since: number };
   constructor(private root: string, private protection: SmsProtection, private notify: (name: string) => void) {}
+  // A rebuilt source can replay any entry from the current subscription.
+  // Keep just its opaque receipt after the encrypted content ages out.
+  setReplaySource(source?: { device: string; since: number }): void { this.replaySource = source; }
   private database(): DatabaseSync {
     if (!this.db) {
       const db = new DatabaseSync(path.join(this.root, "sms-inbox.sqlite"));
@@ -36,7 +40,8 @@ export class SmsInbox {
     try {
       db.prepare("INSERT INTO sms(device,id,added,data) VALUES(?,?,?,?)").run(device, sms.messageId, now, encrypted);
       db.exec("UPDATE sms SET data=NULL WHERE data IS NOT NULL AND rowid <= (SELECT rowid FROM sms ORDER BY rowid DESC LIMIT 1 OFFSET 100)");
-      db.prepare("DELETE FROM sms WHERE data IS NULL AND added < ?").run(now - 3 * 86400000);
+      db.prepare("DELETE FROM sms WHERE data IS NULL AND added < ? AND (device IS NOT ? OR added < ?)")
+        .run(now - 3 * 86400000, this.replaySource?.device ?? null, this.replaySource?.since ?? 0);
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
     try { this.notify(deviceName); } catch { /* Desktop notification settings never affect delivery. */ }

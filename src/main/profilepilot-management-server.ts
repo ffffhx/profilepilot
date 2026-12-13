@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import type { AppState, PublicProfile, StoredProfile } from "../shared/types";
 import type { ProfileManager } from "./profile-manager";
+import { normalizeCdpPortInput } from "./cdp-client";
 import { ProfileManagerError } from "./profile-manager-error";
 import { writeDiagnosticLog } from "./diagnostic-log";
 import type { TaskService } from "./tasks/service";
@@ -37,7 +38,7 @@ const CLOSE_TIMEOUT_MS = 2_000;
 
 type ManagementProfileManager = Pick<
   ProfileManager,
-  "getState" | "setDefaultProfile" | "createProfile" | "renameProfile" | "configureProfileBrowser" | "launchProfile" | "closeProfile" | "deleteProfile"
+  "getState" | "setDefaultProfile" | "createProfile" | "renameProfile" | "configureProfileBrowser" | "launchProfile" | "launchProfileWithCdp" | "closeProfile" | "deleteProfile"
 >;
 
 export interface ProfilePilotManagementServerOptions {
@@ -276,10 +277,37 @@ export async function executeProfilePilotManagementCommand(
     return { changed: true, profile: toManagementProfile(resolveProfile(state, profile.id)) };
   }
   if (command.action === "profile.start") {
+    if (command.cdp !== undefined && typeof command.cdp !== "boolean") {
+      throw new ProfileManagerError("cdp 必须是布尔值。", "PROFILE_START_OPTIONS_INVALID");
+    }
+    const requestedPort = command.cdpPort === undefined ? null : normalizeCdpPortInput(command.cdpPort);
+    if (command.cdp === false && requestedPort !== null) {
+      throw new ProfileManagerError("指定 cdpPort 时必须启用 CDP 启动。", "PROFILE_START_OPTIONS_INVALID");
+    }
+    const wantCdp = command.cdp === true || requestedPort !== null;
     if (profile.running) {
+      if (!wantCdp) {
+        return { changed: false, profile: toManagementProfile(profile) };
+      }
+      if (!profile.cdpPort) {
+        throw new ProfileManagerError(
+          `Profile“${profile.name}”正在以普通模式运行，未开启 CDP。请先停止（ppilot browser profile stop），再使用 --cdp 启动。`,
+          "PROFILE_CDP_RESTART_REQUIRED"
+        );
+      }
+      if (requestedPort !== null && profile.cdpPort !== requestedPort) {
+        throw new ProfileManagerError(
+          `Profile“${profile.name}”已在 CDP 端口 ${profile.cdpPort} 运行，与请求的端口 ${requestedPort} 不一致。请先停止后再更换端口启动。`,
+          "PROFILE_CDP_PORT_MISMATCH"
+        );
+      }
       return { changed: false, profile: toManagementProfile(profile) };
     }
-    await manager.launchProfile(profile.id);
+    if (wantCdp) {
+      await manager.launchProfileWithCdp(profile.id, requestedPort);
+    } else {
+      await manager.launchProfile(profile.id);
+    }
     const state = await manager.getState();
     options.onMutation?.();
     return { changed: true, profile: toManagementProfile(resolveProfile(state, profile.id)) };
@@ -377,6 +405,14 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
   if (command.action === "profile.create") return { action: command.action, profile_name: command.name };
   if (command.action === "profile.rename") {
     return { action: command.action, profile_selector: command.selector, profile_name: command.name };
+  }
+  if (command.action === "profile.start") {
+    return {
+      action: command.action,
+      profile_selector: command.selector,
+      ...(command.cdp ? { cdp: true } : {}),
+      ...(command.cdpPort !== undefined ? { cdp_port: command.cdpPort } : {})
+    };
   }
   return { action: command.action, ...("selector" in command ? { profile_selector: command.selector } : {}) };
 }

@@ -19,7 +19,8 @@ test("browser profile commands retain the management API and legacy aliases", ()
   for (const args of [
     ['list', '--json'], ['get', 'native:Default'], ['create', '--name', '中文 Profile'],
     ['rename', 'isolated:test', '新名称'], ['configure', 'isolated:test', '--hide-automation', 'on'],
-    ['start', 'isolated:test'], ['stop', 'isolated:test'], ['delete', 'isolated:test', '--yes', '--json']
+    ['start', 'isolated:test'], ['start', 'isolated:test', '--cdp'], ['start', 'isolated:test', '--cdp', '9225'],
+    ['stop', 'isolated:test'], ['delete', 'isolated:test', '--yes', '--json']
   ]) {
     assert.deepEqual(parseProfilePilotCliArgs(['browser', 'profile', ...args]), parseProfilePilotCliArgs(['profile', ...args]));
   }
@@ -240,8 +241,15 @@ function fakeProfileManager() {
     async launchProfile(id) {
       profiles = profiles.map((profile) => profile.id === id ? { ...profile, running: true } : profile);
     },
+    async launchProfileWithCdp(id, portInput) {
+      profiles = profiles.map((profile) => {
+        if (profile.id !== id) return profile;
+        const cdpPort = portInput ?? profile.fixedCdpPort ?? 9223;
+        return { ...profile, running: true, cdpPort };
+      });
+    },
     async closeProfile(id) {
-      profiles = profiles.map((profile) => profile.id === id ? { ...profile, running: false } : profile);
+      profiles = profiles.map((profile) => profile.id === id ? { ...profile, running: false, cdpPort: null } : profile);
     },
     async deleteProfile(id) {
       const deletedProfile = profiles.find((profile) => profile.id === id);
@@ -272,6 +280,111 @@ test("CLI saves a per-Profile automation setting without restarting or changing 
   await assert.rejects(() => executeProfilePilotManagementCommand({ ...parsed.command, hideAutomation: "true" }, { profileManager: manager }), { code: "PROFILE_BROWSER_SETTINGS_INVALID" });
   assert.throws(() => parseProfilePilotCliArgs(["profile", "configure", "isolated:friend", "--hide-automation", "maybe"]), /on\|off/);
   assert.throws(() => parseProfilePilotCliArgs(["profile", "configure", "isolated:friend"]), /configure/);
+});
+
+test("CLI supports starting an isolated Profile with CDP and guards running-mode mismatches", async () => {
+  assert.deepEqual(parseProfilePilotCliArgs(["browser", "profile", "start", "isolated:friend", "--cdp", "--json"]), {
+    json: true,
+    command: { action: "profile.start", selector: "isolated:friend", cdp: true }
+  });
+  assert.deepEqual(parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp", "9225"]), {
+    json: false,
+    command: { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9225 }
+  });
+  assert.deepEqual(parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp=9226"]), {
+    json: false,
+    command: { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9226 }
+  });
+  assert.deepEqual(parseProfilePilotCliArgs(["profile", "start", "--cdp", "isolated:friend"]), {
+    json: false,
+    command: { action: "profile.start", selector: "isolated:friend", cdp: true }
+  });
+  assert.deepEqual(parseProfilePilotCliArgs(["profile", "start", "--cdp", "9227", "isolated:friend"]), {
+    json: false,
+    command: { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9227 }
+  });
+  assert.throws(() => parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp", "80"]), /1024-65535/);
+  assert.throws(() => parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp", "abc"]), /1024-65535/);
+  assert.throws(() => parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp="]), /1024-65535/);
+  assert.throws(() => parseProfilePilotCliArgs(["profile", "start", "isolated:friend", "--cdp", "--cdp"]), /重复/);
+  assert.throws(() => parseProfilePilotCliArgs(["profile", "start", "--cdp"]), /需要 Profile/);
+
+  const manager = fakeProfileManager();
+  const started = await executeProfilePilotManagementCommand(
+    { action: "profile.start", selector: "isolated:friend", cdp: true },
+    { profileManager: manager }
+  );
+  assert.equal(started.changed, true);
+  assert.equal(started.profile.running, true);
+  assert.equal(started.profile.cdp_port, 9223);
+
+  const startedAgain = await executeProfilePilotManagementCommand(
+    { action: "profile.start", selector: "isolated:friend", cdp: true },
+    { profileManager: manager }
+  );
+  assert.equal(startedAgain.changed, false);
+  assert.equal(startedAgain.profile.cdp_port, 9223);
+
+  const samePort = await executeProfilePilotManagementCommand(
+    { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9223 },
+    { profileManager: manager }
+  );
+  assert.equal(samePort.changed, false);
+
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9229 },
+      { profileManager: manager }
+    ),
+    { code: "PROFILE_CDP_PORT_MISMATCH" }
+  );
+
+  await executeProfilePilotManagementCommand({ action: "profile.stop", selector: "isolated:friend" }, { profileManager: manager });
+  const customPort = await executeProfilePilotManagementCommand(
+    { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 9229 },
+    { profileManager: manager }
+  );
+  assert.equal(customPort.changed, true);
+  assert.equal(customPort.profile.cdp_port, 9229);
+
+  await executeProfilePilotManagementCommand({ action: "profile.stop", selector: "isolated:friend" }, { profileManager: manager });
+  await executeProfilePilotManagementCommand({ action: "profile.start", selector: "isolated:friend" }, { profileManager: manager });
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "isolated:friend", cdp: true },
+      { profileManager: manager }
+    ),
+    { code: "PROFILE_CDP_RESTART_REQUIRED" }
+  );
+
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "native:Default", cdp: true },
+      { profileManager: manager }
+    ),
+    { code: "PROFILE_CLI_MANAGED_ONLY" }
+  );
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "isolated:friend", cdp: "yes" },
+      { profileManager: manager }
+    ),
+    { code: "PROFILE_START_OPTIONS_INVALID" }
+  );
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "isolated:friend", cdp: false, cdpPort: 9225 },
+      { profileManager: manager }
+    ),
+    { code: "PROFILE_START_OPTIONS_INVALID" }
+  );
+  await assert.rejects(
+    () => executeProfilePilotManagementCommand(
+      { action: "profile.start", selector: "isolated:friend", cdp: true, cdpPort: 80 },
+      { profileManager: manager }
+    ),
+    { code: "INVALID_CDP_PORT" }
+  );
 });
 
 function rawManagementRequest(socketPath, request) {

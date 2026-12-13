@@ -16,6 +16,25 @@ export function phoneReadiness(device: PhoneDevice, runtime: PhoneRuntimeEvidenc
   const online = device.connection === "device";
   const companion = online && device.companion === "ready" && !!device.state;
   const state = backend === "basic" ? (online ? device.basic : undefined) : companion ? device.state : undefined;
+  const session = state?.sessionId && ["viewing", "controlling", "executing", "paused"].includes(state.phase) ? {
+    sessionId: state.sessionId, generation: state.generation, controller: state.controller, task: state.task,
+    phase: state.phase, mode: state.mode, startedAt: state.startedAt
+  } : null;
+  if (device.platform === "ios") {
+    const wda = online && device.companion === "ready" && !!device.confirmedAt;
+    const occupied = !!(session || device.pending || device.iphone?.foreignSession);
+    add("wda", wda ? "ready" : "blocked", wda ? "WebDriverAgent 已在目标真机响应。" : device.error || "WebDriverAgent 尚未连接。",
+      wda ? undefined : `ppilot phone connect --device ${JSON.stringify(device.id)}`);
+    add("ownership", occupied ? "blocked" : wda ? "ready" : "unknown", occupied ? "设备已有会话或正在处理操作。" : wda ? "设备可开始新会话。" : "无法确认设备占用状态。");
+    const availability = wda ? "available" : "unavailable";
+    return {
+      target: "phone" as const, id: device.id, hardwareId: device.hardwareId ?? null, transport: device.transport, backend,
+      checkedAt: new Date().toISOString(), connection: device.connection, readyToStart: wda && !occupied, checks, session,
+      runtime: { responding: wda, driver: "wda", osVersion: device.iphone?.osVersion ?? null },
+      capabilities: { observe: availability, nativeSelectors: availability, screenshot: availability, input: availability, unicodeText: availability },
+      nextSteps: checks.flatMap(check => check.nextStep ? [check.nextStep] : []), automaticResume: false, automaticBackendSwitch: false
+    };
+  }
   add("transport", online ? "ready" : "blocked", online ? device.transport === "internet" ? "手机已主动建立 HTTPS 外网控制连接。" : "ADB 当前将此设备登记为在线。" : `当前连接：${device.connection}。`,
     online ? undefined : device.transport === "internet" ? "在手机 ProfilePilot 检查外网控制连接；无需无线调试或 Tailscale。" : device.connection === "unauthorized" ? "在设备确认 Android 调试授权。" : "重新发现并验证此物理设备的 USB/Wi-Fi 路由。");
   if (runtime.responding !== undefined) add("device-response", runtime.responding ? "ready" : "blocked",
@@ -34,10 +53,6 @@ export function phoneReadiness(device: PhoneDevice, runtime: PhoneRuntimeEvidenc
         ready ? undefined : `在配套 App 的权限准备中开启${label}。`);
     }
   }
-  const session = state?.sessionId && ["viewing", "controlling", "executing", "paused"].includes(state.phase) ? {
-    sessionId: state.sessionId, generation: state.generation, controller: state.controller, task: state.task,
-    phase: state.phase, mode: state.mode, startedAt: state.startedAt
-  } : null;
   // Both routes remain exclusive. A basic request must see App ownership too.
   const other = online ? (backend === "basic" ? device.state : device.basic) : undefined;
   const otherSession = other?.sessionId && ["viewing", "controlling", "executing", "paused"].includes(other.phase);

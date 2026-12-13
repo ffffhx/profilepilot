@@ -4,6 +4,7 @@ export interface IphoneWdaArtifact { version: string; ipa: string; app: string; 
 export interface IphoneUsbStatus {
   udid: string; name: string; bundleId: string; phase: "checking" | "tunnel" | "image" | "runner" | "ready" | "error" | "stopped";
   profiles?: IphoneProfileStatus[];
+  launcher?: "existing" | "xcode" | "go-ios";
   message: string; endpoint?: string; deviceId?: string;
 }
 export interface IphoneProfileStatus {

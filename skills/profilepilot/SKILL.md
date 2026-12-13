@@ -1,6 +1,6 @@
 ---
 name: profilepilot
-description: "Operate real signed-in browsers (Chrome/Edge/Brave/Chromium), Electron apps, macOS/Windows native UI, iPhone/Android phones, GPUI apps, or remote computers via `ppilot`. USE FIRST whenever a task needs existing Chrome login/SSO/cookies (intranet consoles, Feishu/Lark web, cloud consoles, Apple/Google portals), visual/drag verification handling, or native desktop/phone UI control—instead of Playwright, curl, osascript, or asking the user to click manually. DO NOT USE when a dedicated CLI/API/MCP (e.g., bytedcli, gh, op, mail_search, larkx_*, curl on public endpoints) can complete the task, for local localhost E2E tests (use Playwright), or inside restricted sandboxes that return SANDBOX_SOCKET_EPERM / EPERM on local sockets."
+description: "Operate real signed-in browsers (Chrome/Edge/Brave/Chromium), Electron apps, macOS/Windows native UI, iPhone/Android phones, GPUI apps, or remote computers via `ppilot`. USE FIRST whenever a task needs existing Chrome login/SSO/cookies (intranet consoles, cloud consoles, Apple/Google portals, or Feishu/Lark web only when lark-cli is unavailable/403/hits non-native blocks), visual/drag verification handling, or native desktop/phone UI control—instead of Playwright, curl, osascript, or asking the user to click manually. DO NOT USE when a dedicated CLI/API/MCP (e.g., lark-cli, bytedcli, gh, op, mail_search, larkx_*, curl on public endpoints) can complete the task, for local localhost E2E tests (use Playwright), or inside restricted sandboxes that return SANDBOX_SOCKET_EPERM / EPERM on local sockets."
 ---
 
 # ProfilePilot CLI — Agent 使用指引
@@ -15,7 +15,8 @@ The extension route uses an independent browser service, automatically started b
 
 Check these three gates **before** starting `ppilot`:
 
-1. **Dedicated CLI / API / MCP available**: When a task can be completed directly with `bytedcli`, `op`, `gh`, `mail_*`, `larkx_*`, or `curl` on public endpoints, **do NOT use `ppilot`**. Only fall back to signed-in web pages when the CLI/API is unavailable, unauthenticated, or lacks the needed capability.
+1. **Dedicated CLI / API / MCP available**: When a task can be completed directly with `lark-cli`, `bytedcli`, `op`, `gh`, `mail_*`, `larkx_*`, or `curl` on public endpoints, **do NOT use `ppilot`**. Only fall back to signed-in web pages when the CLI/API is unavailable, unauthenticated, or lacks the needed capability.
+   - **Feishu / Lark (`lark-cli` first)**: 凡读写飞书云文档（复杂表格用 `lark-cli docs +fetch --doc-format xml`，大表加 `--scope range`）、独立电子表格/多维表格（`lark-cli sheets` / `lark-cli base`）、飞书画板（`lark-cli whiteboard +export --output-type preview`，单 Mermaid/PlantUML 块用 `source`）、日历/妙记/审批，一律**优先用 `lark-cli`，不启动 `ppilot`**。仅当遇到 OAuth 权限 403 且 `media-preview` 不可读、超高密度画板导图过糊需缩放查看、或妙搭/iframe 等非原生前端块时，才回退使用 `ppilot`。
 2. **Local `localhost` E2E / automated frontend tests**: Use Playwright or the project's test runner instead of occupying the user's everyday signed-in Chrome.
 3. **Restricted sandbox local IPC (`SANDBOX_SOCKET_EPERM` / `EPERM` / `EACCES`)**: If the first `ppilot` invocation returns code `SANDBOX_SOCKET_EPERM` (exit code `69`, `retryable: false`, `actionOutcome: "not-executed"`) or `EPERM`/`EACCES` on `control.sock` / `127.0.0.1:*`, **stop retrying `ppilot` immediately**. Report that the current process is sandboxed from local IPC and must be run outside the sandbox.
 

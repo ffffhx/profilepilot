@@ -54,7 +54,7 @@ export interface PhoneUnlockSecret {
 export interface PhoneDevice {
   /** Absent on older saved Android records. */
   platform?: "android" | "ios";
-  iphone?: { endpoint: string; driver: "wda"; osVersion?: string; udid?: string };
+  iphone?: { endpoint: string; driver: "wda"; foreignSession?: boolean; osVersion?: string; udid?: string };
   /** Metadata only; the value never returns to the renderer or CLI. */
   unlockSecret?: PhoneUnlockSecret;
   screenCamera?: ScreenCameraState;
@@ -87,7 +87,7 @@ export interface PhoneDevice {
 }
 export interface PhonesSnapshot {
   defaultDevice?: import("./default-targets").DefaultPhoneStatus;
-  devices: PhoneDevice[]; adbAvailable: boolean; error: string; computer: string;
+  devices: PhoneDevice[]; adbAvailable: boolean; adbError?: string; error: string; computer: string;
   companionApp?: { packageName: string; name: string; variant: "debug" | "release" };
 }
 export interface PhoneScreenFrame { mime: "image/png"; base64: string; width: number; height: number; capturedAt: number; }
@@ -118,6 +118,9 @@ export interface PhoneBasicModeInput { id: string; sessionId: string; generation
 export type PhoneSetting = "accessibility" | "overlay" | "notifications" | "developerOptions" | "usbDebugging" | "wirelessDebugging";
 export interface PhonesApi {
   smsInbox(): Promise<import("./phone-sms").PhoneSmsEntry[]>;
+  iphoneSmsStatus(): Promise<import("./phone-sms").IphoneSmsStatus>;
+  iphoneSmsSync(enabled: boolean): Promise<import("./phone-sms").IphoneSmsStatus>;
+  iphoneSmsOpenPermissions(): Promise<void>;
   onSmsReceived(listener: () => void): () => void;
   setDefault(id: string | null): Promise<PhonesSnapshot>;
   iphoneSetup(): Promise<import("./iphones").IphoneToolsStatus>;

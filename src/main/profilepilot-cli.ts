@@ -289,15 +289,55 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     if (positionals.length > 3) throw new Error("用法：profile default [名称|ID|--clear]。");
     return { json, command: { action: "profile.default", ...(positionals[2] !== undefined ? { selector: positionals[2] === "--clear" ? null : requiredValue(positionals[2], "需要 Profile 名称或 ID") } : {}) } };
   }
-  if (verb === "get" || verb === "start" || verb === "stop" || verb === "delete") {
+  if (verb === "get" || verb === "stop" || verb === "delete") {
     const selector = requiredValue(positionals[2], `${verb} 需要 Profile 名称或 ID`);
     if (positionals.length !== 3) throw new Error(`${verb} 只接受一个 Profile 名称或 ID。`);
-    const action = `profile.${verb}` as "profile.get" | "profile.start" | "profile.stop" | "profile.delete";
+    const action = `profile.${verb}` as "profile.get" | "profile.stop" | "profile.delete";
     return {
       json,
       command: action === "profile.delete"
         ? { action, selector, confirmed: yes }
         : { action, selector }
+    };
+  }
+  if (verb === "start") {
+    const rest = positionals.slice(2);
+    let selector: string | undefined;
+    let cdp = false;
+    let cdpPort: number | undefined;
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === "--cdp") {
+        if (cdp) throw new Error("start 不能重复指定 --cdp。");
+        cdp = true;
+        const next = rest[i + 1];
+        if (next !== undefined && !next.startsWith("--")) {
+          if (selector !== undefined) {
+            cdpPort = parseCliCdpPort(next);
+            i += 1;
+          } else if (/^\d+$/.test(next) && rest[i + 2] !== undefined && !rest[i + 2].startsWith("--")) {
+            cdpPort = parseCliCdpPort(next);
+            i += 1;
+          }
+        }
+      } else if (arg.startsWith("--cdp=")) {
+        if (cdp) throw new Error("start 不能重复指定 --cdp。");
+        cdp = true;
+        cdpPort = parseCliCdpPort(arg.slice("--cdp=".length));
+      } else if (!arg.startsWith("--") && selector === undefined) {
+        selector = arg;
+      } else {
+        throw new Error("start 用法：profile start <名称|ID> [--cdp [端口]] [--json]");
+      }
+    }
+    return {
+      json,
+      command: {
+        action: "profile.start",
+        selector: requiredValue(selector, "start 需要 Profile 名称或 ID"),
+        ...(cdp ? { cdp: true } : {}),
+        ...(cdpPort !== undefined ? { cdpPort } : {})
+      }
     };
   }
   if (verb === "configure") {
@@ -769,7 +809,18 @@ function formatHumanSuccess(response: ProfilePilotManagementResponse, action?: P
 
 function formatProfile(profile: Record<string, unknown> | undefined): string {
   if (!profile) return "Profile 状态未知";
-  return `${String(profile.name)} · ${profile.running ? "运行中" : "未运行"} · ${String(profile.id)}`;
+  const cdp = typeof profile.cdp_port === "number" ? ` · CDP ${profile.cdp_port}` : "";
+  return `${String(profile.name)} · ${profile.running ? "运行中" : "未运行"}${cdp} · ${String(profile.id)}`;
+}
+
+function parseCliCdpPort(raw: string): number {
+  const value = String(raw || "").trim();
+  if (!/^\d+$/.test(value)) throw new Error("--cdp 端口必须是 1024-65535 之间的整数。");
+  const port = Number(value);
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+    throw new Error("--cdp 端口必须是 1024-65535 之间的整数。");
+  }
+  return port;
 }
 
 function requiredValue(value: string | undefined, message: string): string {
@@ -813,7 +864,7 @@ function helpText(): string {
   ppilot browser profile create --name <名称> [--browser chrome|edge|brave|chromium] [--json]
   ppilot browser profile rename <名称|ID> <新名称> [--json]
   ppilot browser profile configure <名称|ID> --hide-automation <on|off> [--json]
-  ppilot browser profile start <名称|ID> [--json]
+  ppilot browser profile start <名称|ID> [--cdp [端口]] [--json]
   ppilot browser profile stop <名称|ID> [--json]
   ppilot browser profile delete <名称|ID> --yes [--json]
 

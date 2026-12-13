@@ -176,6 +176,12 @@ test('phone management and CLI route iPhone independently of missing Android too
   const device = JSON.parse(output).data; assert.equal(device.platform, 'ios');
   const listed = await executePhoneCommand({ action: 'phone', method: 'list' }, service);
   assert.equal(listed.adbAvailable, false); assert.equal(listed.devices.find(d => d.id === device.id).connection, 'device');
+  assert.equal(listed.error, ''); assert.match(listed.adbError, /ADB missing/);
+  const doctor = () => executePhoneCommand({ action: 'phone', method: 'readiness', params: { id: device.id } }, service);
+  assert.equal((await doctor()).readyToStart, true);
+  h.remote = 'another-controller';
+  assert.equal((await doctor()).readyToStart, false);
+  h.remote = null;
   await assert.rejects(executePhoneCommand({ action: 'phone', method: 'update', params: { id: device.id } }, service), /不适用于 iPhone/);
   output = ''; assert.equal(await runPhoneCli(['start', '--device', device.id, '--controller', 'test', '--mode', 'view'], request, io), 0);
   assert.equal(JSON.parse(output).data.state.phase, 'viewing');

@@ -1,9 +1,11 @@
 import { safeStorage, Notification, BrowserWindow, dialog, ipcMain, net, session, shell } from "electron";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import os from "node:os";
 import { isWorkspaceShell } from "../workspace-shell";
 import { PHONE_CHANNEL, PHONE_CHANGED } from "../../shared/phones";
 import { SmsInbox } from "./sms-inbox";
+import { MacMessagesSync } from "./mac-messages";
 import { secureStorageAvailable } from "./secrets";
 import { readCompanion } from "./companion";
 import { PhonesService } from "./service";
@@ -26,9 +28,14 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
     for (const window of BrowserWindow.getAllWindows()) {
       if (!window.isDestroyed() && trusted(window.webContents.getURL(), true)) window.webContents.send("phone-sms-received");
     }
-    if (Notification.isSupported()) new Notification({ title: "收到新短信", body: name + " · 在手机控制台的短信收件箱查看" }).show();
+    if (poll && Notification.isSupported()) new Notification({ title: "收到新短信", body: name + " · 在手机控制台的短信收件箱查看" }).show();
   });
-  const service = new PhonesService({ root, apkPath, smsInbox: inbox, iphoneFetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init), cameraCapture: desktopCameraCapture(), androidSetup: new AndroidSetup({
+  const receive = inbox.receive.bind(inbox);
+  const macSms = process.platform === "darwin"
+    ? new MacMessagesSync(smsRoot, path.join(os.homedir(), "Library", "Messages", "chat.db"), inbox)
+    : undefined;
+  const smsInbox = { receive, close() { macSms?.close(); inbox.close(); } };
+  const service = new PhonesService({ root, apkPath, smsInbox, iphoneFetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init), cameraCapture: desktopCameraCapture(), androidSetup: new AndroidSetup({
     fetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init),
     proxy: async () => {
       const route = (await session.defaultSession.resolveProxy("https://dl.google.com/android/repository/repository2-3.xml")).split(";")[0].trim();
@@ -46,6 +53,15 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
     if (method === "snapshot") return service.snapshot();
     if (!trusted(url, true)) throw new Error("请在手机工作区操作设备。");
     if (method === "sms-inbox") return inbox.list();
+    if (method === "iphone-sms-status" || method === "iphone-sms-sync" || method === "iphone-sms-permissions") {
+      if (!macSms) throw new Error("iPhone 短信转发仅适用于 Mac。");
+      if (method === "iphone-sms-status") return macSms.status();
+      if (method === "iphone-sms-sync") {
+        const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(params);
+        return macSms.configure(enabled);
+      }
+      return shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles");
+    }
     if (method === "iphone-select-file") {
       z.object({ kind: z.literal("ipa") }).strict().parse(params);
       const result = await dialog.showOpenDialog({ title: "选择已签名的 iPhone 控制组件", properties: ["openFile"], filters: [{ name: "iPhone IPA", extensions: ["ipa"] }] });
@@ -116,7 +132,11 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
     }
     return executePhoneCommand({ action: "phone", method, params }, service, "desktop");
   });
-  if (poll) service.startPolling(); return service;
+  if (poll) {
+    service.startPolling();
+    macSms?.start();
+  }
+  return service;
 }
 function trusted(url: string, phonesOnly = false): boolean {
   if (isWorkspaceShell(url, path.resolve(__dirname, "../../../public"))) return true;

@@ -10,3 +10,9 @@ export interface PhoneSms {
 export interface PhoneSmsEntry extends PhoneSms {
   deviceName: string;
 }
+
+export interface IphoneSmsStatus {
+  enabled: boolean;
+  state: "off" | "waiting" | "ready" | "permission" | "missing" | "error";
+  message: string;
+}

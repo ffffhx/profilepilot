@@ -54,6 +54,10 @@ async function executeValidatedPhoneCommand(command: PhoneManagementCommand, ser
   }
   if (command.method === "iphone-devmode-reveal") return service.iphones.tools.revealDeveloperMode(z.object({ udid: z.string() }).strict().parse(command.params).udid);
   if (command.method === "iphone-forget") return service.iphones.forget(z.object({ id: z.string() }).strict().parse(command.params).id);
+  if (command.method === "readiness") {
+    const p = z.object({ id: z.string().min(1), backend: z.enum(["app", "basic"]).default("app") }).strict().parse(command.params);
+    return service.readiness(p.id, p.backend);
+  }
   const deviceId = command.params && typeof command.params === "object" && "id" in command.params ? String(command.params.id) : "";
   if (deviceId.startsWith("iphone-")) {
     const idOnly = () => z.object({ id: z.string() }).strict().parse(command.params).id;
@@ -73,10 +77,7 @@ async function executeValidatedPhoneCommand(command: PhoneManagementCommand, ser
     const p = z.object({ id: z.string().min(1), autoRestore: z.boolean().optional() }).strict().parse(command.params);
     return service.repairAccessibility(p.id, p.autoRestore);
   }
-  if (command.method === "readiness") {
-    const p = z.object({ id: z.string().min(1), backend: z.enum(["app", "basic"]).default("app") }).strict().parse(command.params);
-    return service.readiness(p.id, p.backend);
-  }
+
   if (command.method === "follow-command") return service.gameFollower.command(followCommandSchema.parse(command.params));
   if (command.method === "host") return service.hostCommand(z.object({ args: z.array(z.string().max(32768)).min(1).max(3) }).strict().parse(command.params).args);
   if (command.method === "wireless-disconnect") return service.disconnectWireless(z.object({ id: z.string() }).strict().parse(command.params).id);

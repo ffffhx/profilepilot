@@ -9,8 +9,10 @@ import { forwardIphone, type IphoneForward } from "./iphone-usbmux";
 import { requestWda, wdaSessionId, type WdaRequest } from "./iphone-wda";
 import type { IphoneUsbStatus } from "../../shared/iphones";
 
+import { findXcode, prepareXcodeRunner, xcodeLaunchIssue } from "./iphone-xcode";
+
 export const iphoneBundleId = z.string().regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/).max(255);
-export const iphoneUsbInput = z.object({ udid: iphoneUdid, bundleId: iphoneBundleId.optional(), name: z.string().trim().min(1).max(80).optional() }).strict();
+export const iphoneUsbInput = z.object({ udid: iphoneUdid, launcher: z.enum(["auto", "xcode", "go-ios"]).optional(), bundleId: iphoneBundleId.optional(), name: z.string().trim().min(1).max(80).optional() }).strict();
 type Input = z.infer<typeof iphoneUsbInput>;
 type Job = { state: IphoneUsbStatus; abort: AbortController; children: Set<ChildProcess>; forward?: IphoneForward; work?: Promise<void>; stopping?: Promise<void> };
 type Hooks = { ready(state: IphoneUsbStatus): Promise<string>; ended(state: IphoneUsbStatus): void; changed(): void };
@@ -34,7 +36,8 @@ export function parseIosVersion(version?: string): { major: number; minor: numbe
 export class IphoneUsb {
   private jobs = new Map<string, Job>();
   private closed = false;
-  constructor(private tools: IphoneTools, private hooks: Hooks, private forward = forwardIphone, private request: WdaRequest = requestWda) {}
+  constructor(private tools: IphoneTools, private hooks: Hooks, private forward = forwardIphone, private request: WdaRequest = requestWda,
+    private locateXcode = findXcode, private prepareRunner = prepareXcodeRunner) {}
   status(): IphoneUsbStatus[] { return [...this.jobs.values()].map(job => structuredClone(job.state)); }
   start(raw: unknown, profiles?: IphoneUsbStatus["profiles"]): IphoneUsbStatus {
     const input = iphoneUsbInput.parse(raw);
@@ -54,14 +57,17 @@ export class IphoneUsb {
   private check(job: Job): void { job.abort.signal.throwIfAborted(); }
   private phase(job: Job, phase: IphoneUsbStatus["phase"], message: string): void { this.check(job); job.state.phase = phase; job.state.message = message; this.hooks.changed(); }
   private child(job: Job, args: string[], longRunning = true): ChildProcess {
-    this.check(job); const child = this.tools.spawn(args); job.children.add(child);
+    this.check(job); return this.track(job, this.tools.spawn(args), longRunning);
+  }
+  private track(job: Job, child: ChildProcess, longRunning: boolean, diagnosis?: () => string | undefined): ChildProcess {
+    job.children.add(child);
     const failed = () => {
       job.children.delete(child);
       if (longRunning && !job.abort.signal.aborted) {
         const phase = job.state.phase;
-        job.state.phase = "error"; job.state.message = phase === "runner" || phase === "ready"
+        job.state.phase = "error"; job.state.message = diagnosis?.() || (phase === "runner" || phase === "ready"
           ? "iPhone 控制组件已退出。请检查开发者模式、证书有效期和 .xctest 签名，再重新连接。"
-          : "iPhone USB 隧道已退出。请解锁手机、检查信任状态并重新连接。";
+          : "iPhone USB 隧道已退出。请解锁手机、检查信任状态并重新连接。");
         void this.dispose(job).then(() => { this.hooks.ended(job.state); this.hooks.changed(); });
       }
     };
@@ -91,6 +97,7 @@ export class IphoneUsb {
         job.state.bundleId = runningBundle;
         job.state.profiles = job.state.profiles?.filter(p => p.bundleId === runningBundle);
       }
+      job.state.launcher = "existing";
       if (existing.value?.ready !== true) throw new Error("iPhone 上的控制组件尚未就绪。");
       if (wdaSessionId(existing)) throw new Error("该 iPhone 的控制组件正被其他会话使用，请先在原控制器中结束。");
     } else {
@@ -100,29 +107,32 @@ export class IphoneUsb {
       if (!app) throw new Error(candidates.length > 1 ? "手机有多个 WebDriverAgent，请填写要使用的 bundle ID。" : "未找到签名后的 WebDriverAgent。请先在「准备控制组件」中准备、签名并安装，然后重试。");
       job.state.bundleId = iphoneBundleId.parse(app.CFBundleIdentifier);
       job.state.profiles = job.state.profiles?.filter(p => p.bundleId === job.state.bundleId);
-      let common = [`--udid=${input.udid}`];
-      if (tunnelMode !== "none") {
-        const tunnelPort = await freePort(); this.check(job);
-        common = [`--udid=${input.udid}`, `--tunnel-info-host=127.0.0.1`, `--tunnel-info-port=${tunnelPort}`];
-        const pairing = path.join(this.tools.directory, "pairing", input.udid); await fs.mkdir(pairing, { recursive: true });
-        this.phase(job, "tunnel", "正在建立 iPhone 开发者隧道，请留意手机上的信任提示…");
-        const tunnelArgs = tunnelMode === "userspace"
-          ? ["tunnel", "start", "--userspace", `--pair-record-path=${pairing}`, ...common]
-          : ["tunnel", "start", `--pair-record-path=${pairing}`, ...common];
-        this.child(job, tunnelArgs);
-        const deadline = Date.now() + 45000; let ready = false;
-        while (!ready && Date.now() < deadline) {
+      const developerDir = this.tools.platform === "darwin" && input.launcher !== "go-ios" ? await this.locateXcode() : undefined;
+      this.check(job);
+      if (developerDir) {
+        job.state.launcher = "xcode";
+        this.phase(job, "runner", "正在用 Xcode 启动已安装的 WebDriverAgent，请解锁手机并确认 UI 自动化授权…");
+        const runner = await this.prepareRunner(input.udid, job.state.bundleId, developerDir);
+        try {
           this.check(job);
-          try { const tunnels = parseGoIosJson(await this.tools.run(["tunnel", "ls", ...common], 3000)); ready = Array.isArray(tunnels) && tunnels.some(item => (item.udid || item.Udid) === input.udid); } catch { /* Agent may still be pairing. */ }
-          if (!ready) await delay(750, undefined, { signal: job.abort.signal });
-        }
-        if (!ready) throw new Error("iPhone 隧道未就绪，请解锁手机、确认信任并开启开发者模式。");
+          let issue: string | undefined;
+          const child = this.track(job, runner.start(), true, () => issue);
+          for (const stream of [child.stdout, child.stderr]) {
+            let tail = "";
+            stream?.on("data", (chunk: Buffer) => {
+              const output = tail + chunk.toString();
+              issue ??= xcodeLaunchIssue(output);
+              tail = output.slice(-256);
+            });
+          }
+          child.once("close", () => { void runner.cleanup().catch(() => {}); });
+        } catch (error) { await runner.cleanup(); throw error; }
+      } else {
+        if (input.launcher === "xcode") throw new Error("找不到完整的 Xcode；请在 macOS 选择已安装的 Xcode 或设置 DEVELOPER_DIR。");
+        job.state.launcher = "go-ios";
+        await this.startGoIos(job, tunnelMode);
       }
-      this.phase(job, "image", "正在准备 iOS 开发者镜像，首次连接需要下载…");
-      await this.operation(job, ["image", "auto", `--basedir=${path.join(this.tools.directory, "images")}`, ...common], 180000);
-      this.phase(job, "runner", "正在启动 WebDriverAgent，请保持手机解锁…");
-      this.child(job, ["runwda", `--bundleid=${job.state.bundleId}`, `--testrunnerbundleid=${job.state.bundleId}`, "--xctestconfig=WebDriverAgentRunner.xctest", ...common]);
-      let running = false; const runnerDeadline = Date.now() + 60000;
+      let running = false; const runnerDeadline = Date.now() + (job.state.launcher === "xcode" ? 120000 : 60000);
       while (!running && Date.now() < runnerDeadline) {
         this.check(job);
         const status = await this.request(job.forward.endpoint, "/status", "GET", undefined, AbortSignal.any([job.abort.signal, AbortSignal.timeout(2000)])).catch(() => undefined);
@@ -134,6 +144,30 @@ export class IphoneUsb {
     }
     this.check(job); job.state.deviceId = await this.hooks.ready(structuredClone(job.state)); this.check(job);
     this.phase(job, "ready", "USB 连接已就绪；请单独开始查看或控制会话。");
+  }
+  private async startGoIos(job: Job, tunnelMode: ReturnType<typeof parseIosVersion>["tunnelMode"]): Promise<void> {
+    let common = [`--udid=${job.state.udid}`];
+    if (tunnelMode !== "none") {
+      const tunnelPort = await freePort(); this.check(job);
+      common = [`--udid=${job.state.udid}`, `--tunnel-info-host=127.0.0.1`, `--tunnel-info-port=${tunnelPort}`];
+      const pairing = path.join(this.tools.directory, "pairing", job.state.udid); await fs.mkdir(pairing, { recursive: true });
+      this.phase(job, "tunnel", "正在建立 iPhone 开发者隧道，请留意手机上的信任提示…");
+      const tunnelArgs = tunnelMode === "userspace"
+        ? ["tunnel", "start", "--userspace", `--pair-record-path=${pairing}`, ...common]
+        : ["tunnel", "start", `--pair-record-path=${pairing}`, ...common];
+      this.child(job, tunnelArgs);
+      const deadline = Date.now() + 45000; let ready = false;
+      while (!ready && Date.now() < deadline) {
+        this.check(job);
+        try { const tunnels = parseGoIosJson(await this.tools.run(["tunnel", "ls", ...common], 3000)); ready = Array.isArray(tunnels) && tunnels.some(item => (item.udid || item.Udid) === job.state.udid); } catch { /* Agent may still be pairing. */ }
+        if (!ready) await delay(750, undefined, { signal: job.abort.signal });
+      }
+      if (!ready) throw new Error("iPhone 隧道未就绪，请解锁手机、确认信任并开启开发者模式。");
+    }
+    this.phase(job, "image", "正在准备 iOS 开发者镜像，首次连接需要下载…");
+    await this.operation(job, ["image", "auto", `--basedir=${path.join(this.tools.directory, "images")}`, ...common], 180000);
+    this.phase(job, "runner", "正在启动 WebDriverAgent，请保持手机解锁…");
+    this.child(job, ["runwda", `--bundleid=${job.state.bundleId}`, `--testrunnerbundleid=${job.state.bundleId}`, "--xctestconfig=WebDriverAgentRunner.xctest", ...common]);
   }
   private async dispose(job: Job): Promise<void> {
     if (job.stopping) return job.stopping;

@@ -10,7 +10,7 @@ ppilot phone iphone signing-setup
 ppilot phone iphone renew-wda --udid <UDID> [--bundle-id <bundleID>]  (macOS / Xcode)
 ppilot phone iphone sign-sideloadly --udid <UDID> [--bundle-id <bundleID>]
 ppilot phone iphone install-signed --udid <UDID> --ipa <已签名IPA路径>
-ppilot phone iphone usb-start --udid <UDID> [--bundle-id <bundleID>] [--name iPhone]
+ppilot phone iphone usb-start --udid <UDID> [--bundle-id <bundleID>] [--name iPhone] [--launcher auto|xcode|go-ios]
 ppilot phone iphone usb-status
 ppilot phone iphone usb-stop --udid <UDID>
 ppilot phone iphone devmode-reveal --udid <USB列表返回的UDID>
@@ -21,8 +21,8 @@ Windows/macOS 的 iOS 18+ 真机可使用 USB 启动，也可连接已启动的 
 usb-start 在后台准备连接，用 usb-status 查询阶段和设备ID；拔线/失败后不会自动恢复控制。
 没有 Mac：prepare-wda 获取安装包，在 Sideloadly 中由本人登录 Apple ID 并签名安装一次。
 随后 signing-setup、sign-sideloadly 使用本地开发证书和手机上的有效描述文件为内部测试包补签并安装。
-签名工具需 Python 3.11+，不读取 Apple 登录会话；临时签名材料用完删除。免费签名过期后需重新签名。
-首次使用需安装签名后的 WebDriverAgent、开启开发者模式并信任电脑。
+Windows 签名工具需 Python 3.11+，macOS 使用本机 codesign，不读取 Apple 登录会话；临时签名材料用完删除。免费签名过期后需重新签名。
+首次使用需安装签名后的 WebDriverAgent、开启开发者模式、启用 UI 自动化并信任电脑。
 添加只验证连接；用 phone start --device <ID> --mode view|control 显式开始会话。
 操作沿用 phone action/pause/resume/stop。iPhone 不使用 --backend basic，也不支持 Android ADB/APK 命令。
 坐标以最近 screenshot 返回的像素为准；内部自动换算 iPhone 的逻辑点，输入后须重新截图。
@@ -41,6 +41,7 @@ export async function runIphoneCli(args: string[], request: (command: ProfilePil
     }
     if (allowed.length && !flags.has(allowed[0])) throw new Error(`请提供 ${allowed[0]}。`);
     if (method === "install-signed" && !flags.has("--ipa")) throw new Error("请提供 --ipa。");
+    if (flags.has("--launcher") && !["auto", "xcode", "go-ios"].includes(flags.get("--launcher")!)) throw new Error("无效的 --launcher。");
     const params: Record<string, string> = {};
     for (const [flag, value] of flags) params[flag === "--device" ? "id" : flag === "--bundle-id" ? "bundleId" : flag.slice(2)] = value;
     dispatched = true;

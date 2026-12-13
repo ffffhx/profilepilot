@@ -8,7 +8,7 @@ Agent → ppilot browser CLI → internal driver + control protection → Gatewa
 
 Connection options must precede the command. `--cdp` selects Gateway and takes the target's actual **logical port**. Without it, the default connection is the extension; select `--connection gateway` explicitly for Gateway lifecycle/catalog commands without a port. Never infer the route from a coincidentally matching session name.
 
-The port below is an example; discover the intended Profile with `ppilot browser --connection gateway profiles`. Use a task-specific session consistently, or preserve the session supplied by the Agent host:
+The port below is an example; discover running Gateway Profiles with `ppilot browser --connection gateway profiles`, or start a stopped managed Profile with CDP via `ppilot browser profile start "isolated:ID" --cdp --json` and use its returned `cdp_port`. Use a task-specific session consistently, or preserve the session supplied by the Agent host:
 
 ```sh
 ppilot browser --session research --cdp 9223 open https://example.com

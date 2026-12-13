@@ -367,6 +367,9 @@ const localAppsApi: LocalAppsApi = {
 contextBridge.exposeInMainWorld("localApps", localAppsApi);
 const phonesApi: PhonesApi = {
   smsInbox: () => ipcRenderer.invoke(PHONE_CHANNEL, "sms-inbox"),
+  iphoneSmsStatus: () => ipcRenderer.invoke(PHONE_CHANNEL, "iphone-sms-status"),
+  iphoneSmsSync: enabled => ipcRenderer.invoke(PHONE_CHANNEL, "iphone-sms-sync", { enabled }),
+  iphoneSmsOpenPermissions: () => ipcRenderer.invoke(PHONE_CHANNEL, "iphone-sms-permissions"),
   onSmsReceived(listener) {
     const update = () => listener();
     ipcRenderer.on("phone-sms-received", update);

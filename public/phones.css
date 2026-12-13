@@ -51,3 +51,7 @@
 .phone-sms-list article { padding: 12px 0; border-top: 1px solid var(--line, #ddd); }
 .phone-sms-list small { display: block; margin-top: 4px; color: var(--muted); }
 .phone-sms-list article p { white-space: pre-wrap; margin: 8px 0 0; }
+.phone-sms-source { margin: 12px 0 18px; padding-bottom: 16px; border-bottom: 1px solid var(--line); }
+.phone-sms-source h3 { font-size: 14px; }
+.phone-sms-source p { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+.phone-sms-source > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }

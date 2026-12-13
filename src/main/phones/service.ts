@@ -301,7 +301,8 @@ export class PhonesService {
     const savedDefault = new DefaultTargetStore(this.options.root).phone();
     const defaultDevice = defaultPhoneStatus(devices, savedDefault);
     if (savedDefault) savedDefault.name = devices.find(device => device.id === defaultDevice.deviceId)?.name || savedDefault.name;
-    return { devices, defaultDevice, adbAvailable: this.adbAvailable, error: this.error, computer: this.computer,
+    return { devices, defaultDevice, adbAvailable: this.adbAvailable, adbError: this.error,
+      error: devices.some(d => d.platform === "ios" && d.connection === "device") ? "" : this.error, computer: this.computer,
       companionApp: { packageName: this.companion.packageName, name: this.companion.name, variant: this.companion.variant } };
   }
   setDefault(id: string | null): PhonesSnapshot {
@@ -619,6 +620,10 @@ export class PhonesService {
     return this.refresh();
   }
   async readiness(id: string, backend: "app" | "basic" = "app") {
+    if (id.startsWith("iphone-")) {
+      if (backend === "basic") throw phoneFailure("PHONE_OPERATION_UNSUPPORTED", "iPhone 使用 WebDriverAgent，请选择 app 后端。");
+      return phoneReadiness(await this.iphones.inspectReadiness(id));
+    }
     await this.refresh();
     const device = this.snapshot().devices.find(d => d.id === id);
     if (!device) throw Object.assign(new Error("未找到指定设备，请先运行 ppilot phone list。"), { code: "PHONE_INVALID_TARGET" });

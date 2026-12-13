@@ -27,7 +27,7 @@ Profile management (desktop app required):
   ppilot browser profile create --name NAME [--json]
   ppilot browser profile rename <NAME|ID> NEW_NAME [--json]
   ppilot browser profile configure <NAME|ID> --hide-automation <on|off> [--json]
-  ppilot browser profile start <NAME|ID> [--json]
+  ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--json]
   ppilot browser profile stop <NAME|ID> [--json]
   ppilot browser profile delete <NAME|ID> --yes [--json]
   Legacy ppilot profile commands remain supported.

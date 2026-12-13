@@ -36,7 +36,7 @@ export class IphoneTools {
   readonly directory: string;
   private preparing?: Promise<IphoneToolsStatus>;
   private preparingWda?: Promise<IphoneWdaArtifact>;
-  constructor(root: string, private platform: NodeJS.Platform = process.platform, private fetcher: typeof fetch = fetch, private runner: IphoneToolRunner = runTool) {
+  constructor(root: string, readonly platform: NodeJS.Platform = process.platform, private fetcher: typeof fetch = fetch, private runner: IphoneToolRunner = runTool) {
     this.directory = path.join(root, "iphone-tools", `go-ios-${GO_IOS_VERSION}-${platform}`);
   }
   private archive() {

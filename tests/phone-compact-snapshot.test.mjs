@@ -229,12 +229,18 @@ test("iphonePredicate preserves both resourceId (name) and description (label), 
   assert.equal(calls.some(c => c.route.endsWith("/element/elem-search/clear")), true);
   assert.equal(calls.some(c => c.route.endsWith("/element/elem-search/value")), true);
 
-  await perform({ kind: "click", selector: { ref: "@e2" } });
-  // @e2 rect is (330, 100, 50, 40) -> center tap at (355, 120) when resolved via rect or element click
-  assert.equal(
-    calls.some(c => (c.route.endsWith("/wda/tap") && c.body?.x === 355 && c.body?.y === 120) || c.route.endsWith("/click")),
-    true
-  );
+  await assert.rejects(perform({ kind: "click", selector: { ref: "@e2" } }), /引用已过期/);
+  const next = await perform({ kind: "snapshot" });
+  const buttonRef = next.result.elements[1].ref;
+  assert.notEqual(buttonRef, "@e2");
+  wdaTree.children[0].children[1].label = "Changed";
+  await assert.rejects(perform({ kind: "click", selector: { ref: buttonRef } }), error =>
+    error.code === "PHONE_STALE_REFERENCE" && error.details.recovery.actionOutcome === "not-executed");
+  assert.equal(calls.some(c => c.route.endsWith("/click") || c.route.endsWith("/wda/tap")), false);
+  const refreshed = await perform({ kind: "snapshot" });
+  await perform({ kind: "click", selector: { ref: refreshed.result.elements[1].ref } });
+  assert.equal(calls.some(c => c.route.endsWith("/click")), true);
+  assert.equal(calls.some(c => c.route.endsWith("/wda/tap")), false);
 
   // Expanded key support (enter -> \n via /wda/keys):
   await perform({ kind: "key", key: "enter" });

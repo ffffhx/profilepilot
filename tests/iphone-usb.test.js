@@ -110,7 +110,7 @@ test('USB forwarding binds loopback, handles fragmented plist responses, and re-
 
 function bridge(t, options = {}) {
   const h = { calls: [], children: [], closed: 0, ready: 0, ended: 0, directory: root(t) };
-  const tools = { directory: h.directory,
+  const tools = { directory: h.directory, platform: options.platform || "win32",
     devices: async () => [{ udid, name: 'iPhone 13', version: '18.7.8' }],
     run: async args => { h.calls.push(args); return args[0] === 'apps' ? JSON.stringify([{ CFBundleIdentifier: 'dev.test.WebDriverAgentRunner', CFBundleExecutable: 'WebDriverAgentRunner-Runner' }]) : JSON.stringify([{ udid }]); },
     spawn: args => { h.calls.push(args); const child = new EventEmitter(); child.exitCode = null; child.signalCode = null;
@@ -121,11 +121,13 @@ function bridge(t, options = {}) {
   };
   const request = async () => {
     if (options.foreign) return { value: { ready: true }, sessionId: 'foreign-session' };
-    if (!options.existing && !h.calls.some(args => args[0] === 'runwda')) throw new Error('WDA not started');
+    if (!options.existing && !h.calls.some(args => ['runwda', 'xcodebuild'].includes(args[0]))) throw new Error('WDA not started');
     return { value: { ready: true } };
   };
   h.bridge = new IphoneUsb(tools, { ready: async () => { h.ready++; return 'iphone-fixture'; }, ended: () => h.ended++, changed() {} },
-    async () => { if (options.hold) await options.hold; return { endpoint: 'http://127.0.0.1:9876', close: async () => h.closed++ }; }, request);
+    async () => { if (options.hold) await options.hold; return { endpoint: 'http://127.0.0.1:9876', close: async () => h.closed++ }; }, request, async () => options.xcode, async (device, bundle, dir) => ({
+      start: () => tools.spawn(["xcodebuild", device, bundle, dir]), cleanup: async () => {}
+    }));
   t.after(() => h.bridge.close()); return h;
 }
 async function settled(h) { for (let i = 0; i < 100; i++) { const s = h.bridge.status()[0]; if (['ready', 'error', 'stopped'].includes(s?.phase)) return s; await delay(10); } throw new Error('bridge did not settle'); }
@@ -150,4 +152,24 @@ test('runner exit disconnects without restarting; cancellation during forward se
   let release; const pending = bridge(t, { hold: new Promise(resolve => { release = resolve; }) }); pending.bridge.start({ udid }); await delay(10);
   const stopping = pending.bridge.stop(udid); release(); await stopping;
   assert.equal(pending.bridge.status()[0].phase, 'stopped'); assert.equal(pending.ready, 0); assert.equal(pending.closed, 1);
+});
+
+test('macOS auto uses Xcode with the discovered bundle and exact device; explicit go-ios remains available', async t => {
+  const h = bridge(t, { platform: 'darwin', xcode: '/Applications/Xcode.app/Contents/Developer' });
+  h.bridge.start({ udid });
+  assert.equal((await settled(h)).launcher, 'xcode');
+  assert.deepEqual(h.calls.find(c => c[0] === 'xcodebuild').slice(1, 3), [udid, 'dev.test.WebDriverAgentRunner']);
+  assert.ok(!h.calls.some(c => ['image', 'tunnel', 'runwda'].includes(c[0])));
+  await h.bridge.stop(udid);
+  assert.equal(h.children[0].signalCode, 'SIGTERM');
+  h.calls.length = 0;
+  h.bridge.start({ udid, launcher: 'go-ios' });
+  assert.equal((await settled(h)).launcher, 'go-ios');
+});
+test('requiring unavailable Xcode fails before launching any child', async t => {
+  const h = bridge(t);
+  h.bridge.start({ udid, launcher: 'xcode' });
+  const status = await settled(h);
+  assert.equal(status.phase, 'error'); assert.match(status.message, /Xcode/);
+  assert.equal(h.children.length, 0);
 });

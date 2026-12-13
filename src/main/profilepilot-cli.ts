@@ -12,6 +12,7 @@ import { runElectronCli } from "./electron-cli";
 import { runRemoteCli } from "./remote-control-cli";
 import { runDesktopCli } from "./desktop/cli";
 import { runGpuiCli } from "./gpui/cli";
+import { runFlowCli } from "./flow/cli";
 import path from "node:path";
 import { createBrowserDoctor, createApplicationDoctor, type ControlDoctorTarget, type DoctorCheck } from "./control-doctor";
 import { buildDriftWarning, RUNNING_CONTROL_BUILD } from "./runtime-identity";
@@ -118,6 +119,14 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   const effectiveEnv = runtime.env || process.env;
   const effectiveHomeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, effectiveEnv);
   // Keep the former top-level adb spelling as a compatibility alias.
+  if (args[0] === "flow") {
+    return runFlowCli(args.slice(1), io, {
+      homeDir: effectiveHomeDir,
+      env: effectiveEnv,
+      stdin: runtime.stdin,
+      request: runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv))
+    });
+  }
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
   if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io, runtime.stdin, effectiveHomeDir);
   if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin, effectiveHomeDir);
@@ -858,6 +867,7 @@ function helpText(): string {
   ppilot phone --help                         ppilot phone CLI：Android / iPhone 设备、会话与手机控制
   ppilot phone wrap --help                    为脚本或工具建立手机控制会话
   ppilot phone adb --help                     ADB 兼容命令
+  ppilot flow --help                          ppilot flow CLI：跨端 AI 肌肉记忆（编译、校验、回放与补丁治理）
   ppilot <run|chat|list|show|watch|reply|resume|pause|cancel|takeover|send> [参数]
   ppilot schedule <list|delete <ID> --yes> [--json]
   ppilot template list [--json]

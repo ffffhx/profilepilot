@@ -4,6 +4,7 @@ import { controlRecovery, type ControlRecovery } from "../../shared/control-reco
 import { runBrowserCli } from "../browser-cli";
 import { ensureBrowserService } from "../browser-service/launcher";
 import { nativeControlRoot, requestNativeControl } from "../native-control/cli";
+import type { FlowRoute } from "./schema";
 import type { FlowObservation, ObservationElement } from "./locator";
 import type { FlowAdapterActionRequest, FlowAdapterActionResult, FlowSiteRequest, FlowSiteResult } from "./runner";
 
@@ -71,7 +72,7 @@ function normalizeCandidateSemantics(
  * Normalize raw ProfilePilot Extension / Gateway browser observations
  * (`{ version, url, title, snapshot, fast: { candidates } }`) into FlowObservation.
  */
-export function normalizeBrowserObservation(rawInput: unknown): FlowObservation {
+export function normalizeBrowserObservation(rawInput: unknown, routeOverride: FlowRoute = "browser"): FlowObservation {
   const rawObj = (rawInput && typeof rawInput === "object" ? rawInput : {}) as Record<string, unknown>;
   const obs = (
     rawObj.observation && typeof rawObj.observation === "object"
@@ -144,7 +145,7 @@ export function normalizeBrowserObservation(rawInput: unknown): FlowObservation 
   }
 
   return {
-    route: "browser",
+    route: routeOverride,
     version: typeof obs.version === "string" ? obs.version : "",
     at: typeof obs.at === "string" ? obs.at : new Date().toISOString(),
     url: typeof obs.url === "string" ? obs.url : undefined,
@@ -156,7 +157,7 @@ export function normalizeBrowserObservation(rawInput: unknown): FlowObservation 
   };
 }
 
-function mapFlowOpToCommonBrowserAction(req: FlowAdapterActionRequest): {
+export function mapFlowOpToCommonBrowserAction(req: FlowAdapterActionRequest): {
   kind: "click" | "hover" | "fill" | "select" | "check" | "uncheck" | "press" | "scroll";
   version: string;
   ref?: string;

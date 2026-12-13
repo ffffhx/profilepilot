@@ -9,7 +9,8 @@ const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 export const desktopProtocolResources = ['dist/preload.js', 'dist/desktop-preload.js', 'dist/browser/desktop.js',
   'dist/browser/workspace-frame.js', 'dist/browser/workspace-shell.js', 'public/desktop.html',
   'public/desktop-control.html', 'public/desktop-control.js', 'public/desktop.css',
-  'dist/browser/gpui.js', 'dist/gpui-preload.js', 'public/gpui.html', 'public/gpui.css'];
+  'dist/browser/gpui.js', 'dist/gpui-preload.js', 'public/gpui.html', 'public/gpui.css',
+  'dist/browser/flows.js', 'public/flows.html', 'public/flows.css'];
 async function files(directory) {
   const result = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {

@@ -1,13 +1,17 @@
 import type {
   BrowserLocator,
   DesktopLocator,
+  ElectronLocator,
   FlowLocator,
   FlowRoute,
-  PhoneLocator
+  GpuiLocator,
+  PhoneLocator,
+  RemoteLocator
 } from "./schema";
 
 export interface ObservationElement {
   ref: string;
+  elementId?: string;
   role?: string;
   name?: string;
   title?: string;
@@ -39,6 +43,8 @@ export interface FlowObservation {
   at?: string;
   url?: string;
   title?: string;
+  appId?: string;
+  targetId?: string;
   processName?: string;
   windowTitle?: string;
   text?: string;
@@ -131,6 +137,76 @@ function scoreTextMatch(expected: string, actual?: string): number {
   return overlap > 0 ? 0.5 * (overlap / Math.max(eTokens.size, aTokens.size)) : 0;
 }
 
+function scoreCssHintMatch(cssHint: string, el: ObservationElement): number {
+  const hint = cssHint.trim();
+  if (!hint) return 0;
+  const attrs = el.attributes || {};
+  let checks = 0;
+  let hits = 0;
+
+  // Match #id
+  const idMatch = /#([a-zA-Z0-9_-]+)/.exec(hint);
+  if (idMatch) {
+    checks += 1;
+    if (attrs.id && normalizeText(attrs.id) === normalizeText(idMatch[1])) hits += 1;
+  }
+
+  // Match .class tokens
+  const classMatches = [...hint.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map(m => normalizeText(m[1]));
+  if (classMatches.length > 0) {
+    checks += 1;
+    const actualClasses = new Set(
+      String(attrs.class || el.className || "")
+        .split(/\s+/)
+        .map(normalizeText)
+        .filter(Boolean)
+    );
+    const matchedClasses = classMatches.filter(c => actualClasses.has(c)).length;
+    if (matchedClasses > 0) hits += matchedClasses / classMatches.length;
+  }
+
+  // Match [attr="val"] or [attr=val]
+  const attrMatches = [...hint.matchAll(/\[([a-zA-Z0-9_-]+)(?:=["']?([^"'\]]+)["']?)?\]/g)];
+  for (const am of attrMatches) {
+    checks += 1;
+    const key = am[1];
+    const expectedVal = am[2];
+    const actualVal = attrs[key];
+    if (actualVal !== undefined) {
+      if (expectedVal === undefined || normalizeText(actualVal) === normalizeText(expectedVal)) {
+        hits += 1;
+      }
+    }
+  }
+
+  // Match leading tag hint (e.g. button.primary, input#email)
+  const tagMatch = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(hint);
+  if (tagMatch && checks === 0) {
+    checks += 1;
+    const tag = normalizeText(tagMatch[1]);
+    const actualTag = normalizeText(attrs.tag || attrs.tagName || el.role);
+    if (
+      actualTag === tag ||
+      (tag === "button" && actualTag === "button") ||
+      (tag === "a" && actualTag === "link") ||
+      (tag === "input" && (actualTag === "textbox" || actualTag === "checkbox" || actualTag === "radio"))
+    ) {
+      hits += 1;
+    }
+  }
+
+  if (checks === 0) return 0;
+  return hits / checks;
+}
+
+function safeOrigin(url: string): string | undefined {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return undefined;
+  }
+}
+
 function scoreBrowserElement(
   target: BrowserLocator,
   el: ObservationElement,
@@ -182,6 +258,17 @@ function scoreBrowserElement(
     }
   }
 
+  if (target.testid) {
+    const w = 0.45;
+    totalWeight += w;
+    const actualTestId =
+      el.attributes?.["data-testid"] || el.attributes?.["data-test"] || el.attributes?.["data-qa"];
+    if (actualTestId !== undefined && normalizeText(actualTestId) === normalizeText(target.testid)) {
+      earned += w;
+      matchedAnchors.push(`testid:${target.testid}`);
+    }
+  }
+
   if (target.attributes) {
     for (const [attrKey, attrVal] of Object.entries(target.attributes)) {
       const isPrimary = ["data-testid", "data-test", "data-qa", "id", "name", "aria-label"].includes(attrKey.toLowerCase());
@@ -229,6 +316,26 @@ function scoreBrowserElement(
     }
   }
 
+  if (target.anchorText) {
+    const w = 0.2;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.anchorText, el.nearText);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("anchorText");
+    }
+  }
+
+  if (target.cssHint) {
+    const w = 0.25;
+    totalWeight += w;
+    const sim = scoreCssHintMatch(target.cssHint, el);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("cssHint");
+    }
+  }
+
   if (target.pathHints?.length) {
     const w = 0.15;
     totalWeight += w;
@@ -242,6 +349,22 @@ function scoreBrowserElement(
 
   if (totalWeight <= 0) return { score: 0, matchedAnchors: [] };
   return { score: Number((earned / totalWeight).toFixed(4)), matchedAnchors };
+}
+
+function scoreElectronElement(
+  target: ElectronLocator,
+  el: ObservationElement,
+  obs: FlowObservation
+): { score: number; matchedAnchors: string[] } {
+  const actualApp = obs.appId || el.processName || obs.processName;
+  if (target.appId && actualApp && normalizeText(target.appId) !== normalizeText(actualApp)) {
+    const normTarget = normalizeText(target.appId).replace(/^local-app:/, "");
+    const normActual = normalizeText(actualApp).replace(/^local-app:/, "");
+    if (normTarget !== normActual) {
+      return { score: 0, matchedAnchors: [] };
+    }
+  }
+  return scoreBrowserElement(target, el, obs);
 }
 
 function scoreDesktopElement(
@@ -316,6 +439,16 @@ function scoreDesktopElement(
     if (sim > 0) {
       earned += w * sim;
       matchedAnchors.push("text");
+    }
+  }
+
+  if (target.nearText) {
+    const w = 0.2;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.nearText, el.nearText);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("nearText");
     }
   }
 
@@ -421,12 +554,194 @@ function scorePhoneElement(
   return { score: Number((earned / totalWeight).toFixed(4)), matchedAnchors };
 }
 
-function safeOrigin(url: string): string | undefined {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return undefined;
+function scoreGpuiElement(
+  target: GpuiLocator,
+  el: ObservationElement,
+  obs: FlowObservation
+): { score: number; matchedAnchors: string[] } {
+  if (el.visible === false) return { score: 0, matchedAnchors: [] };
+  if (target.targetId && obs.targetId && normalizeText(target.targetId) !== normalizeText(obs.targetId)) {
+    return { score: 0, matchedAnchors: [] };
   }
+
+  let totalWeight = 0;
+  let earned = 0;
+  const matchedAnchors: string[] = [];
+
+  if (target.elementId) {
+    const w = 0.5;
+    totalWeight += w;
+    const actualId = el.elementId || el.ref || el.automationId;
+    if (actualId && actualId === target.elementId) {
+      earned += w;
+      matchedAnchors.push(`elementId:${target.elementId}`);
+    }
+  }
+
+  if (target.role) {
+    const w = 0.25;
+    totalWeight += w;
+    if (normalizeText(el.role) === normalizeText(target.role)) {
+      earned += w;
+      matchedAnchors.push(`role:${target.role}`);
+    }
+  }
+
+  if (target.name) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.name, el.name || el.label || el.title || el.text);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`name:${target.name}`);
+    }
+  }
+
+  if (target.text) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.text, el.text || el.name || el.label || el.value);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`text:${target.text}`);
+    }
+  }
+
+  if (target.label) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.label, el.label || el.name || el.text);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`label:${target.label}`);
+    }
+  }
+
+  if (target.nearText) {
+    const w = 0.2;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.nearText, el.nearText);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("nearText");
+    }
+  }
+
+  if (target.pathHints?.length) {
+    const w = 0.15;
+    totalWeight += w;
+    const actualHints = new Set((el.pathHints || []).map(normalizeText));
+    const hits = target.pathHints.filter(h => actualHints.has(normalizeText(h))).length;
+    if (hits > 0) {
+      earned += w * (hits / target.pathHints.length);
+      matchedAnchors.push("pathHints");
+    }
+  }
+
+  if (totalWeight <= 0) return { score: 0, matchedAnchors: [] };
+  return { score: Number((earned / totalWeight).toFixed(4)), matchedAnchors };
+}
+
+function scoreRemoteElement(
+  target: RemoteLocator,
+  el: ObservationElement,
+  obs: FlowObservation
+): { score: number; matchedAnchors: string[] } {
+  if (el.visible === false) return { score: 0, matchedAnchors: [] };
+  if (target.browser) {
+    return scoreBrowserElement(target.browser, el, obs);
+  }
+  if (target.desktop) {
+    return scoreDesktopElement(target.desktop, el, obs);
+  }
+
+  let totalWeight = 0;
+  let earned = 0;
+  const matchedAnchors: string[] = [];
+
+  if (target.automationId) {
+    const w = 0.45;
+    totalWeight += w;
+    if (el.automationId && el.automationId === target.automationId) {
+      earned += w;
+      matchedAnchors.push(`automationId:${target.automationId}`);
+    }
+  }
+
+  if (target.role) {
+    const w = 0.25;
+    totalWeight += w;
+    if (normalizeText(el.role) === normalizeText(target.role)) {
+      earned += w;
+      matchedAnchors.push(`role:${target.role}`);
+    }
+  }
+
+  if (target.name) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.name, el.name || el.label || el.title || el.attributes?.["aria-label"] || el.text);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`name:${target.name}`);
+    }
+  }
+
+  if (target.title) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.title, el.title || el.name || el.label || el.text);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`title:${target.title}`);
+    }
+  }
+
+  if (target.text) {
+    const w = 0.35;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.text, el.text || el.name || el.label || el.value);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push(`text:${target.text}`);
+    }
+  }
+
+  if (target.attributes) {
+    for (const [attrKey, attrVal] of Object.entries(target.attributes)) {
+      const isPrimary = ["data-testid", "data-test", "data-qa", "id", "name", "aria-label"].includes(attrKey.toLowerCase());
+      const w = isPrimary ? 0.45 : 0.2;
+      totalWeight += w;
+      const actualVal = el.attributes?.[attrKey];
+      if (actualVal !== undefined && normalizeText(actualVal) === normalizeText(attrVal)) {
+        earned += w;
+        matchedAnchors.push(`attr:${attrKey}`);
+      }
+    }
+  }
+
+  if (target.cssHint) {
+    const w = 0.25;
+    totalWeight += w;
+    const sim = scoreCssHintMatch(target.cssHint, el);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("cssHint");
+    }
+  }
+
+  if (target.nearText) {
+    const w = 0.2;
+    totalWeight += w;
+    const sim = scoreTextMatch(target.nearText, el.nearText);
+    if (sim > 0) {
+      earned += w * sim;
+      matchedAnchors.push("nearText");
+    }
+  }
+
+  if (totalWeight <= 0) return { score: 0, matchedAnchors: [] };
+  return { score: Number((earned / totalWeight).toFixed(4)), matchedAnchors };
 }
 
 export function scoreLocatorCandidates(
@@ -440,10 +755,16 @@ export function scoreLocatorCandidates(
     let res: { score: number; matchedAnchors: string[] };
     if (route === "browser" && locator.browser) {
       res = scoreBrowserElement(locator.browser, el, observation);
+    } else if (route === "electron" && locator.electron) {
+      res = scoreElectronElement(locator.electron, el, observation);
     } else if (route === "desktop" && locator.desktop) {
       res = scoreDesktopElement(locator.desktop, el, observation);
     } else if (route === "phone" && locator.phone) {
       res = scorePhoneElement(locator.phone, el);
+    } else if (route === "gpui" && locator.gpui) {
+      res = scoreGpuiElement(locator.gpui, el, observation);
+    } else if (route === "remote" && locator.remote) {
+      res = scoreRemoteElement(locator.remote, el, observation);
     } else {
       continue;
     }

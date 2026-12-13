@@ -11,6 +11,7 @@ import { DESKTOP_CHANNEL, DESKTOP_CHANGED, type DesktopApi, type DesktopStatus, 
 import { PHONE_CHANNEL, PHONE_CHANGED, type PhonesApi, type PhonesSnapshot } from "./shared/phones";
 import { MOBILE_CHANNEL, MOBILE_CHANGED, type MobileApi, type MobileSnapshot } from "./shared/mobile";
 import { TASK_CHANNEL, TASK_CHANGED, TASK_STREAM, TASK_PREVIEW, type TaskApi, type TaskListUpdate, type TaskPreviewUpdate, type TaskStreamUpdate } from "./shared/tasks";
+import { FLOWS_CHANNEL, FLOWS_CHANGED, FLOWS_RUN_EVENT, FLOWS_RECORD_EVENT, type FlowsApi, type FlowListSnapshot, type FlowRunStreamEvent, type FlowRecordStatus } from "./shared/flows";
 import type {
   AccountSyncDiffResult,
   AccountSyncRequest,
@@ -465,3 +466,38 @@ const gpuiApi: import('./shared/gpui').GpuiApi = {
   }
 };
 contextBridge.exposeInMainWorld('gpuiControl', gpuiApi);
+
+const flowsApi: FlowsApi = {
+  list: () => ipcRenderer.invoke(FLOWS_CHANNEL, "list"),
+  get: (name, version) => ipcRenderer.invoke(FLOWS_CHANNEL, "get", { name, version }),
+  save: (flow, options) => ipcRenderer.invoke(FLOWS_CHANNEL, "save", { flow, options }),
+  validate: flowOrName => ipcRenderer.invoke(FLOWS_CHANNEL, "validate", flowOrName),
+  delete: name => ipcRenderer.invoke(FLOWS_CHANNEL, "delete", { name }),
+  exportJson: (name, options) => ipcRenderer.invoke(FLOWS_CHANNEL, "exportJson", { name, ...options }),
+  importJson: input => ipcRenderer.invoke(FLOWS_CHANNEL, "importJson", input),
+  startRecord: input => ipcRenderer.invoke(FLOWS_CHANNEL, "startRecord", input),
+  appendRecordEvent: input => ipcRenderer.invoke(FLOWS_CHANNEL, "appendRecordEvent", input),
+  stopRecord: input => ipcRenderer.invoke(FLOWS_CHANNEL, "stopRecord", input || {}),
+  recordStatus: () => ipcRenderer.invoke(FLOWS_CHANNEL, "recordStatus"),
+  dryRun: input => ipcRenderer.invoke(FLOWS_CHANNEL, "dryRun", input),
+  run: input => ipcRenderer.invoke(FLOWS_CHANNEL, "run", input),
+  listPatches: name => ipcRenderer.invoke(FLOWS_CHANNEL, "listPatches", { name }),
+  approvePatch: (name, patchId) => ipcRenderer.invoke(FLOWS_CHANNEL, "approvePatch", { name, patchId }),
+  rollback: (name, toVersion) => ipcRenderer.invoke(FLOWS_CHANNEL, "rollback", { name, toVersion }),
+  onChanged: listener => {
+    const handler = (_event: IpcRendererEvent, snapshot: FlowListSnapshot) => listener(snapshot);
+    ipcRenderer.on(FLOWS_CHANGED, handler);
+    return () => ipcRenderer.removeListener(FLOWS_CHANGED, handler);
+  },
+  onRunEvent: listener => {
+    const handler = (_event: IpcRendererEvent, event: FlowRunStreamEvent) => listener(event);
+    ipcRenderer.on(FLOWS_RUN_EVENT, handler);
+    return () => ipcRenderer.removeListener(FLOWS_RUN_EVENT, handler);
+  },
+  onRecordEvent: listener => {
+    const handler = (_event: IpcRendererEvent, status: FlowRecordStatus) => listener(status);
+    ipcRenderer.on(FLOWS_RECORD_EVENT, handler);
+    return () => ipcRenderer.removeListener(FLOWS_RECORD_EVENT, handler);
+  }
+};
+contextBridge.exposeInMainWorld("flows", flowsApi);

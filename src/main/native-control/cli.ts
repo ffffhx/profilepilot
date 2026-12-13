@@ -1,8 +1,9 @@
 import http from "node:http";
 import { randomUUID } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { defaultDataDir } from "../fs-util";
+import { writeScreenshotOutput } from "../screenshot-output";
 import { createSandboxSocketEpermError, isSandboxSocketPermissionError, NativeControlError, nativeControlError, nativeFailurePayload } from "./errors";
 import { isNativeControlMethod } from "./protocol";
 import { ensureBrowserService } from '../browser-service/launcher';
@@ -58,7 +59,7 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   tabs cleanup [--close-created-tabs] [--ungroup]
                                  Clean up orphan finished/cancelled task tab groups
   claim --tab ID | --new-tab [--ttl DURATION]
-                                 Claim one tab (optional idle auto-release TTL, e.g. 300, 5m)
+                                 Claim one tab (default idle auto-release TTL 30m, e.g. 300, 5m)
   --controller NAME --task TEXT  Identify the owner/task in status (claim only)
   observe | read                 Read DOM and versioned element refs
   sites                          List site adapters and their input schemas
@@ -66,7 +67,7 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   observe --output PATH          Save PNG and return matching version/refs/path
   action --params JSON           BrowserAction with current observation version
   pointer --params JSON          Coordinates from a screenshot observation
-  screenshot [--output PATH]     PNG capture
+  screenshot [--output PATH]     PNG capture (auto-saves to local file when --output is omitted)
   open URL | switch ID | newTab [URL] | closeTab --tab ID
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
@@ -233,22 +234,43 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     params.newTab = true;
   }
   await ensureBrowserService(root);
+  const effectiveRoot = root || nativeControlRoot();
+  const artifactsDir = path.join(effectiveRoot, "artifacts");
   const result = await requestNativeControl({ requestId, method, profileId, sessionId, params }, root);
-  if (output && method === "observe") {
+  if (method === "observe" && (output || (typeof result?.screenshotDataUrl === "string" && result.screenshotDataUrl.startsWith("data:image/png;base64,")))) {
     if (typeof result?.screenshotDataUrl !== "string" || !result.screenshotDataUrl.startsWith("data:image/png;base64,") || !result.version) {
       throw Object.assign(new NativeControlError("NATIVE_RENDER_UNAVAILABLE", "本次观察未取得可用截图；未写入图片，请勿使用同一路径的旧截图。partialResult 保留本次 DOM 观察。",
         controlRecovery("NATIVE_RENDER_UNAVAILABLE", { actionOutcome: "not-applicable" })), { partialResult: result, requestId, sessionId });
     }
     const bytes = Buffer.from(result.screenshotDataUrl.slice("data:image/png;base64,".length), "base64");
     if (!bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new NativeControlError("NATIVE_RENDER_UNAVAILABLE", "本次截图格式无效；未写入图片，请勿使用旧截图。");
-    writeFileSync(output, bytes, { mode: 0o600 });
+    const written = await writeScreenshotOutput({
+      data: bytes,
+      outputPath: output,
+      artifactsDir,
+      mimeType: "image/png",
+      defaultExtension: "png",
+      allowOverwriteExplicit: true
+    });
     // Preserve the very observation used to bind pointer coordinates. A second
     // screenshot/observe would create a different visual state. Keep image bytes
     // out of the text tool result; the calling Agent opens this local artifact.
-    process.stdout.write(JSON.stringify({ ok: true, requestId, result: { ...result, screenshotDataUrl: undefined, screenshotPath: path.resolve(output) } }) + "\n");
-  } else if (output && method==='screenshot') {
-    if (method !== "screenshot" || typeof result?.data !== "string") throw new Error("--output 仅支持截图。");
-    writeFileSync(output, Buffer.from(result.data, "base64"), { mode: 0o600 }); process.stdout.write(JSON.stringify({ ok: true, requestId, path: path.resolve(output), capturedAt: result.capturedAt, stable: result.stable, coordinateObservation: false }) + "\n");
+    process.stdout.write(JSON.stringify({ ok: true, requestId, result: { ...result, screenshotDataUrl: undefined, screenshotPath: written.path } }) + "\n");
+  } else if (method === "screenshot") {
+    if (typeof result?.data !== "string") {
+      if (output) throw new Error("--output 仅支持截图。");
+      process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
+      return;
+    }
+    const written = await writeScreenshotOutput({
+      data: result.data,
+      outputPath: output,
+      artifactsDir,
+      mimeType: "image/png",
+      defaultExtension: "png",
+      allowOverwriteExplicit: true
+    });
+    process.stdout.write(JSON.stringify({ ok: true, requestId, path: written.path, capturedAt: result.capturedAt, stable: result.stable, coordinateObservation: false }) + "\n");
   } else process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
 }
 export function reportNativeControlError(error: unknown): void {

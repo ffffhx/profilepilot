@@ -92,14 +92,87 @@ export async function cleanStaleSingletonLocks(profileDir: string): Promise<stri
   return removed;
 }
 
+export interface LaunchBrowserOptions {
+  /** Launch in the background without stealing foreground focus (macOS `open -gna`). */
+  background?: boolean;
+  /** Environment variables used for browser resolution and background launch detection. */
+  env?: NodeJS.ProcessEnv;
+}
+
+function parseOptionalBooleanEnv(value: string | undefined): boolean | undefined {
+  const normalized = value?.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "1" || normalized === "true" || normalized === "yes") return true;
+  if (normalized === "0" || normalized === "false" || normalized === "no") return false;
+  return undefined;
+}
+
+function isAutomationLaunchArgs(args: readonly string[]): boolean {
+  return args.some((arg) =>
+    arg === "--remote-debugging-pipe" ||
+    arg === "--remote-debugging-port" ||
+    arg.startsWith("--remote-debugging-port=") ||
+    arg === "--headless" ||
+    arg.startsWith("--headless=") ||
+    arg === "--enable-unsafe-extension-debugging" ||
+    arg === "--no-startup-window" ||
+    arg === "--disable-blink-features=AutomationControlled"
+  );
+}
+
+function isAutomationLaunchEnv(env: NodeJS.ProcessEnv): boolean {
+  return Boolean(
+    parseOptionalBooleanEnv(env.PROFILEPILOT_AUTOMATION) === true ||
+    parseOptionalBooleanEnv(env.CI) === true ||
+    env.CODEX_THREAD_ID?.trim() ||
+    env.CLAUDE_CODE_SESSION_ID?.trim()
+  );
+}
+
+export function shouldLaunchBrowserInBackground(
+  args: readonly string[],
+  options?: { background?: boolean },
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (typeof options?.background === "boolean") {
+    return options.background;
+  }
+  const envPreference = parseOptionalBooleanEnv(env.PROFILEPILOT_LAUNCH_BACKGROUND);
+  if (envPreference !== undefined) {
+    return envPreference;
+  }
+  return isAutomationLaunchArgs(args) || isAutomationLaunchEnv(env);
+}
+
+export function buildMacOpenArgs(
+  appName: string,
+  args: readonly string[],
+  options?: { background?: boolean },
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  const flags = shouldLaunchBrowserInBackground(args, options, env) ? "-gna" : "-na";
+  return [flags, appName, "--args", ...args];
+}
+
+function isLaunchBrowserOptions(value: unknown): value is LaunchBrowserOptions {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Record<string, unknown>;
+  return typeof candidate.background === "boolean" || (candidate.env !== undefined && typeof candidate.env === "object" && candidate.env !== null);
+}
+
 export async function launchBrowser(
   args: string[],
   kind: BrowserKind = "chrome",
-  env: NodeJS.ProcessEnv = process.env
+  envOrOptions: NodeJS.ProcessEnv | LaunchBrowserOptions = process.env,
+  extraOptions: LaunchBrowserOptions = {}
 ): Promise<void> {
+  const resolvedOptions: LaunchBrowserOptions = isLaunchBrowserOptions(envOrOptions) ? envOrOptions : extraOptions;
+  const env: NodeJS.ProcessEnv = isLaunchBrowserOptions(envOrOptions)
+    ? (envOrOptions.env ?? process.env)
+    : envOrOptions;
   const normalizedKind = normalizeBrowserKind(kind);
   if (normalizedKind === "chrome" && env === process.env) {
-    await launchChrome(args);
+    await launchChrome(args, resolvedOptions);
     return;
   }
 
@@ -118,7 +191,10 @@ export async function launchBrowser(
         normalizedKind === "chrome" ? "CHROME_NOT_FOUND" : "BROWSER_NOT_FOUND"
       );
     }
-    await execFileAsync("open", ["-na", browserMacAppName(normalizedKind, env), "--args", ...args]);
+    await execFileAsync(
+      "open",
+      buildMacOpenArgs(browserMacAppName(normalizedKind, env), args, resolvedOptions, env)
+    );
     return;
   }
 
@@ -135,13 +211,20 @@ export async function launchBrowser(
   launchDetached(executable, args);
 }
 
-export async function launchChrome(args: string[]): Promise<void> {
-  if (process.env.CHROME_BINARY) {
-    launchDetached(process.env.CHROME_BINARY, args);
+export async function launchChrome(
+  args: string[],
+  options: LaunchBrowserOptions = {}
+): Promise<void> {
+  const env = options.env ?? process.env;
+  if (env.CHROME_BINARY) {
+    launchDetached(env.CHROME_BINARY, args);
   } else if (process.platform === "darwin") {
-    await execFileAsync("open", ["-na", process.env.CHROME_APP_NAME || "Google Chrome", "--args", ...args]);
+    await execFileAsync(
+      "open",
+      buildMacOpenArgs(env.CHROME_APP_NAME || "Google Chrome", args, options, env)
+    );
   } else if (process.platform === "win32") {
-    const executable = getDirectChromeCommand();
+    const executable = getDirectChromeCommand(env);
     if (!executable) {
       throw new ProfileManagerError(
         "找不到 Google Chrome。请安装 Chrome，或通过 CHROME_BINARY 指定 chrome.exe。",
@@ -186,7 +269,12 @@ end tell
 }
 
 export function toAppleScriptString(value: string): string {
-  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  return `"${value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n")
+    .replace(/\t/g, "\\t")}"`;
 }
 
 export function launchDetached(command: string, args: string[]): void {

@@ -44,6 +44,7 @@ interface Session {
 interface Receipt { signature: string; result: Promise<unknown>; settled: boolean; settledAt?: number; }
 export const ACTION_RECEIPT_LIMIT = 10000;
 export const ACTION_RECEIPT_TTL_MS = 15 * 60_000;
+export const DEFAULT_CLAIM_TTL_MS = 30 * 60_000;
 const STATUS_RECEIPT_LIMIT = 256;
 const MAX_CLAIM_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -100,8 +101,10 @@ export class NativeControlService {
   private readonly statusReceipts = new Map<string, Receipt>();
   private readonly receiptLimit: number;
   private readonly receiptTtlMs: number;
+  private readonly defaultClaimTtlMs: number;
   private readonly now: () => number;
   private readonly activeSessionStorage = new AsyncLocalStorage<string>();
+  private readonly expiring = new Set<Promise<void>>();
   private readonly events: Array<NativeEvent & { cursor: number; at: string }> = [];
   private cursor = 0;
   private eventBytes = 0;
@@ -110,7 +113,7 @@ export class NativeControlService {
   constructor(
     private readonly bridge: NativeBrowserBridge,
     private readonly root: string,
-    options: { actionReceiptLimit?: number; receiptTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions } = {}
+    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions } = {}
   ) {
     this.receiptLimit =
       Number.isSafeInteger(options.actionReceiptLimit) && Number(options.actionReceiptLimit) > 0
@@ -120,6 +123,10 @@ export class NativeControlService {
       Number.isFinite(options.receiptTtlMs) && Number(options.receiptTtlMs) >= 0
         ? Number(options.receiptTtlMs)
         : ACTION_RECEIPT_TTL_MS;
+    this.defaultClaimTtlMs =
+      Number.isSafeInteger(options.defaultClaimTtlMs) && Number(options.defaultClaimTtlMs) > 0 && Number(options.defaultClaimTtlMs) <= MAX_CLAIM_TTL_MS
+        ? Number(options.defaultClaimTtlMs)
+        : DEFAULT_CLAIM_TTL_MS;
     this.now = typeof options.now === "function" ? options.now : Date.now;
     this.browserCdp = new NativeBrowserCdpRouter(options.browserCdp);
     const scopedBridge: NativeBrowserTransport = {
@@ -221,7 +228,12 @@ export class NativeControlService {
     this.scheduleSessionTtl(sessionId, session);
   }
   private async expireSession(sessionId: string, session: Session): Promise<void> {
-    if (this.sessions.get(sessionId) !== session || session.ending) return;
+    if (this.sessions.get(sessionId) !== session) return;
+    if (session.termination) {
+      await session.termination.catch(() => {});
+      return;
+    }
+    if (session.ending) return;
     session.ending = true;
     session.epoch++;
     session.task.observation = undefined;
@@ -229,19 +241,33 @@ export class NativeControlService {
     session.debug?.suspend('ttl-expired');
     this.extensionUi.cancel(sessionId);
     void this.browserCdp.detach(sessionId);
+    const cleanup = (async () => {
+      try {
+        await this.activeSessionStorage.run(sessionId, async () => {
+          if (this.bridge.states().find(s => s.profileId === session.task.profileId)?.connected) {
+            await this.browser.controlWithResult(session.task, "release", undefined, {
+              closeCreatedTabs: true,
+              ungroup: true
+            });
+          }
+        });
+      } catch {
+        // Best-effort extension release & orphan tab/group cleanup on TTL expiry; still reap local lock.
+      } finally {
+        if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+      }
+    })();
+    session.termination = cleanup;
+    this.expiring.add(cleanup);
     try {
-      await this.activeSessionStorage.run(sessionId, async () => {
-        if (this.bridge.states().find(s => s.profileId === session.task.profileId)?.connected) {
-          await this.browser.control(session.task, "release");
-        }
-      });
-    } catch {
-      // Best-effort extension release on TTL expiry; still reap local lock.
+      await cleanup;
     } finally {
-      if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
+      if (session.termination === cleanup) session.termination = undefined;
+      this.expiring.delete(cleanup);
     }
   }
   private hasExpiredSessions(): boolean {
+    if (this.expiring.size > 0) return true;
     const now = this.now();
     for (const session of this.sessions.values()) {
       if (!session.ending && session.ttlMs !== undefined && session.pendingRequests === 0 && now - session.lastActivityMs >= session.ttlMs) {
@@ -258,8 +284,9 @@ export class NativeControlService {
         expired.push([id, session]);
       }
     }
-    if (!expired.length) return;
-    await Promise.all(expired.map(([id, session]) => this.expireSession(id, session)));
+    const pending = [...this.expiring];
+    if (!expired.length && !pending.length) return;
+    await Promise.all([...pending, ...expired.map(([id, session]) => this.expireSession(id, session))]);
   }
   hasSessions(): boolean { return this.sessions.size > 0; }
   ownsSession(profileId: string, sessionId: string): boolean { return this.sessions.get(sessionId)?.task.profileId === profileId; }
@@ -485,7 +512,7 @@ export class NativeControlService {
       for (const key of ["controller", "task", "source"]) if (params[key] !== undefined && (typeof params[key] !== "string" || params[key].length > 256)) {
         throw new NativeControlError("NATIVE_INVALID_REQUEST", `claim 的 ${key} 必须是不超过 256 字的字符串。`);
       }
-      const ttlMs = resolveServiceTtlMs(params);
+      const ttlMs = resolveServiceTtlMs(params) ?? this.defaultClaimTtlMs;
       const supportsMultiSession = Boolean(profileState.capabilities?.includes("multiSession") || Array.isArray(profileState.sessions));
       if (!supportsMultiSession) {
         const owner = profileState.ownerSessionId;
@@ -563,9 +590,14 @@ export class NativeControlService {
         throw error;
       }
     }
-    if (["history", "extension.reload", "cookies.export", "cookies.import"].includes(method) && !command.sessionId) return this.bridge.request(this.profile(command.profileId), method, params);
+    if (["history", "cookies.export"].includes(method) && !command.sessionId) return this.bridge.request(this.profile(command.profileId), method, params);
     const session = this.sessions.get(command.sessionId);
-    if (!session) throw new Error("直接会话不存在或浏览器服务已重启，请重新 claim；不会重放旧动作。");
+    if (!session) {
+      if (!command.sessionId && (method === "extension.reload" || method === "cookies.import")) {
+        throw new NativeControlError("NATIVE_SESSION_CONFLICT", `${method} 需要先 claim 有效会话（--session）；直接会话不存在或浏览器服务已重启，请重新 claim；不会重放旧动作。`);
+      }
+      throw new Error("直接会话不存在或浏览器服务已重启，请重新 claim；不会重放旧动作。");
+    }
     const task = session.task;
     if (command.profileId && command.profileId !== task.profileId) throw new Error("会话 Profile 不匹配。");
     if (method === 'extension-ui' && params.action === 'status') return this.extensionUi.status(task.sessionId);
@@ -780,6 +812,41 @@ export class NativeControlService {
           typeof params.cdpSessionId === "string" ? params.cdpSessionId : undefined,
           15000
         );
+      }
+      if (method === "extension.reload") {
+        const rawState = this.bridge.states().find(s => s.profileId === task.profileId);
+        const otherLocal = [...this.sessions.entries()].find(([id, s]) => id !== task.sessionId && s.task.profileId === task.profileId);
+        const otherExt = rawState?.sessions?.find(s => s.sessionId !== task.sessionId);
+        const otherOwner = !rawState?.sessions?.length && rawState?.ownerSessionId && rawState.ownerSessionId !== task.sessionId
+          ? rawState.ownerSessionId
+          : undefined;
+        if (otherLocal || otherExt || otherOwner) {
+          const holder = otherLocal?.[0] || otherExt?.sessionId || otherOwner!;
+          const title = this.sessions.get(holder)?.task.title;
+          throw new NativeControlError(
+            "NATIVE_SESSION_CONFLICT",
+            `当前 Profile 仍有其他活跃任务 ${title || holder}（${holder}），无法重载扩展；请等待其结束后再试。`
+          );
+        }
+        if (rawState?.installationMode === "temporary") {
+          throw new NativeControlError(
+            "NATIVE_BROWSER_ERROR",
+            "当前为临时安装，Chrome 可能在重载后禁用扩展。请先完成持久安装，并在扩展中明确确认后再更新。"
+          );
+        }
+        session.ending = true;
+        session.epoch++;
+        task.observation = undefined;
+        this.clearSessionTtl(session);
+        session.debug?.suspend("extension-reload");
+        this.extensionUi.cancel(task.sessionId);
+        void this.browserCdp.detach(task.sessionId);
+        await this.browser.controlWithResult(task, "release", undefined, {
+          closeCreatedTabs: true,
+          ungroup: true
+        });
+        if (this.sessions.get(task.sessionId) === session) this.sessions.delete(task.sessionId);
+        return this.bridge.request(task.profileId, "extension.reload", { ...params, sessionId: task.sessionId }, 15000);
       }
       if (["tabs", "history", "cdp", "cookies.export", "cookies.import", "downloads.start", "downloads.search", "downloads.wait", "downloads.cancel", "downloads.disarm"].includes(method)) {
         if (!["tabs", "history", "cookies.export", "downloads.search", "downloads.wait"].includes(method)) task.observation = undefined;

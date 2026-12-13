@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import type { Readable } from 'node:stream';
 import { resolveProfilePilotHomeDir } from '../profilepilot-home';
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from '../profilepilot-management-protocol';
@@ -9,6 +8,7 @@ import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } f
 import { desktopRouting } from '../control-routing';
 import { desktopActionJsonSchema } from './schema';
 import { controlRecovery } from '../../shared/control-recovery';
+import { writeScreenshotOutput } from '../screenshot-output';
 
 export const desktopCommands: ControlCliCommands = {
   status: { summary: '只读查询平台、组件与当前占用', options: ['--json', '--session'], example: ['status'] },
@@ -173,10 +173,15 @@ export async function runDesktopCli(rawArgs: string[], request: Request, io: Pic
     }
     const result = response.data as any;
     if (result?.image?.data) {
-      const output = options.get('--output') ? path.resolve(String(options.get('--output'))) : path.join(home, '.profilepilot', 'desktop', 'artifacts', randomUUID() + '.jpg');
-      if (!options.has('--output')) await fs.mkdir(path.dirname(output), { recursive: true });
-      await fs.writeFile(output, Buffer.from(result.image.data, 'base64'), { flag: 'wx', mode: 0o600 });
-      const { data, ...metadata } = result.image; result.image = { ...metadata, path: output };
+      const written = await writeScreenshotOutput({
+        data: result.image.data,
+        outputPath: options.has('--output') ? String(options.get('--output')) : undefined,
+        scope: 'desktop',
+        homeDir: home,
+        mimeType: typeof result.image.mimeType === 'string' ? result.image.mimeType : undefined,
+        defaultExtension: 'jpg'
+      });
+      const { data, ...metadata } = result.image; result.image = { ...metadata, path: written.path };
     }
     write({ ok: true, result, requestId: command.requestId,
       ...(['status', 'doctor'].includes(method) ? { routing: desktopRouting(result, command.session, command.windowId) } : {}) }); return method === 'wait' && result?.timedOut ? 75 : 0;

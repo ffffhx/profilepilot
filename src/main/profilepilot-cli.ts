@@ -119,7 +119,7 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   const effectiveHomeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, effectiveEnv);
   // Keep the former top-level adb spelling as a compatibility alias.
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
-  if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io);
+  if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io, runtime.stdin, effectiveHomeDir);
   if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin, effectiveHomeDir);
   const phoneAdb = args[0] === "phone" && args[1] === "adb";
   if (args[0] === "adb" || phoneAdb || args[0] === "phone" && args[1] === "wrap") {
@@ -313,6 +313,7 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     let selector: string | undefined;
     let cdp = false;
     let cdpPort: number | undefined;
+    let background = false;
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
       if (arg === "--cdp") {
@@ -323,7 +324,7 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
           if (selector !== undefined) {
             cdpPort = parseCliCdpPort(next);
             i += 1;
-          } else if (/^\d+$/.test(next) && rest[i + 2] !== undefined && !rest[i + 2].startsWith("--")) {
+          } else if (/^\d+$/.test(next) && rest.slice(i + 2).some((token) => !token.startsWith("--"))) {
             cdpPort = parseCliCdpPort(next);
             i += 1;
           }
@@ -332,21 +333,23 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
         if (cdp) throw new Error("start 不能重复指定 --cdp。");
         cdp = true;
         cdpPort = parseCliCdpPort(arg.slice("--cdp=".length));
+      } else if (arg === "--background") {
+        if (background) throw new Error("start 不能重复指定 --background。");
+        background = true;
       } else if (!arg.startsWith("--") && selector === undefined) {
         selector = arg;
       } else {
-        throw new Error("start 用法：profile start <名称|ID> [--cdp [端口]] [--json]");
+        throw new Error("start 用法：profile start <名称|ID> [--cdp [端口]] [--background] [--json]");
       }
     }
-    return {
-      json,
-      command: {
-        action: "profile.start",
-        selector: requiredValue(selector, "start 需要 Profile 名称或 ID"),
-        ...(cdp ? { cdp: true } : {}),
-        ...(cdpPort !== undefined ? { cdpPort } : {})
-      }
+    const command: ProfilePilotManagementCommand & { background?: boolean } = {
+      action: "profile.start",
+      selector: requiredValue(selector, "start 需要 Profile 名称或 ID"),
+      ...(cdp ? { cdp: true } : {}),
+      ...(cdpPort !== undefined ? { cdpPort } : {}),
+      ...(background ? { background: true } : {})
     };
+    return { json, command };
   }
   if (verb === "configure") {
     if (positionals.length !== 5 || positionals[3] !== "--hide-automation" || !["on", "off"].includes(positionals[4])) {
@@ -872,7 +875,7 @@ function helpText(): string {
   ppilot browser profile create --name <名称> [--browser chrome|edge|brave|chromium] [--json]
   ppilot browser profile rename <名称|ID> <新名称> [--json]
   ppilot browser profile configure <名称|ID> --hide-automation <on|off> [--json]
-  ppilot browser profile start <名称|ID> [--cdp [端口]] [--json]
+  ppilot browser profile start <名称|ID> [--cdp [端口]] [--background] [--json]
   ppilot browser profile stop <名称|ID> [--json]
   ppilot browser profile delete <名称|ID> --yes [--json]
 

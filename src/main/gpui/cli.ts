@@ -1,12 +1,13 @@
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import type { Readable } from 'node:stream';
+import { resolveProfilePilotHomeDir } from '../profilepilot-home';
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from '../profilepilot-management-protocol';
 import { gpuiCommandSchema, gpuiAllowedTools } from './service';
 import { z } from 'zod';
 import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } from '../control-cli-contract';
 import { gpuiRouting } from '../control-routing';
 import { controlRecovery } from '../../shared/control-recovery';
+import { writeScreenshotOutput } from '../screenshot-output';
 
 export const gpuiCommands: ControlCliCommands = {
   list: { summary: '只读发现已接入调试桥的 GPUI 实例', options: ['--json'], example: ['list'] },
@@ -74,7 +75,7 @@ function normalizeGpuiArgs(args: string[]): string[] {
 }
 
 type Request = (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>;
-export async function runGpuiCli(rawArgs: string[], request: Request, io: Pick<NodeJS.Process, 'stdout' | 'stderr'> = process, input: Readable = process.stdin): Promise<number> {
+export async function runGpuiCli(rawArgs: string[], request: Request, io: Pick<NodeJS.Process, 'stdout' | 'stderr'> = process, input: Readable = process.stdin, home = resolveProfilePilotHomeDir()): Promise<number> {
   const args = normalizeGpuiArgs(rawArgs);
   try {
     if (args[0] === 'schema' && args[1] && gpuiAllowedTools.includes(args[1])) {
@@ -133,12 +134,32 @@ export async function runGpuiCli(rawArgs: string[], request: Request, io: Pick<N
       return /PAUSED|OCCUPIED|STALE|UNKNOWN|INTERRUPTED|DISCONNECTED|BUSY/.test(response.error.code) ? 75 : /UNAVAILABLE/.test(response.error.code) ? 69 : 1;
     }
     const data = response.data as any;
+    const blocks = data?.result?.content;
     if (values.has('output')) {
-      const output = path.resolve(values.get('output')!), blocks = data?.result?.content;
       const image = Array.isArray(blocks) && blocks.find((block: any) => block.type === 'image');
       if (!image || image.mimeType !== 'image/png' || typeof image.data !== 'string') throw new Error('该响应没有 PNG 图片；操作结果已返回，不应重复输入。');
-      await fs.writeFile(output, Buffer.from(image.data, 'base64'), { flag: 'wx' });
-      image.data = undefined; image.path = output;
+      const written = await writeScreenshotOutput({
+        data: image.data,
+        outputPath: values.get('output')!,
+        scope: 'gpui',
+        homeDir: home,
+        mimeType: image.mimeType,
+        defaultExtension: 'png'
+      });
+      image.data = undefined; image.path = written.path;
+    } else if (Array.isArray(blocks)) {
+      for (const block of blocks) {
+        if (block && block.type === 'image' && typeof block.data === 'string' && block.data.length > 0) {
+          const written = await writeScreenshotOutput({
+            data: block.data,
+            scope: 'gpui',
+            homeDir: home,
+            mimeType: typeof block.mimeType === 'string' ? block.mimeType : 'image/png',
+            defaultExtension: 'png'
+          });
+          block.data = undefined; block.path = written.path;
+        }
+      }
     }
     io.stdout.write(JSON.stringify(method === 'status' ? { ok: true, ...data, routing: gpuiRouting(data, [], undefined, undefined) } : { ok: true, ...data }, null, json ? undefined : 2) + '\n'); return 0;
   } catch (error) { io.stderr.write(JSON.stringify({ ok: false, code: 'GPUI_CLI_INVALID_ARGUMENTS', message: (error as Error).message, recovery: controlRecovery('GPUI_CLI_INVALID_ARGUMENTS'), guidance: commandGuidance('gpui', args[0], gpuiCommands) }) + '\n'); return 2; }

@@ -13,6 +13,7 @@ import { debugMethods, parseDebugArgs } from '../browser-debug/arguments';
 import { extensionCommandHint } from '../../shared/browser-command-contract';
 import { noteControlTraceCommand, noteControlTraceResponse } from '../control-trace-context';
 import { COMMON_BROWSER_ACTIONS } from '../../shared/browser-contract';
+import { takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
 export { nativeControlError } from "./errors";
 
 export function nativeControlRoot(env: NodeJS.ProcessEnv = process.env): string { return env.PROFILEPILOT_NATIVE_ROOT || path.join(env.CPM_DATA_DIR || defaultDataDir(env), "browser-tasks"); }
@@ -147,9 +148,9 @@ export function parseClaimTtlMs(value: unknown): number {
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (!argv.length || argv.includes("--help") || argv.includes("-h")) { process.stdout.write(nativeControlHelp); return; }
   if (argv[0] === 'service') {
-    const rest = argv.slice(1); const rootAt = rest.indexOf('--root');
-    let root = browserServiceRoot();
-    if (rootAt >= 0) { if (!rest[rootAt + 1]) invalidInput('--root 需要目录。'); root = path.resolve(rest.splice(rootAt, 2)[1]); }
+    const rest = argv.slice(1);
+    const rootFlag = takeLongFlag(rest, '--root', { onError: invalidInput, missingMessage: '--root 需要目录。' });
+    const root = rootFlag ? path.resolve(rootFlag) : browserServiceRoot();
     if (rest.length !== 1 || !['start', 'status', 'stop'].includes(rest[0])) invalidInput('用法：ppilot browser service start|status|stop');
     let connection = rest[0] === 'start' ? await ensureBrowserService(root) : readBrowserServiceConnection(root);
     if (connection && !processAlive(connection.pid)) connection = undefined;
@@ -157,8 +158,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return;
   }
   const args = [...argv];
-  const flag = (name: string): string | undefined => { const index = args.indexOf(name); if (index < 0) return; if (!args[index + 1] || args[index + 1].startsWith("--")) invalidInput(`${name} 需要参数。`); return args.splice(index, 2)[1]; };
-  const boolean = (name: string): boolean => { const index = args.indexOf(name); if (index < 0) return false; args.splice(index, 1); return true; };
+  const flag = (name: string): string | undefined => takeLongFlag(args, name, { onError: invalidInput, missingMessage: `${name} 需要参数。` });
+  const boolean = (name: string): boolean => takeBooleanFlag(args, name, invalidInput);
   const profileId = flag("--profile"), sessionId = flag("--session"), root = flag("--root"), requestId = flag("--request-id") || randomUUID();
   const output = flag("--output"), cdpSessionId = flag("--cdp-session"), tabId = flag("--tab"), newTab = boolean("--new-tab"), activeTab = boolean("--active-tab");
   const controller = flag("--controller"), task = flag("--task"), ttl = flag("--ttl");

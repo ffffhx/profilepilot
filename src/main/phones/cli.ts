@@ -15,6 +15,7 @@ import { readPhoneParams } from "./cli-input";
 import { savePhoneFeedbackImage, savePhoneScreenshotFile } from './action-feedback';
 import type { PhoneActionResult } from '../../shared/phones';
 import { phoneBooleanFlags, phoneCommandFlags, phoneGroupFlags, phoneCommandContract, phoneCommandHelp, phoneActionParamsSchema, phoneHostParamsSchema } from "./cli-contract";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export const phoneHelp = `ppilot phone CLI · 手机控制
 
@@ -184,11 +185,16 @@ function normalizePhoneArgs(args: string[]): string[] {
   let i = 0;
   while (i < args.length && args[i].startsWith("--") && args[i] !== "--help") {
     const arg = args[i];
-    if (arg === "--json") { leading.push(arg); i++; continue; }
-    if (["--device", "--backend"].includes(arg) && i + 1 < args.length && !args[i + 1].startsWith("--")) {
-      leading.push(arg, args[++i]);
-      i++;
-      continue;
+    const parsed = splitLongFlag(arg);
+    if (!parsed) break;
+    if (parsed.flag === "--json" && !parsed.hasInlineValue) { leading.push(arg); i++; continue; }
+    if (["--device", "--backend"].includes(parsed.flag)) {
+      if (parsed.hasInlineValue) { leading.push(arg); i++; continue; }
+      if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
+        leading.push(arg, args[++i]);
+        i++;
+        continue;
+      }
     }
     break;
   }
@@ -227,21 +233,31 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     if (!phoneCommandFlags[method]) throw new Error("未知手机命令。运行 ppilot phone schema 查看命令列表。");
     const flags = new Map<string, string>();
     const booleans = phoneBooleanFlags;
+    const allowEmptyFlags = new Set(["--task", "--filter"]);
+    const fail = (message: string): never => { throw new Error(message); };
     for (let index = 1; index < args.length; index++) {
-      const token = args[index]; if (token === "--json") continue;
-      const eq = token.startsWith("--") ? token.indexOf("=") : -1;
-      const key = eq > 0 ? token.slice(0, eq) : token;
-      const inlineValue = eq > 0 ? token.slice(eq + 1) : undefined;
+      const token = args[index];
+      const parsed = splitLongFlag(token);
+      if (!parsed) throw new Error(`参数无效或缺少值：${token}`);
+      const key = parsed.flag;
+      if (key === "--json") {
+        if (parsed.hasInlineValue) throw new Error("--json 是布尔开关，不接受值。");
+        continue;
+      }
       if (booleans.has(key)) {
-        if (inlineValue !== undefined) throw new Error(`参数无效：${key}`);
+        if (parsed.hasInlineValue) throw new Error(`参数无效：${key}`);
         if (flags.has(key)) throw new Error(`参数重复：${key}`);
         flags.set(key, "on");
         continue;
       }
       if (!phoneCommandFlags[method].includes(key) || flags.has(key)) throw new Error(`参数无效或缺少值：${key}`);
-      const value = inlineValue !== undefined ? inlineValue : args[++index];
-      if (value === undefined || (inlineValue === undefined && value.startsWith("--"))) throw new Error(`参数无效或缺少值：${key}`);
-      flags.set(key, value);
+      const resolved = resolveLongFlagValue(args, index, parsed, {
+        allowEmpty: allowEmptyFlags.has(key),
+        onError: fail,
+        missingMessage: `参数无效或缺少值：${key}`
+      });
+      flags.set(key, resolved.value);
+      index = resolved.nextIndex;
     }
     const allowed = phoneCommandFlags;
     const backend = flags.get("--backend") || "app";

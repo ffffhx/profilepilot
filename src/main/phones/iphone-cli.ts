@@ -4,6 +4,7 @@ import type { IphoneUsbStatus } from "../../shared/iphones";
 import { phoneCommandHelp, phoneGroupFlags } from "./cli-contract";
 import { phoneErrorResult, phoneExitCode, phoneFailure, phoneResponseError } from "./errors";
 import { parseSmsTimeout } from "./sms-cli";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export const iphoneHelp = `ppilot phone iphone setup [--json]
 ppilot phone iphone doctor [--json]
@@ -64,23 +65,28 @@ export async function runIphoneCli(
     const options = phoneGroupFlags.iphone;
     if (!Object.hasOwn(options, method)) throw new Error("未知 iPhone 命令。运行 ppilot phone iphone --help 查看用法。");
     const allowed = options[method];
+    const fail = (message: string): never => { throw new Error(message); };
     for (let i = 1; i < args.length; i++) {
       const token = args[i];
-      if (token === "--json") { compactJson = true; continue; }
-      const eq = token.startsWith("--") ? token.indexOf("=") : -1;
-      const key = eq > 0 ? token.slice(0, eq) : token;
-      const inlineValue = eq > 0 ? token.slice(eq + 1) : undefined;
+      const parsed = splitLongFlag(token);
+      if (!parsed) throw new Error(`参数无效：${token}`);
+      const key = parsed.flag;
+      if (key === "--json") {
+        if (parsed.hasInlineValue) throw new Error("--json 是布尔开关，不接受值。");
+        compactJson = true;
+        continue;
+      }
       if (key === "--wait") {
         if (!allowed.includes("--wait")) throw new Error(`参数无效：${key}`);
-        if (inlineValue !== undefined) throw new Error("--wait 不接受参数值。");
+        if (parsed.hasInlineValue) throw new Error("--wait 不接受参数值。");
         if (waitForReady) throw new Error("参数重复：--wait");
         waitForReady = true;
         continue;
       }
       if (!allowed.includes(key) || flags.has(key)) throw new Error(`参数无效：${key}`);
-      const value = inlineValue !== undefined ? inlineValue : args[++i];
-      if (value === undefined || (inlineValue === undefined && value.startsWith("--"))) throw new Error(`参数无效：${key}`);
-      flags.set(key, value);
+      const resolved = resolveLongFlagValue(args, i, parsed, { onError: fail, missingMessage: `参数无效：${key}` });
+      flags.set(key, resolved.value);
+      i = resolved.nextIndex;
     }
     if (allowed.length && !flags.has(allowed[0])) throw new Error(`请提供 ${allowed[0]}。`);
     if (method === "install-signed" && !flags.has("--ipa")) throw new Error("请提供 --ipa。");

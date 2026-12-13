@@ -5,6 +5,7 @@ import { cameraStartSchema, cameraCommandSchema } from "./screen-camera";
 import { readPhoneParams } from "./cli-input";
 import { phoneErrorResult, phoneExitCode, phoneResponseError } from "./errors";
 import { phoneGroupFlags } from "./cli-contract";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export async function runScreenCameraCli(args: string[], request: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>, io: Pick<NodeJS.Process, "stdout" | "stderr">, input: Readable = process.stdin): Promise<number> {
   let dispatched = false;
@@ -12,12 +13,23 @@ export async function runScreenCameraCli(args: string[], request: (command: Prof
     const op = args[0];
     if (!["probe", "sources", "start", "status", "preview", "apps", "launch", "frame", "tap", "key", "stop"].includes(op)) throw new Error("camera 支持 probe、sources、start、status、preview、apps、launch、frame、tap、key、stop");
     const flags = new Map<string, string>();
+    const fail = (message: string): never => { throw new Error(message); };
     for (let i = 1; i < args.length; i++) {
-      const key = args[i];
-      if (key === "--json") continue;
-      if (key === "--params-stdin" && !flags.has(key)) { flags.set(key, "on"); continue; }
-      if (!["--device", "--params-file", "--file", "--output"].includes(key) || flags.has(key) || !args[i + 1] || args[i + 1].startsWith("--")) throw new Error(`参数无效或缺少值：${key}`);
-      flags.set(key, args[++i]);
+      const parsed = splitLongFlag(args[i]);
+      if (!parsed) throw new Error(`参数无效或缺少值：${args[i]}`);
+      const key = parsed.flag;
+      if (key === "--json") {
+        if (parsed.hasInlineValue) throw new Error("--json 是布尔开关，不接受值。");
+        continue;
+      }
+      if (key === "--params-stdin" && !flags.has(key)) {
+        if (parsed.hasInlineValue) throw new Error("--params-stdin 是布尔开关，不接受值。");
+        flags.set(key, "on"); continue;
+      }
+      if (!["--device", "--params-file", "--file", "--output"].includes(key) || flags.has(key)) throw new Error(`参数无效或缺少值：${key}`);
+      const resolved = resolveLongFlagValue(args, i, parsed, { onError: fail, missingMessage: `参数无效或缺少值：${key}` });
+      flags.set(key, resolved.value);
+      i = resolved.nextIndex;
     }
     const allowed = phoneGroupFlags.camera[op];
     for (const key of flags.keys()) if (!allowed.includes(key)) throw new Error(`camera ${op} 不支持 ${key}`);

@@ -138,7 +138,11 @@ export function parseBrowserDoctorArgs(args: string[]) {
   for (let i = 0; i < args.length; i++) {
     const token = args[i], split = token.indexOf("=");
     const arg = split < 0 ? token : token.slice(0, split);
-    if (["doctor", "readiness", "wait-control", "--json"].includes(arg)) continue;
+    if (["doctor", "readiness", "wait-control"].includes(token)) continue;
+    if (arg === "--json") {
+      if (split >= 0) throw new NativeControlError("NATIVE_INVALID_REQUEST", "--json 是布尔开关，不接受值。");
+      continue;
+    }
     const field = ({ "--profile": "profileId", "--session": "sessionId", "--root": "root" } as const)[arg as "--profile"];
     const value = split < 0 ? args[++i] : token.slice(split + 1);
     if (!value || value.startsWith("--")) throw new NativeControlError("NATIVE_INVALID_REQUEST", `${arg} 需要参数。`);

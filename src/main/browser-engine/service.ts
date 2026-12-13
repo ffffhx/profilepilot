@@ -38,10 +38,12 @@ function isBearerAuthorized(authorization: string | undefined, expectedToken: st
   const expected = Buffer.from(expectedToken, "utf8");
   return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
-const alive = (pid: number) => {
-  try { process.kill(pid, 0); return true; }
-  catch (error) { const code = (error as NodeJS.ErrnoException)?.code; return code === "EPERM" || code === "EACCES"; }
-};
+export function isEngineProcessAlive(pid: number, kill: typeof process.kill = process.kill): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { kill(pid, 0); return true; }
+  catch (error) { return (error as NodeJS.ErrnoException)?.code !== "ESRCH"; }
+}
+const alive = (pid: number) => isEngineProcessAlive(pid);
 export const engineRoot = (env = process.env) => path.resolve(env.AGENT_BROWSER_SOCKET_DIR || path.join(resolveProfilePilotHomeDir(undefined, env), ".agent-browser"));
 function recordPath(root: string, session: string) { return path.join(root, `${session}.engine.json`); }
 async function readRecord(root: string, session: string): Promise<ServiceRecord | undefined> {
@@ -121,7 +123,8 @@ export async function serveEngine(root: string, session: string): Promise<void> 
     if (owner && alive(owner)) return;
     // Another starter may still be writing its PID. Only reclaim an empty lock
     // after its creation window has expired (e.g. a crash between open/write).
-    if (!owner && Date.now() - (await stat(lockPath)).mtimeMs < 30000) return;
+    const lockStat = await stat(lockPath).catch(() => null);
+    if (!owner && (!lockStat || Date.now() - lockStat.mtimeMs < 30000)) return;
     // Compare again before reclaiming an abandoned lock.
     if (Number(await readFile(lockPath, "utf8").catch(() => "0")) !== owner) return;
     await unlink(lockPath).catch(() => {});

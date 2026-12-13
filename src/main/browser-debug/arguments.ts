@@ -1,19 +1,21 @@
 import { readFileSync } from 'node:fs';
 import { invalid } from './records';
+import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
 
 export const debugMethods = ['debug','network','console','errors','trace','profiler'];
 /** Shared by the extension CLI and Gateway engine. JSON is useful for headers and categories. */
 export function parseDebugArgs(method:string,input:string[],initial:Record<string,any>={}):Record<string,any>{
   const args=[...input];let p={...initial};
-  const sources=['--params','--params-file','--params-stdin'].filter(f=>args.includes(f));
+  const paramsInline=takeLongFlag(args,'--params',{onError:invalid,missingMessage:'--params requires a value',allowLeadingDash:true});
+  const paramsFile=takeLongFlag(args,'--params-file',{onError:invalid,missingMessage:'--params-file requires a value'});
+  const paramsStdin=takeBooleanFlag(args,'--params-stdin',invalid);
+  const sources=[paramsInline!==undefined,paramsFile!==undefined,paramsStdin].filter(Boolean);
   if(sources.length>1)invalid('Use one params source');
   if(sources.length){
-    const flag=sources[0],at=args.indexOf(flag),value=flag==='--params-stdin'?undefined:args[at+1];
-    if(flag!=='--params-stdin'&&!value)invalid(`${flag} requires a value`);
-    const text=flag==='--params'?value!:readFileSync(flag==='--params-stdin'?0:value!,'utf8');
+    const text=paramsInline!==undefined?paramsInline:readFileSync(paramsStdin?0:paramsFile!,'utf8');
     let parsed;try{parsed=JSON.parse(text.replace(/^\uFEFF/,''));}catch{invalid('Invalid params JSON');}
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))invalid('params must be an object');
-    p={...p,...parsed};args.splice(at,flag==='--params-stdin'?1:2);
+    p={...p,...parsed};
   }
   const strings:Record<string,string>={'--filter':'filter','--type':'type','--method':'method','--status':'status','--level':'level','--body':'body','--content-type':'contentType','--content':'content','--output':'path','--id':'id'};
   const numbers:Record<string,string>={'--limit':'limit','--since':'since','--offset':'offset','--text-limit':'textLimit'};
@@ -21,11 +23,17 @@ export function parseDebugArgs(method:string,input:string[],initial:Record<strin
   const positionals:string[]=[];
   while(args.length){
     const arg=args.shift()!;
-    if(bools[arg])p[bools[arg]]=true;
-    else if(arg==='--no-body')p.body=false;
-    else if(strings[arg]||numbers[arg]){const value=args.shift();if(value===undefined)invalid(`${arg} requires a value`);p[strings[arg]||numbers[arg]]=numbers[arg]?Number(value):value;}
-    else if(arg.startsWith('--'))invalid(`Unknown debug option ${arg}`);
-    else positionals.push(arg);
+    const parsed=splitLongFlag(arg);
+    if(parsed){
+      const key=parsed.flag;
+      if(bools[key]){if(parsed.hasInlineValue)invalid(`${key} does not accept a value`);p[bools[key]]=true;}
+      else if(key==='--no-body'){if(parsed.hasInlineValue)invalid('--no-body does not accept a value');p.body=false;}
+      else if(strings[key]||numbers[key]){
+        const value=parsed.hasInlineValue?parsed.inlineValue:args.shift();
+        if(value===undefined||value==='')invalid(`${key} requires a value`);
+        p[strings[key]||numbers[key]]=numbers[key]?Number(value):value;
+      }else invalid(`Unknown debug option ${arg}`);
+    }else positionals.push(arg);
   }
   if(method==='network'){
     if(positionals.length)p.action=positionals.shift();

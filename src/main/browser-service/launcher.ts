@@ -31,16 +31,37 @@ function launchInfo(root: string): ServiceLaunchInfo {
 const starts = new Map<string, Promise<BrowserServiceConnection>>();
 export function ensureBrowserService(root = browserServiceRoot()): Promise<BrowserServiceConnection> {
   root = path.resolve(root);
-  const existing = starts.get(root); if (existing) return existing;
+  const key = normalizeRootForComparison(root);
+  const existing = starts.get(key); if (existing) return existing;
   const pending = ensure(root);
-  starts.set(root, pending);
-  void pending.finally(() => { if (starts.get(root) === pending) starts.delete(root); }).catch(() => {});
+  starts.set(key, pending);
+  void pending.finally(() => { if (starts.get(key) === pending) starts.delete(key); }).catch(() => {});
   return pending;
 }
+
+export function normalizeRootForComparison(target: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    const resolved = platform === process.platform ? canonicalRoot(target) : path.win32.normalize(target);
+    let normalized = path.win32.normalize(resolved);
+    if (!/^[a-zA-Z]:\\$/.test(normalized) && !/^\\\\[^\\]+\\[^\\]+\\?$/.test(normalized)) {
+      normalized = normalized.replace(/\\+$/, '');
+    }
+    return normalized.toLowerCase();
+  }
+  const resolved = platform === process.platform ? canonicalRoot(target) : path.posix.normalize(target);
+  let normalized = path.posix.normalize(resolved);
+  if (normalized.length > 1) normalized = normalized.replace(/\/+$/, '');
+  return normalized;
+}
+
+export function sameCanonicalRoot(left: string, right: string, platform: NodeJS.Platform = process.platform): boolean {
+  return normalizeRootForComparison(left, platform) === normalizeRootForComparison(right, platform);
+}
+
 function canonicalRoot(target: string): string {
   const resolved = path.resolve(target);
   try {
-    return realpathSync(resolved);
+    return realpathSync.native ? realpathSync.native(resolved) : realpathSync(resolved);
   } catch {
     return resolved;
   }
@@ -53,7 +74,7 @@ async function ensure(root: string): Promise<BrowserServiceConnection> {
     if (connection.service !== 'browser') throw new Error('旧版 App 仍持有扩展连接，请退出并重新启动更新后的 ProfilePilot。');
     if (connection.serviceVersion !== BROWSER_SERVICE_VERSION) throw new Error('浏览器服务版本不兼容，请结束浏览器会话后重启服务。');
     const { result } = await serviceRequest(connection, 'ping', [], 1500);
-    if (result.service !== 'browser' || result.version !== BROWSER_SERVICE_VERSION || result.pid !== connection.pid || canonicalRoot(result.root) !== canonicalRoot(root)) throw new Error('浏览器服务身份不匹配。');
+    if (result.service !== 'browser' || result.version !== BROWSER_SERVICE_VERSION || result.pid !== connection.pid || !sameCanonicalRoot(result.root, root)) throw new Error('浏览器服务身份不匹配。');
     const warning = buildDriftWarning(RUNNING_CONTROL_BUILD.buildId, result.build?.buildId, "browser");
     if (warning) process.stderr.write(warning);
     return connection;

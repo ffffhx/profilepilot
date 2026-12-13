@@ -7,6 +7,7 @@ import { cameraSampleCommandSchema } from "./camera-sample";
 import { readPhoneParams } from "./cli-input";
 import { phoneErrorResult, phoneExitCode, phoneResponseError } from "./errors";
 import { phoneGroupFlags } from "./cli-contract";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export async function runGameFollowCli(args: string[], request: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>,
   io: Pick<NodeJS.Process, "stdout" | "stderr">, input: Readable = process.stdin): Promise<number> {
@@ -14,11 +15,24 @@ export async function runGameFollowCli(args: string[], request: (command: Profil
   try {
     const [op, ...rest] = args;
     const values = new Map<string, string>();
-    for (let i = 0; i < rest.length; i += 2) {
-      if (rest[i] === "--params-stdin" && !values.has(rest[i])) { values.set(rest[i], "on"); i--; continue; }
-      if (!["--device", "--mode", "--backend", "--config", "--run-id", "--params-file", "--recover-transport", "--x", "--y", "--output", "--steps-file"].includes(rest[i]) || !rest[i + 1] || rest[i + 1].startsWith("--") || values.has(rest[i]))
+    const fail = (message: string): never => { throw new Error(message); };
+    for (let i = 0; i < rest.length; i++) {
+      const parsed = splitLongFlag(rest[i]);
+      if (!parsed) throw new Error("视觉跟随参数无效");
+      const key = parsed.flag;
+      if (key === "--json") {
+        if (parsed.hasInlineValue) throw new Error("--json 是布尔开关，不接受值。");
+        continue;
+      }
+      if (key === "--params-stdin" && !values.has(key)) {
+        if (parsed.hasInlineValue) throw new Error("--params-stdin 是布尔开关，不接受值。");
+        values.set(key, "on"); continue;
+      }
+      if (!["--device", "--mode", "--backend", "--config", "--run-id", "--params-file", "--recover-transport", "--x", "--y", "--output", "--steps-file"].includes(key) || values.has(key))
         throw new Error("视觉跟随参数无效");
-      values.set(rest[i], rest[i + 1]);
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "视觉跟随参数无效" });
+      values.set(key, resolved.value);
+      i = resolved.nextIndex;
     }
     const allowed = phoneGroupFlags.follow;
     if (!(op in allowed) || [...values.keys()].some(k => !allowed[op].includes(k))) throw new Error("未知视觉跟随命令或参数");

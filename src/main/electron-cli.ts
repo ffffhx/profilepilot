@@ -10,6 +10,7 @@ import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } f
 import { z } from 'zod';
 import { electronRouting } from './control-routing';
 import { controlRecovery } from '../shared/control-recovery';
+import { resolveLongFlagValue, splitLongFlag } from './cli-flag-parser';
 
 export const electronCommands: ControlCliCommands = {
   list: { summary: '列出已接入应用；--all 查询全部登记及实际状态', options: ['--json', '--all'], example: ['list', '--all'] },
@@ -76,9 +77,15 @@ function normalizeManagementInput(input: string[]): string[] {
   const leading: string[] = [];
   let i = 0;
   while (i < input.length && input[i].startsWith("--") && input[i] !== "--help") {
-    if (input[i] === "--json") { leading.push(input[i]); i++; continue; }
-    if (input[i] === "--session" && i + 1 < input.length && !input[i + 1].startsWith("-")) {
-      leading.push(input[i], input[++i]); i++; continue;
+    const arg = input[i];
+    const parsed = splitLongFlag(arg);
+    if (!parsed) break;
+    if (parsed.flag === "--json" && !parsed.hasInlineValue) { leading.push(arg); i++; continue; }
+    if (parsed.flag === "--session") {
+      if (parsed.hasInlineValue) { leading.push(arg); i++; continue; }
+      if (i + 1 < input.length && !input[i + 1].startsWith("-")) {
+        leading.push(arg, input[++i]); i++; continue;
+      }
     }
     break;
   }
@@ -87,6 +94,15 @@ function normalizeManagementInput(input: string[]): string[] {
     return [verb, ...input.slice(i + 1), ...leading];
   }
   return input;
+}
+
+function extractSessionArg(input: readonly string[]): string | undefined {
+  for (let i = 0; i < input.length; i++) {
+    const parsed = splitLongFlag(input[i]);
+    if (!parsed || parsed.flag !== '--session') continue;
+    return parsed.hasInlineValue ? parsed.inlineValue : input[i + 1];
+  }
+  return undefined;
 }
 
 export async function runElectronCli(
@@ -104,8 +120,7 @@ export async function runElectronCli(
     }
     if (!input.includes("--help") && !input.includes("-h") &&
       (["inspect", "doctor", "connect", "configure", "register", "logs"].includes(input[0]) || input[0] === "list" && input.includes("--all"))) {
-      const sessionIndex = input.indexOf('--session');
-      const session = sessionIndex >= 0 ? input[sessionIndex + 1] : undefined;
+      const session = extractSessionArg(input);
       const command = await parseManagementArgs(input, runtime.stdin || process.stdin);
       if (!runtime.request) throw new Error("本地应用管理入口不可用，请通过 ppilot electron 运行。");
       try {
@@ -179,48 +194,65 @@ async function parseManagementArgs(args: string[], stdin: Readable): Promise<Loc
   let grep: string | undefined;
   let json = false, all = false;
   let session: string | undefined;
+  const fail = (message: string): never => { throw new Error(message); };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i];
-    if (arg === "--json" && !json) { json = true; continue; }
-    if (arg === "--all" && method === "list" && !all) { all = true; continue; }
-    if (arg === '--session' && method === 'inspect' && !session) {
-      session = rest[++i];
-      if (!session || !/^[A-Za-z0-9._:-]{1,100}$/.test(session)) throw new Error('--session 需要有效的任务名称。');
+    const parsed = splitLongFlag(arg);
+    if (!parsed) {
+      if (arg.startsWith("--")) throw new Error(`本地应用管理不支持参数 ${arg}。`);
+      values.push(arg);
       continue;
     }
-    if (arg === "--tail" && method === "logs" && tailLines === undefined) {
-      const val = rest[++i];
-      if (!val || !/^\d+$/.test(val) || Number(val) < 1 || Number(val) > 5000) throw new Error("--tail 需要 1–5000 的整数。");
+    const key = parsed.flag;
+    if (key === "--json" && !json) {
+      if (parsed.hasInlineValue) throw new Error("--json 是布尔开关，不接受值。");
+      json = true; continue;
+    }
+    if (key === "--all" && method === "list" && !all) {
+      if (parsed.hasInlineValue) throw new Error("--all 是布尔开关，不接受值。");
+      all = true; continue;
+    }
+    if (key === '--session' && method === 'inspect' && !session) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: '--session 需要有效的任务名称。', allowLeadingDash: true });
+      session = resolved.value; i = resolved.nextIndex;
+      if (!/^[A-Za-z0-9._:-]{1,100}$/.test(session)) throw new Error('--session 需要有效的任务名称。');
+      continue;
+    }
+    if (key === "--tail" && method === "logs" && tailLines === undefined) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "--tail 需要 1–5000 的整数。", allowLeadingDash: true });
+      const val = resolved.value; i = resolved.nextIndex;
+      if (!/^\d+$/.test(val) || Number(val) < 1 || Number(val) > 5000) throw new Error("--tail 需要 1–5000 的整数。");
       tailLines = Number(val);
       continue;
     }
-    if (arg === "--grep" && method === "logs" && grep === undefined) {
-      grep = rest[++i];
-      if (!grep || grep.startsWith("--")) throw new Error("--grep 需要检索词。");
+    if (key === "--grep" && method === "logs" && grep === undefined) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "--grep 需要检索词。" });
+      grep = resolved.value; i = resolved.nextIndex;
       continue;
     }
-    if (arg === "--params" && ['configure', 'register'].includes(method) && paramsInline === undefined) {
-      paramsInline = rest[++i];
-      if (!paramsInline) throw new Error("--params 需要 UTF-8 JSON 字符串。");
+    if (key === "--params" && ['configure', 'register'].includes(method) && paramsInline === undefined) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "--params 需要 UTF-8 JSON 字符串。", allowLeadingDash: true });
+      paramsInline = resolved.value; i = resolved.nextIndex;
       continue;
     }
-    if (arg === "--params-file" && ['configure', 'register'].includes(method) && !paramsFile) {
-      paramsFile = rest[++i];
-      if (!paramsFile || paramsFile.startsWith("--")) throw new Error("--params-file 需要 UTF-8 JSON 文件路径。");
+    if (key === "--params-file" && ['configure', 'register'].includes(method) && !paramsFile) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "--params-file 需要 UTF-8 JSON 文件路径。" });
+      paramsFile = resolved.value; i = resolved.nextIndex;
       continue;
     }
-    if (arg === "--params-stdin" && ['configure', 'register'].includes(method) && !paramsStdin) {
+    if (key === "--params-stdin" && ['configure', 'register'].includes(method) && !paramsStdin) {
+      if (parsed.hasInlineValue) throw new Error("--params-stdin 是布尔开关，不接受值。");
       paramsStdin = true;
       continue;
     }
-    if (arg === "--confirmation-token" && method === "connect" && !confirmationToken) {
-      confirmationToken = rest[++i];
-      if (!confirmationToken || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(confirmationToken))
+    if (key === "--confirmation-token" && method === "connect" && !confirmationToken) {
+      const resolved = resolveLongFlagValue(rest, i, parsed, { onError: fail, missingMessage: "--confirmation-token 需要 connect 返回的有效确认令牌。", allowLeadingDash: true });
+      confirmationToken = resolved.value; i = resolved.nextIndex;
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(confirmationToken))
         throw new Error("--confirmation-token 需要 connect 返回的有效确认令牌。");
       continue;
     }
-    if (arg.startsWith("--")) throw new Error(`本地应用管理不支持参数 ${arg}。`);
-    values.push(arg);
+    throw new Error(`本地应用管理不支持参数 ${arg}。`);
   }
   if (method === "list" && all && !values.length) return { action: "local-app", method: "list" };
   if (method === "logs" && values.length === 1 && values[0].trim()) {

@@ -33,6 +33,24 @@ private final class AtomicCancelFlag: @unchecked Sendable {
     }
 }
 
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ initial: Value) {
+        self.value = initial
+    }
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 private struct AutomationFault: Error {
     let code: String
     let cause: String?
@@ -349,7 +367,10 @@ private final class MacDesktopDriver {
         var list: [[String: Any]] = []
         var gaps = Set<String>()
 
-        let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
+        RunLoop.current.run(mode: .default, before: Date())
+        let frontmostPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            ?? axFocusedApplicationPid()
+            ?? -1
         let runningByPid: [pid_t: NSRunningApplication] = Dictionary(
             uniqueKeysWithValues: NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }
         )
@@ -487,6 +508,28 @@ private final class MacDesktopDriver {
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, attr as CFString, &settable) == .success else { return false }
         return settable.boolValue
+    }
+
+    private func axBoolOptional(_ element: AXUIElement, _ attr: String) -> Bool? {
+        guard let raw = axAttribute(element, attr) else { return nil }
+        if let val = raw as? Bool { return val }
+        if let num = raw as? NSNumber { return num.boolValue }
+        return nil
+    }
+
+    private func axExpandedState(_ element: AXUIElement, role: String? = nil) -> Bool? {
+        if let disclosing = axBoolOptional(element, "AXDisclosing") {
+            return disclosing
+        }
+        if let expanded = axBoolOptional(element, kAXExpandedAttribute as String) {
+            return expanded
+        }
+        let effectiveRole = role ?? axString(element, kAXRoleAttribute as String)
+        if effectiveRole == "AXDisclosureTriangle", let rawVal = axAttribute(element, kAXValueAttribute as String) {
+            if let b = rawVal as? Bool { return b }
+            if let num = rawVal as? NSNumber { return num.intValue != 0 }
+        }
+        return nil
     }
 
     private func resolveAXWindow(for target: TargetWindow) -> AXUIElement? {
@@ -640,7 +683,9 @@ private final class MacDesktopDriver {
                 if rawRole == "AXRow" || rawRole == "AXMenuItem" || rawRole == "AXRadioButton" || isAttributeSettable(axEl, kAXSelectedAttribute as String) {
                     supportedActions.append("select")
                 }
-                if rawRole == "AXDisclosureTriangle" || isAttributeSettable(axEl, "AXDisclosing") {
+                let expandedVal = axExpandedState(axEl, role: rawRole)
+                let canSetExpand = isAttributeSettable(axEl, "AXDisclosing") || isAttributeSettable(axEl, kAXExpandedAttribute as String)
+                if canSetExpand || (rawRole == "AXDisclosureTriangle" && expandedVal != nil && rawActions.contains(kAXPressAction as String)) {
                     supportedActions.append("expand")
                     supportedActions.append("collapse")
                 }
@@ -707,8 +752,8 @@ private final class MacDesktopDriver {
                         "toggle": toggleState,
                         "selectionStatus": (selectedVal is Bool) ? "readable" : "unsupported",
                         "selected": selectedVal,
-                        "expandCollapseStatus": "unsupported",
-                        "expanded": NSNull()
+                        "expandCollapseStatus": expandedVal != nil ? "readable" : "unsupported",
+                        "expanded": expandedVal ?? NSNull()
                     ]
 
                     let fp = ProtocolJson.sha256Hex("\(target.pid):\(normalizedRole):\(rawName.prefix(512)):\(automationId.prefix(256)):\(enabled):\(password ? "" : valueStr)")
@@ -785,28 +830,77 @@ private final class MacDesktopDriver {
 
     // MARK: - Single-Window Capture (ScreenCaptureKit on macOS 14+ / CGWindowListCreateImage fallback)
 
-    private func captureViaScreenCaptureKit(windowId: CGWindowID) -> CGImage? {
+    private func backingScaleFactor(for windowBounds: CGRect) -> CGFloat {
+        let screenNumberKey = NSDeviceDescriptionKey("NSScreenNumber")
+        var bestScreen: NSScreen?
+        var bestArea: CGFloat = 0
+        var nearestScreen: NSScreen?
+        var nearestDistSq = CGFloat.greatestFiniteMagnitude
+        let winCenter = CGPoint(x: windowBounds.midX, y: windowBounds.midY)
+
+        for screen in NSScreen.screens {
+            guard let num = screen.deviceDescription[screenNumberKey] as? NSNumber else { continue }
+            let displayID = CGDirectDisplayID(num.uint32Value)
+            let displayBounds = CGDisplayBounds(displayID)
+            let overlap = windowBounds.intersection(displayBounds)
+            if !overlap.isNull && !overlap.isEmpty {
+                let area = overlap.width * overlap.height
+                if area > bestArea {
+                    bestArea = area
+                    bestScreen = screen
+                }
+            } else {
+                let dx = displayBounds.midX - winCenter.x
+                let dy = displayBounds.midY - winCenter.y
+                let distSq = dx * dx + dy * dy
+                if distSq < nearestDistSq {
+                    nearestDistSq = distSq
+                    nearestScreen = screen
+                }
+            }
+        }
+        if let chosen = bestScreen ?? nearestScreen {
+            return max(1.0, chosen.backingScaleFactor)
+        }
+        var displayID: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithRect(windowBounds, 1, &displayID, &count) == .success, count > 0,
+           let mode = CGDisplayCopyDisplayMode(displayID), mode.width > 0 {
+            return max(1.0, CGFloat(mode.pixelWidth) / CGFloat(mode.width))
+        }
+        return 1.0
+    }
+
+    private func captureViaScreenCaptureKit(windowId: CGWindowID, windowBounds: CGRect) -> CGImage? {
         #if canImport(ScreenCaptureKit)
         if #available(macOS 14.0, *) {
             let semaphore = DispatchSemaphore(value: 0)
-            var captured: CGImage?
-            Task {
+            let resultBox = LockedBox<CGImage?>(nil)
+            let scale = backingScaleFactor(for: windowBounds)
+            let task = Task {
                 defer { semaphore.signal() }
-                guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                guard !Task.isCancelled,
+                      let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false),
+                      !Task.isCancelled,
                       let scWin = content.windows.first(where: { $0.windowID == windowId }) else {
                     return
                 }
                 let filter = SCContentFilter(desktopIndependentWindow: scWin)
                 let config = SCStreamConfiguration()
-                let scale = NSScreen.main?.backingScaleFactor ?? 2.0
                 config.width = max(1, Int((scWin.frame.width * scale).rounded()))
                 config.height = max(1, Int((scWin.frame.height * scale).rounded()))
                 config.showsCursor = false
                 config.ignoreShadowsSingleWindow = true
-                captured = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                if let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+                   !Task.isCancelled {
+                    resultBox.set(image)
+                }
             }
-            _ = semaphore.wait(timeout: .now() + .milliseconds(4500))
-            return captured
+            if semaphore.wait(timeout: .now() + .milliseconds(4500)) == .timedOut {
+                task.cancel()
+                return nil
+            }
+            return resultBox.get()
         }
         #endif
         return nil
@@ -817,7 +911,7 @@ private final class MacDesktopDriver {
             throw AutomationFault("DESKTOP_WINDOW_CHANGED")
         }
         var sourceName = "screencapturekit"
-        var rawImage = captureViaScreenCaptureKit(windowId: target.windowNumber)
+        var rawImage = captureViaScreenCaptureKit(windowId: target.windowNumber, windowBounds: beforeBounds)
         if rawImage == nil {
             sourceName = "cgwindowlist"
             if let fn = cgWindowListCreateImageFn {
@@ -924,7 +1018,39 @@ private final class MacDesktopDriver {
         }
     }
 
+    private func pumpRunLoop(for interval: TimeInterval) {
+        let deadline = Date(timeIntervalSinceNow: interval)
+        RunLoop.current.run(mode: .default, before: deadline)
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining > 0.001 {
+            Thread.sleep(forTimeInterval: remaining)
+        }
+    }
+
+    private func axFocusedApplicationPid() -> pid_t? {
+        let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.2)
+        guard let focused = axAttribute(systemWide, kAXFocusedApplicationAttribute as String),
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        var pid: pid_t = 0
+        return AXUIElementGetPid(focused as! AXUIElement, &pid) == .success && pid > 0 ? pid : nil
+    }
+
+    private func isProcessFrontmost(_ pid: pid_t) -> Bool {
+        RunLoop.current.run(mode: .default, before: Date())
+        if let focusedPid = axFocusedApplicationPid() {
+            return focusedPid == pid
+        }
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            return true
+        }
+        return NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+
     private func activateWindow(_ target: TargetWindow) throws {
+        RunLoop.current.run(mode: .default, before: Date())
         if let app = NSRunningApplication(processIdentifier: target.pid) {
             if !app.isActive {
                 _ = app.activate(options: [.activateIgnoringOtherApps])
@@ -934,12 +1060,12 @@ private final class MacDesktopDriver {
             _ = AXUIElementPerformAction(axWin, kAXRaiseAction as CFString)
         }
         let start = DispatchTime.now().uptimeNanoseconds
-        while (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 < 350 {
+        while (DispatchTime.now().uptimeNanoseconds - start) / 1_000_000 < 500 {
             try checkControl()
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid { return }
-            Thread.sleep(forTimeInterval: 0.01)
+            if isProcessFrontmost(target.pid) { return }
+            pumpRunLoop(for: 0.01)
         }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid {
+        if !isProcessFrontmost(target.pid) {
             throw AutomationFault("DESKTOP_FOCUS_REQUIRED", cause: "FOREGROUND_NOT_CONFIRMED")
         }
     }
@@ -1108,8 +1234,16 @@ private final class MacDesktopDriver {
                 let wantOpen = (kind == "expand")
                 if isAttributeSettable(ax, "AXDisclosing") {
                     try ProtocolJson.require(AXUIElementSetAttributeValue(ax, "AXDisclosing" as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse) == .success, "DESKTOP_ACTION_FAILED")
+                } else if isAttributeSettable(ax, kAXExpandedAttribute as String) {
+                    try ProtocolJson.require(AXUIElementSetAttributeValue(ax, kAXExpandedAttribute as CFString, wantOpen ? kCFBooleanTrue : kCFBooleanFalse) == .success, "DESKTOP_ACTION_FAILED")
                 } else {
-                    try ProtocolJson.require(AXUIElementPerformAction(ax, kAXPressAction as CFString) == .success, "DESKTOP_ACTION_FAILED")
+                    guard let currentlyOpen = axExpandedState(ax) else {
+                        throw AutomationFault("DESKTOP_ACTION_UNSUPPORTED")
+                    }
+                    if currentlyOpen != wantOpen {
+                        try ProtocolJson.require(axActions(ax).contains(kAXPressAction as String), "DESKTOP_ACTION_UNSUPPORTED")
+                        try ProtocolJson.require(AXUIElementPerformAction(ax, kAXPressAction as CFString) == .success, "DESKTOP_ACTION_FAILED")
+                    }
                 }
             case "scroll":
                 let h = try ProtocolJson.number(params, "horizontal", fallback: 2)

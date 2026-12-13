@@ -2,6 +2,7 @@ import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } fr
 import type { DefaultPhoneStatus } from "../../shared/default-targets";
 import { phoneCommandHelp, phoneGroupFlags } from "./cli-contract";
 import { phoneErrorResult, phoneExitCode, phoneFailure, phoneResponseError } from "./errors";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export const phoneSmsHelp = `ppilot phone sms list [--device <设备ID|mac-messages|default>] [--limit <1-100>] [--since <时间戳|ISO时间|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
 ppilot phone sms wait [--device <设备ID|mac-messages|default>] [--timeout <毫秒|如30s/2m>] [--since <时间戳|ISO时间|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
@@ -88,14 +89,19 @@ export async function runPhoneSmsCli(
     const allowed = phoneGroupFlags.sms[method];
     const flags = new Map<string, string>();
     let compactJson = false;
+    const fail = (message: string): never => { throw phoneFailure("PHONE_INVALID_REQUEST", message); };
     for (let i = 1; i < args.length; i++) {
       const token = args[i];
-      if (token === "--json") { compactJson = true; continue; }
-      const eq = token.startsWith("--") ? token.indexOf("=") : -1;
-      const key = eq > 0 ? token.slice(0, eq) : token;
-      const inlineValue = eq > 0 ? token.slice(eq + 1) : undefined;
+      const parsed = splitLongFlag(token);
+      if (!parsed) throw phoneFailure("PHONE_INVALID_REQUEST", `参数无效或重复：${token}`);
+      const key = parsed.flag;
+      if (key === "--json") {
+        if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", "--json 不接受参数值。");
+        compactJson = true;
+        continue;
+      }
       if (key === "--code-only") {
-        if (inlineValue !== undefined) throw phoneFailure("PHONE_INVALID_REQUEST", "--code-only 不接受参数值。");
+        if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", "--code-only 不接受参数值。");
         if (flags.has(key)) throw phoneFailure("PHONE_INVALID_REQUEST", `参数重复：${key}`);
         flags.set(key, "on");
         continue;
@@ -103,11 +109,13 @@ export async function runPhoneSmsCli(
       if (!allowed.includes(key) || flags.has(key)) {
         throw phoneFailure("PHONE_INVALID_REQUEST", `参数无效或重复：${key}`);
       }
-      const value = inlineValue !== undefined ? inlineValue : args[++i];
-      if (value === undefined || (inlineValue === undefined && value.startsWith("--"))) {
-        throw phoneFailure("PHONE_INVALID_REQUEST", `参数缺少值：${key}`);
-      }
-      flags.set(key, value);
+      const resolved = resolveLongFlagValue(args, i, parsed, {
+        allowEmpty: false,
+        onError: fail,
+        missingMessage: `参数缺少值：${key}`
+      });
+      flags.set(key, resolved.value);
+      i = resolved.nextIndex;
     }
 
     let device = flags.get("--device");

@@ -7,6 +7,7 @@ import { RemoteControlConnection, RemoteSessionStore, remoteError, type RemoteSe
 import { observeAfterAction } from './action-feedback';
 import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } from './control-cli-contract';
 import { controlRecovery } from '../shared/control-recovery';
+import { resolveLongFlagValue, splitLongFlag } from './cli-flag-parser';
 
 export const remoteCommands: ControlCliCommands = {
   devices: { summary: '只读列出可发现及已配对的远程电脑', options: ['--json'], example: ['devices'] },
@@ -61,15 +62,22 @@ export function parseRemoteCliArgs(args: string[]): RemoteCommand {
   const words: string[] = [], options = new Map<string, string | true>();
   const booleans = new Set(["json", "new-tab", "yes", "params-stdin", "no-observe"]);
   const known = new Set([...booleans, "session", "browser", "profile", "window", "tab", "url", "name", "hide-automation", "lease-seconds", "params", "params-file", "request-id", "output"]);
+  const bad = (message: string): never => { throw remoteError("REMOTE_INVALID_ARGUMENTS", message); };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (!arg.startsWith("--")) { words.push(arg); continue; }
-    const key = arg.slice(2);
-    if (!known.has(key) || options.has(key)) throw remoteError("REMOTE_INVALID_ARGUMENTS", `未知或重复参数：${arg}`);
-    if (booleans.has(key)) options.set(key, true);
-    else { const value = args[++i]; if (!value || value.startsWith("--")) throw remoteError("REMOTE_INVALID_ARGUMENTS", `${arg} 需要值。`); options.set(key, value); }
+    const parsedFlag = splitLongFlag(arg);
+    if (!parsedFlag) { words.push(arg); continue; }
+    const key = parsedFlag.flag.slice(2);
+    if (!known.has(key) || options.has(key)) bad(`未知或重复参数：${arg}`);
+    if (booleans.has(key)) {
+      if (parsedFlag.hasInlineValue) bad(`${parsedFlag.flag} 是布尔开关，不接受值。`);
+      options.set(key, true);
+    } else {
+      const resolved = resolveLongFlagValue(args, i, parsedFlag, { onError: bad, missingMessage: `${parsedFlag.flag} 需要值。` });
+      options.set(key, resolved.value);
+      i = resolved.nextIndex;
+    }
   }
-  const bad = (message: string): never => { throw remoteError("REMOTE_INVALID_ARGUMENTS", message); };
   const get = (key: string) => options.get(key) as string | undefined;
   const requireOption = (key: string) => get(key) || bad(`需要 --${key}。`);
   const parsed: RemoteCommand = { kind: "execute", json: options.has("json"), params: {} };

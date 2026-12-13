@@ -4,6 +4,7 @@ import type { Readable } from "node:stream";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "../profilepilot-management-protocol";
 import { readPhoneParams } from "./cli-input";
 import { phoneFailure, phoneResponseError } from "./errors";
+import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 const operations: Record<string, string[]> = { status: [], configure: ["--params-file", "--params-stdin"], pair: ["--output"], forget: ["--device"], "install-status": ["--device", "--job"] };
 export async function runInternetPhoneCli(args: string[], request: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>,
@@ -11,13 +12,23 @@ export async function runInternetPhoneCli(args: string[], request: (command: Pro
   const op = args[0], allowed = operations[op];
   if (!allowed) throw phoneFailure("PHONE_INVALID_REQUEST", "使用 phone internet status、configure、pair、forget 或 install-status。");
   const flags = new Map<string, string>();
+  const fail = (message: string): never => { throw phoneFailure("PHONE_INVALID_REQUEST", message); };
   for (let i = 1; i < args.length; i++) {
-    const flag = args[i];
-    if (flag === "--json") continue;
+    const parsed = splitLongFlag(args[i]);
+    if (!parsed) throw phoneFailure("PHONE_INVALID_REQUEST", `无效的外网控制参数：${args[i]}`);
+    const flag = parsed.flag;
+    if (flag === "--json") {
+      if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", "--json 不接受参数值。");
+      continue;
+    }
     if (!allowed.includes(flag) || flags.has(flag)) throw phoneFailure("PHONE_INVALID_REQUEST", `无效的外网控制参数：${flag}`);
-    if (flag === "--params-stdin") { flags.set(flag, "on"); continue; }
-    if (!args[i + 1] || args[i + 1].startsWith("--")) throw phoneFailure("PHONE_INVALID_REQUEST", `缺少参数值：${flag}`);
-    flags.set(flag, args[++i]);
+    if (flag === "--params-stdin") {
+      if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", "--params-stdin 不接受参数值。");
+      flags.set(flag, "on"); continue;
+    }
+    const resolved = resolveLongFlagValue(args, i, parsed, { onError: fail, missingMessage: `缺少参数值：${flag}` });
+    flags.set(flag, resolved.value);
+    i = resolved.nextIndex;
   }
   const params = op === "configure" ? await readPhoneParams(flags, 8192, input)
     : op === "forget" ? { id: flags.get("--device") } : op === "install-status" ? { id: flags.get("--device"), jobId: flags.get("--job") } : {};

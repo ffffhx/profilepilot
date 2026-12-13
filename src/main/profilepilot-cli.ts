@@ -50,6 +50,7 @@ import {
   SANDBOX_SOCKET_EPERM_NEXT_STEP
 } from "./native-control/errors";
 import { controlRecovery } from "../shared/control-recovery";
+import { resolveLongFlagValue, splitLongFlag } from "./cli-flag-parser";
 
 export const PROFILEPILOT_CLI_VERSION = packageMetadata.version;
 const REQUEST_TIMEOUT_MS = PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS;
@@ -255,17 +256,22 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
   if (args[0] === "doctor") {
     const extra = args.slice(1).filter((arg) => arg !== "--json");
     const parsed: ParsedDoctorCliCommand = { local: "doctor", json };
-    for (let i = 0; i < extra.length; i += 2) {
-      const value = extra[i + 1];
-      if (!value || value.startsWith("--")) throw new Error(`${extra[i]} 需要目标参数。`);
-      if (extra[i] === "--profile" && !parsed.profileId) parsed.profileId = value;
-      else if (extra[i] === "--device" && !parsed.deviceId) parsed.deviceId = value;
-      else if (extra[i] === '--electron' && !parsed.electronId) parsed.electronId = value;
-      else if (extra[i] === '--window' && !parsed.windowId && /^[a-f0-9]{32}$/.test(value)) parsed.windowId = value;
-      else if (extra[i] === '--gpui' && !parsed.gpuiTarget) parsed.gpuiTarget = value;
-      else if (extra[i] === '--session' && !parsed.sessionId && /^[A-Za-z0-9._:-]{1,100}$/.test(value)) parsed.sessionId = value;
-      else if (extra[i] === '--route' && !parsed.route && ['browser', 'phone', 'electron', 'desktop', 'gpui'].includes(value)) parsed.route = value as ControlDoctorTarget['route'];
-      else throw new Error(`doctor 不支持参数：${extra[i]}`);
+    const fail = (message: string): never => { throw new Error(message); };
+    for (let i = 0; i < extra.length; i++) {
+      const flagToken = splitLongFlag(extra[i]);
+      if (!flagToken) throw new Error(`doctor 不支持参数：${extra[i]}`);
+      const key = flagToken.flag;
+      const resolved = resolveLongFlagValue(extra, i, flagToken, { onError: fail, missingMessage: `${key} 需要目标参数。` });
+      const value = resolved.value;
+      i = resolved.nextIndex;
+      if (key === "--profile" && !parsed.profileId) parsed.profileId = value;
+      else if (key === "--device" && !parsed.deviceId) parsed.deviceId = value;
+      else if (key === '--electron' && !parsed.electronId) parsed.electronId = value;
+      else if (key === '--window' && !parsed.windowId && /^[a-f0-9]{32}$/.test(value)) parsed.windowId = value;
+      else if (key === '--gpui' && !parsed.gpuiTarget) parsed.gpuiTarget = value;
+      else if (key === '--session' && !parsed.sessionId && /^[A-Za-z0-9._:-]{1,100}$/.test(value)) parsed.sessionId = value;
+      else if (key === '--route' && !parsed.route && ['browser', 'phone', 'electron', 'desktop', 'gpui'].includes(value)) parsed.route = value as ControlDoctorTarget['route'];
+      else throw new Error(`doctor 不支持参数：${key}`);
     }
     const targets = [parsed.profileId && 'browser', parsed.deviceId && 'phone', parsed.electronId && 'electron', parsed.windowId && 'desktop', parsed.gpuiTarget && 'gpui'].filter(Boolean);
     if (targets.length > 1 || parsed.route && targets.length && targets[0] !== parsed.route) throw new Error('doctor 一次选择一个目标；--route 必须与 --profile/--device/--electron/--window/--gpui 一致。');
@@ -362,24 +368,36 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     return { json, command };
   }
   if (verb === "configure") {
-    if (positionals.length !== 5 || positionals[3] !== "--hide-automation" || !["on", "off"].includes(positionals[4])) {
+    let hideValue: string | undefined;
+    if (positionals.length === 5 && positionals[3] === "--hide-automation") {
+      hideValue = positionals[4];
+    } else if (positionals.length === 4 && positionals[3].startsWith("--hide-automation=")) {
+      hideValue = positionals[3].slice("--hide-automation=".length);
+    }
+    if (!hideValue || !["on", "off"].includes(hideValue)) {
       throw new Error("configure 需要 <名称|ID> --hide-automation <on|off>；保存后下次启动生效。");
     }
     return { json, command: {
       action: "profile.configure",
       selector: requiredValue(positionals[2], "configure 需要 Profile 名称或 ID"),
-      hideAutomation: positionals[4] === "on"
+      hideAutomation: hideValue === "on"
     } };
   }
   if (verb === "create") {
     const rest = positionals.slice(2);
     let name: string | undefined;
     let browserKind: import("../shared/types").BrowserKind | undefined;
+    const fail = (message: string): never => { throw new Error(message); };
     for (let i = 0; i < rest.length; i++) {
-      if (rest[i] === "--name") {
-        name = rest[++i];
-      } else if (rest[i] === "--browser") {
-        const candidate = rest[++i];
+      const parsedFlag = splitLongFlag(rest[i]);
+      if (parsedFlag?.flag === "--name") {
+        const resolved = resolveLongFlagValue(rest, i, parsedFlag, { onError: fail, missingMessage: "create 需要名称" });
+        name = resolved.value;
+        i = resolved.nextIndex;
+      } else if (parsedFlag?.flag === "--browser") {
+        const resolved = resolveLongFlagValue(rest, i, parsedFlag, { onError: fail, missingMessage: "--browser 只支持 chrome、edge、brave 或 chromium。" });
+        const candidate = resolved.value;
+        i = resolved.nextIndex;
         if (!["chrome", "edge", "brave", "chromium"].includes(String(candidate))) {
           throw new Error("--browser 只支持 chrome、edge、brave 或 chromium。");
         }

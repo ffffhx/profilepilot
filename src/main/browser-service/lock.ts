@@ -22,16 +22,29 @@ export function acquireBrowserServiceLock(root: string): (() => void) | undefine
       // A separate exclusive recovery marker serializes stale-file removal.
       const recovery = `${file}.recovery`;
       try { writeFileSync(recovery, owner, { flag: 'wx', mode: 0o600 }); }
-      catch {
+      catch (recoveryError) {
+        if ((recoveryError as NodeJS.ErrnoException).code !== 'EEXIST') return;
         // A process may die during the few synchronous recovery operations.
         // Never remove a marker whose owner is alive or whose write is recent.
-        try { const previous = JSON.parse(readFileSync(recovery, 'utf8')); if (Number.isSafeInteger(previous.pid) && previous.pid > 0 && !processAlive(previous.pid)) { rmSync(recovery); continue; } } catch {}
+        let staleRecovery = false;
+        try {
+          const previous = JSON.parse(readFileSync(recovery, 'utf8'));
+          staleRecovery = Number.isSafeInteger(previous.pid) && previous.pid > 0 && !processAlive(previous.pid);
+        } catch {
+          try { staleRecovery = Date.now() - statSync(recovery).mtimeMs > 30000; } catch { /* Another starter changed it. */ }
+        }
+        if (staleRecovery) {
+          try { rmSync(recovery, { force: true }); } catch {}
+          continue;
+        }
         return;
       }
       try {
         let previous;
         try { previous = JSON.parse(readFileSync(file, 'utf8')); }
-        catch { if (Date.now() - statSync(file).mtimeMs <= 30000) return; }
+        catch {
+          try { if (Date.now() - statSync(file).mtimeMs <= 30000) return; } catch { return; }
+        }
         if (previous && (!Number.isSafeInteger(previous.pid) || previous.pid <= 0 || processAlive(previous.pid))) return;
         const retired = `${file}.${randomUUID()}.stale`;
         renameSync(file, retired); rmSync(retired);

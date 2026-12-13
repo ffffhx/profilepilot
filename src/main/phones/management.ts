@@ -54,6 +54,28 @@ async function executeValidatedPhoneCommand(command: PhoneManagementCommand, ser
   }
   if (command.method === "iphone-devmode-reveal") return service.iphones.tools.revealDeveloperMode(z.object({ udid: z.string() }).strict().parse(command.params).udid);
   if (command.method === "iphone-forget") return service.iphones.forget(z.object({ id: z.string() }).strict().parse(command.params).id);
+  if (command.method === "sms-list") {
+    const p = z.object({
+      device: z.string().min(1).max(200).optional(),
+      limit: z.number().int().min(1).max(100).optional(),
+      since: z.number().int().nonnegative().optional(),
+      sender: z.string().min(1).max(256).optional(),
+      query: z.string().min(1).max(256).optional(),
+      codeOnly: z.boolean().optional()
+    }).strict().parse(command.params || {});
+    return service.listSms(p);
+  }
+  if (command.method === "sms-wait") {
+    const p = z.object({
+      device: z.string().min(1).max(200).optional(),
+      timeoutMs: z.number().int().min(100).max(115_000).optional(),
+      since: z.number().int().nonnegative().optional(),
+      sender: z.string().min(1).max(256).optional(),
+      query: z.string().min(1).max(256).optional(),
+      codeOnly: z.boolean().optional()
+    }).strict().parse(command.params || {});
+    return service.waitSms(p);
+  }
   if (command.method === "readiness") {
     const p = z.object({ id: z.string().min(1), backend: z.enum(["app", "basic"]).default("app") }).strict().parse(command.params);
     return service.readiness(p.id, p.backend);

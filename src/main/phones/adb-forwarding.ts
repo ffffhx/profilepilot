@@ -1,8 +1,7 @@
 import type { AdbRunner } from "./adb";
 import type { AdbProcess, AdbProcessOptions } from "./adb-process";
-import fs from "node:fs";
-import path from "node:path";
 import { z } from "zod";
+import { readJsonFileSafe, writeJsonFileAtomic } from "./json-store";
 
 type Mapping = { lease: string; id: string; generation: number; kind: "forward" | "reverse"; local: string; remote: string };
 /** Forwarding outlives an adb client. Keep task ownership separately, and never
@@ -11,18 +10,19 @@ export class AdbForwarding {
   private mappings = new Map<string, Mapping>();
   private cleaning = new Map<string, Promise<void>>();
   constructor(private adb: AdbRunner, private journal?: string) {
-    if (journal && fs.existsSync(journal)) {
-      const entries = z.array(z.object({ lease: z.string().uuid(), id: z.string().regex(/^[a-zA-Z0-9_.:[\]-]{1,200}$/), generation: z.number().int().nonnegative(),
-        kind: z.enum(["forward", "reverse"]), local: z.string().min(1).max(4096), remote: z.string().min(1).max(4096) }).strict()).max(4096).parse(JSON.parse(fs.readFileSync(journal, "utf8")));
+    if (journal) {
+      const entries = readJsonFileSafe(
+        journal,
+        raw => z.array(z.object({ lease: z.string().uuid(), id: z.string().regex(/^[a-zA-Z0-9_.:[\]-]{1,200}$/), generation: z.number().int().nonnegative(),
+          kind: z.enum(["forward", "reverse"]), local: z.string().min(1).max(4096), remote: z.string().min(1).max(4096) }).strict()).max(4096).parse(raw),
+        []
+      );
       for (const mapping of entries) this.mappings.set(this.key(mapping), mapping);
     }
   }
   private persist() {
     if (!this.journal) return;
-    fs.mkdirSync(path.dirname(this.journal), { recursive: true });
-    const temporary = this.journal + ".tmp";
-    fs.writeFileSync(temporary, JSON.stringify([...this.mappings.values()]), { mode: 0o600 });
-    fs.renameSync(temporary, this.journal);
+    writeJsonFileAtomic(this.journal, [...this.mappings.values()], { mode: 0o600 });
   }
   owners() { return [...new Map([...this.mappings.values()].map(m => [m.lease, { lease: m.lease, generation: m.generation }])).values()]; }
   private key(m: Pick<Mapping, "id" | "kind" | "local">) { return `${m.id}\0${m.kind}\0${m.local}`; }

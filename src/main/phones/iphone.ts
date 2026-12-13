@@ -1,6 +1,4 @@
-import fs from "node:fs";
 import path from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PhoneDevice, PhoneActionInput, PhoneActionResult, PhoneSelector, PhoneSessionState } from "../../shared/phones";
@@ -13,11 +11,26 @@ import { IphoneUsb, iphoneBundleId, iphoneUsbInput } from "./iphone-usb";
 import type { IphoneUsbStatus } from "../../shared/iphones";
 import { IphoneSigning } from "./iphone-signing";
 import { observeAfterAction } from '../action-feedback';
+import { readJsonFileSafe, writeJsonFileAtomic } from "./json-store";
 
 const savedSchema = iphoneAddSchema.extend({ id: z.string().uuid(), fingerprint: z.string().uuid().optional(), udid: iphoneUdid.optional(), bundleId: iphoneBundleId.optional() });
 type Saved = z.infer<typeof savedSchema>;
 type Frame = { width: number; height: number; pointsWidth: number; pointsHeight: number; at: number };
-type Entry = { saved: Saved; device: PhoneDevice; remoteSession?: string; requests: Set<string>; pending?: AbortController; probing?: Promise<PhoneDevice>; frame?: Frame; refOffset?: number; observation?: { offset: number; app?: string; elements: IphoneCompactElement[] }; disconnected?: boolean; stopping?: boolean };
+type TruncatedFields = { name?: boolean; label?: boolean };
+type Entry = {
+  saved: Saved;
+  device: PhoneDevice;
+  remoteSession?: string;
+  requests: Set<string>;
+  pending?: AbortController;
+  probing?: Promise<PhoneDevice>;
+  deviceInfoVerified?: { endpoint: string; fingerprint: string; at: number };
+  frame?: Frame;
+  refOffset?: number;
+  observation?: { offset: number; app?: string; elements: IphoneCompactElement[]; truncated: Record<string, TruncatedFields> };
+  disconnected?: boolean;
+  stopping?: boolean;
+};
 const active = (entry: Entry) => !!entry.device.state && !["idle", "stopped", "disconnected"].includes(entry.device.state.phase);
 const sizeSchema = z.object({ width: z.number().positive().max(20000), height: z.number().positive().max(20000) });
 const actionSchema = z.object({ id: z.string(), sessionId: z.string().min(1), generation: z.number().int().nonnegative(), requestId: z.string().uuid(), action: phoneActionSchema, observeAfter: z.boolean().optional() }).strict();
@@ -62,17 +75,51 @@ function normalizeRect(raw: unknown): IphoneCompactRect | undefined {
   return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) };
 }
 
+const COMPACT_TEXT_LIMIT = 500;
+const RECT_TOLERANCE_PT = 4;
+
+function truncateCompactText(raw: string, max = COMPACT_TEXT_LIMIT): { value: string; truncated: boolean } {
+  if (raw.length <= max) return { value: raw, truncated: false };
+  let end = max;
+  const last = raw.charCodeAt(end - 1);
+  // Avoid splitting a UTF-16 surrogate pair at the truncation boundary.
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return { value: raw.slice(0, end), truncated: true };
+}
+
+function rectWithinTolerance(a: IphoneCompactRect | undefined, b: IphoneCompactRect | undefined, tolerance = RECT_TOLERANCE_PT): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return Math.abs(a.x - b.x) <= tolerance
+    && Math.abs(a.y - b.y) <= tolerance
+    && Math.abs(a.width - b.width) <= tolerance
+    && Math.abs(a.height - b.height) <= tolerance;
+}
+
+function sameCompactElement(observed: IphoneCompactElement, candidate: IphoneCompactElement): boolean {
+  if (observed.type !== candidate.type) return false;
+  if (observed.name !== candidate.name) return false;
+  if (observed.label !== candidate.label) return false;
+  if (observed.enabled !== candidate.enabled) return false;
+  if (!rectWithinTolerance(observed.rect, candidate.rect, RECT_TOLERANCE_PT)) return false;
+  // Tolerate live value changes (e.g. countdowns or editable text) when name/label identifies the control.
+  if (!observed.name && !observed.label && observed.value !== candidate.value) return false;
+  return true;
+}
+
 /** Prune XCTest /source?format=json into compact @e1, @e2 elements + tree summary while preserving root tree shape. */
 export function compactIphoneSource(raw: unknown, maxElements = 800, maxDepth = 70, refOffset = 0): {
   tree: Record<string, any>;
   elements: IphoneCompactElement[];
   summary: string;
+  truncated: Record<string, TruncatedFields>;
 } {
   if (!raw || typeof raw !== "object") {
-    return { tree: {}, elements: [], summary: "" };
+    return { tree: {}, elements: [], summary: "", truncated: {} };
   }
   const elements: IphoneCompactElement[] = [];
   const summaryLines: string[] = [];
+  const truncated: Record<string, TruncatedFields> = {};
   let counter = refOffset;
 
   const visit = (node: Record<string, any>, depth: number, isRoot: boolean): Record<string, any>[] => {
@@ -81,9 +128,11 @@ export function compactIphoneSource(raw: unknown, maxElements = 800, maxDepth = 
     if (!visible && !isRoot) return [];
     const type = String(node.type || "Other").replace(/^XCUIElementType/, "");
     const isSecure = type === "SecureTextField";
-    const name = typeof node.name === "string" && node.name.trim() ? node.name.slice(0, 500) : undefined;
-    const label = isSecure ? "[密码]" : (typeof node.label === "string" && node.label.trim() ? node.label.slice(0, 500) : undefined);
-    const rawVal = isSecure ? (node.value ? "[密码]" : undefined) : (typeof node.value === "string" && node.value.trim() ? node.value.slice(0, 500) : undefined);
+    const nameInfo = typeof node.name === "string" && node.name.trim() ? truncateCompactText(node.name) : undefined;
+    const name = nameInfo?.value;
+    const labelInfo = isSecure ? undefined : (typeof node.label === "string" && node.label.trim() ? truncateCompactText(node.label) : undefined);
+    const label = isSecure ? "[密码]" : labelInfo?.value;
+    const rawVal = isSecure ? (node.value ? "[密码]" : undefined) : (typeof node.value === "string" && node.value.trim() ? truncateCompactText(node.value).value : undefined);
     const enabled = normalizeBool(node.isEnabled ?? node.enabled, true);
     const rect = normalizeRect(node.rect);
 
@@ -106,6 +155,12 @@ export function compactIphoneSource(raw: unknown, maxElements = 800, maxDepth = 
     if (!isRoot && hasSemantics && elements.length < maxElements) {
       const ref = `@e${++counter}`;
       out.ref = ref;
+      if (nameInfo?.truncated || labelInfo?.truncated) {
+        truncated[ref] = {
+          ...(nameInfo?.truncated ? { name: true } : {}),
+          ...(labelInfo?.truncated ? { label: true } : {})
+        };
+      }
       const elem: IphoneCompactElement = {
         ref,
         type,
@@ -136,7 +191,7 @@ export function compactIphoneSource(raw: unknown, maxElements = 800, maxDepth = 
 
   const roots = visit(raw as Record<string, any>, 0, true);
   const tree = roots[0] || { type: "Application" };
-  return { tree, elements, summary: summaryLines.join("\n") };
+  return { tree, elements, summary: summaryLines.join("\n"), truncated };
 }
 
 function selectorMatchesCompactElement(selector: PhoneSelector, element: IphoneCompactElement): boolean {
@@ -179,7 +234,7 @@ export class IphonesService {
     this.signing = new IphoneSigning(this.tools);
     this.usb = new IphoneUsb(this.tools, { ready: state => this.attachUsb(state), ended: state => this.usbEnded(state), changed }, undefined, request);
     this.file = path.join(root, "iphones.json");
-    const saved = fs.existsSync(this.file) ? z.array(savedSchema).max(100).parse(JSON.parse(fs.readFileSync(this.file, "utf8"))) : [];
+    const saved = readJsonFileSafe(this.file, raw => z.array(savedSchema).max(100).parse(raw), []);
     for (const item of saved) this.entries.set(`iphone-${item.id}`, this.create(item));
   }
   private create(saved: Saved): Entry {
@@ -192,6 +247,7 @@ export class IphonesService {
     let entry = [...this.entries.values()].find(item => item.saved.udid === status.udid);
     if (entry) {
       if (active(entry) || entry.pending) throw new Error("请先结束该 iPhone 的现有会话。");
+      if (entry.saved.endpoint !== status.endpoint) entry.deviceInfoVerified = undefined;
       entry.saved.endpoint = status.endpoint; entry.saved.bundleId = status.bundleId || undefined;
       entry.device.iphone!.endpoint = status.endpoint;
     } else entry = this.create({ id: randomUUID(), endpoint: status.endpoint, name: status.name, udid: status.udid, bundleId: status.bundleId || undefined });
@@ -204,7 +260,7 @@ export class IphonesService {
   private usbEnded(status: IphoneUsbStatus): void {
     const entry = [...this.entries.values()].find(item => item.saved.udid === status.udid);
     if (!entry) return;
-    entry.disconnected = true; entry.device.connection = "offline"; entry.device.companion = "unavailable"; entry.device.confirmedAt = null;
+    entry.disconnected = true; entry.deviceInfoVerified = undefined; entry.device.connection = "offline"; entry.device.companion = "unavailable"; entry.device.confirmedAt = null;
     entry.device.error = status.phase === "error" ? status.message : ""; this.invalidate(entry, "disconnected");
   }
   async stopUsb(udid: string): Promise<void> {
@@ -227,9 +283,7 @@ export class IphonesService {
     try { return await operation(); } finally { this.maintaining.delete(udid); }
   }
   private persist(): void {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    const temporary = `${this.file}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify([...this.entries.values()].map(entry => entry.saved), null, 2)); fs.renameSync(temporary, this.file);
+    writeJsonFileAtomic(this.file, [...this.entries.values()].map(entry => entry.saved), { pretty: true, mode: 0o600 });
   }
   devices(): PhoneDevice[] { return [...this.entries.values()].map(entry => structuredClone(entry.device)); }
   has(id: string): boolean { return this.entries.has(id); }
@@ -254,18 +308,34 @@ export class IphonesService {
   private invalidate(entry: Entry, phase: "paused" | "stopped" | "disconnected"): void {
     const state = entry.device.state;
     if (state && state.phase !== "stopped") { state.phase = phase; state.generation++; state.pauseCause = "manual"; }
+    if (phase === "disconnected") entry.deviceInfoVerified = undefined;
     entry.frame = undefined; entry.observation = undefined; entry.pending?.abort(); this.changed();
   }
-  private async probe(entry: Entry): Promise<PhoneDevice> {
+  private async probe(entry: Entry, options: { signal?: AbortSignal; skipDeviceInfo?: boolean } = {}): Promise<PhoneDevice> {
     const endpoint = entry.saved.endpoint;
-    const response = await this.request(entry.saved.endpoint, "/status");
+    const response = await this.request(endpoint, "/status", "GET", undefined, options.signal);
     const status = z.object({ ready: z.literal(true), os: z.object({ name: z.string(), version: z.string().max(80) }), device: z.string(),
       ios: z.object({ simulatorVersion: z.string().optional() }).passthrough().optional(), build: z.object({ productBundleIdentifier: z.string() }) }).passthrough().parse(response.value);
     if (!/^(iOS|iPadOS)$/i.test(status.os.name) || status.ios?.simulatorVersion) throw new Error("请选择运行 WebDriverAgent 的 iPhone/iPad 真机。");
-    const identity = z.object({ uuid: z.string().uuid(), name: z.string().max(200), model: z.string().max(100), isSimulator: z.literal(false) }).passthrough().parse((await this.request(entry.saved.endpoint, "/wda/device/info")).value);
-    if (this.closed || entry.disconnected || endpoint !== entry.saved.endpoint) throw new Error("iPhone 连接已改变，请重新连接。");
-    if (entry.saved.fingerprint && entry.saved.fingerprint !== identity.uuid) throw new Error("控制地址对应的 iPhone 身份已改变；请核对设备后移除旧记录并重新添加。");
-    entry.saved.fingerprint = identity.uuid; entry.device.hardwareId = `ios-wda-${identity.uuid}`;
+    const cachedIdentity = entry.deviceInfoVerified;
+    const canSkipDeviceInfo = Boolean(
+      options.skipDeviceInfo &&
+      cachedIdentity &&
+      cachedIdentity.endpoint === endpoint &&
+      entry.saved.fingerprint &&
+      cachedIdentity.fingerprint === entry.saved.fingerprint
+    );
+    if (!canSkipDeviceInfo) {
+      const identity = z.object({ uuid: z.string().uuid(), name: z.string().max(200), model: z.string().max(100), isSimulator: z.literal(false) }).passthrough().parse(
+        (await this.request(endpoint, "/wda/device/info", "GET", undefined, options.signal)).value
+      );
+      if (this.closed || entry.disconnected || endpoint !== entry.saved.endpoint) throw new Error("iPhone 连接已改变，请重新连接。");
+      if (entry.saved.fingerprint && entry.saved.fingerprint !== identity.uuid) throw new Error("控制地址对应的 iPhone 身份已改变；请核对设备后移除旧记录并重新添加。");
+      entry.saved.fingerprint = identity.uuid; entry.device.hardwareId = `ios-wda-${identity.uuid}`;
+      entry.deviceInfoVerified = { endpoint, fingerprint: identity.uuid, at: this.now() };
+    } else if (this.closed || entry.disconnected || endpoint !== entry.saved.endpoint) {
+      throw new Error("iPhone 连接已改变，请重新连接。");
+    }
     const session = wdaSessionId(response);
     entry.device.iphone!.foreignSession = !!session && session !== entry.remoteSession;
     if (entry.remoteSession && session !== entry.remoteSession && active(entry)) {
@@ -286,9 +356,9 @@ export class IphonesService {
     entry.disconnected = false;
     return this.refreshEntry(entry);
   }
-  private refreshEntry(entry: Entry): Promise<PhoneDevice> {
+  private refreshEntry(entry: Entry, skipDeviceInfo = false): Promise<PhoneDevice> {
     if (entry.probing) return entry.probing;
-    entry.probing = this.probe(entry).catch(error => {
+    entry.probing = this.probe(entry, { skipDeviceInfo }).catch(error => {
       entry.device.connection = "offline"; entry.device.companion = "unavailable"; entry.device.confirmedAt = null;
       entry.device.error = `无法连接 iPhone：${(error as Error).message}`;
       if (active(entry)) this.invalidate(entry, "disconnected");
@@ -303,7 +373,19 @@ export class IphonesService {
   }
   async refresh(): Promise<void> {
     if (this.closed) return;
-    await Promise.allSettled([...this.entries.values()].filter(entry => !entry.disconnected && !entry.pending).map(entry => this.refreshEntry(entry)));
+    const now = this.now();
+    await Promise.allSettled(
+      [...this.entries.values()]
+        .filter(entry => !entry.disconnected && !entry.pending)
+        .map(entry => {
+          const skipDeviceInfo = Boolean(
+            entry.deviceInfoVerified &&
+            entry.deviceInfoVerified.endpoint === entry.saved.endpoint &&
+            (active(entry) || now - entry.deviceInfoVerified.at < 60_000)
+          );
+          return this.refreshEntry(entry, skipDeviceInfo);
+        })
+    );
   }
   async disconnect(id: string): Promise<PhoneDevice> {
     const entry = this.entry(id); if (active(entry) || entry.pending) throw new Error("请先结束 iPhone 当前会话，再断开连接。");
@@ -335,9 +417,8 @@ export class IphonesService {
       if (entry.saved.udid && this.usb.status().find(item => item.udid === entry.saved.udid)?.phase !== "ready") throw new Error("请先连接该 iPhone 的 USB 控制组件。");
       entry.disconnected = false;
       await this.cleanup(entry);
-      await this.probe(entry);
-      const status = await this.request(entry.saved.endpoint, "/status", "GET", undefined, abort.signal);
-      if (wdaSessionId(status)) throw new Error("WebDriverAgent 正被其他会话使用，请在原控制器中结束后再连接。");
+      const probed = await this.probe(entry, { signal: abort.signal });
+      if (probed.iphone?.foreignSession) throw new Error("WebDriverAgent 正被其他会话使用，请在原控制器中结束后再连接。");
       const response = await this.request(entry.saved.endpoint, "/session", "POST", { capabilities: { alwaysMatch: { shouldTerminateApp: false, shouldWaitForQuiescence: false } } }, abort.signal);
       const remote = wdaSessionId(response);
       if (!remote) throw new Error("iPhone 未返回控制会话，需先检查手机上的 WebDriverAgent。");
@@ -368,7 +449,7 @@ export class IphonesService {
   private observeSource(entry: Entry, source: unknown) {
     const offset = entry.refOffset ?? 0;
     const compacted = compactIphoneSource(source, 800, 70, offset);
-    entry.observation = { offset, app: compacted.tree.name, elements: compacted.elements };
+    entry.observation = { offset, app: compacted.tree.name, elements: compacted.elements, truncated: compacted.truncated };
     entry.refOffset = offset + compacted.elements.length;
     return compacted;
   }
@@ -399,7 +480,7 @@ export class IphonesService {
       return { accepted: true };
     };
     try {
-      await this.probe(entry); check();
+      await this.probe(entry, { signal: abort.signal, skipDeviceInfo: true }); check();
       let result: unknown;
       if (action.kind === "screenshot") {
         entry.frame = undefined;
@@ -440,12 +521,24 @@ export class IphonesService {
         const observed = observation?.elements.find(element => element.ref === ref);
         if (!observation || !observed) throw phoneFailure("PHONE_STALE_REFERENCE", "iPhone 控件引用已过期，请重新获取 snapshot。");
         const fresh = compactIphoneSource(await call("/source?format=json"), 800, 70, observation.offset);
-        const target = fresh.elements.find(element => element.ref === ref);
-        if (!target || fresh.tree.name !== observation.app || !isDeepStrictEqual(target, observed)) {
+        let target: IphoneCompactElement | undefined;
+        if (fresh.tree.name === observation.app) {
+          const atRef = fresh.elements.find(element => element.ref === ref);
+          if (atRef && sameCompactElement(observed, atRef)) {
+            target = atRef;
+          } else if (observed.name || observed.label) {
+            // Allow unique semantic recovery when an unrelated sibling shifts ref indices.
+            const semanticMatches = fresh.elements.filter(element => sameCompactElement(observed, element));
+            if (semanticMatches.length === 1) target = semanticMatches[0];
+          }
+        }
+        if (!target) {
           entry.observation = undefined;
           throw phoneFailure("PHONE_STALE_REFERENCE", "iPhone 控件已改变，请重新获取 snapshot。");
         }
-        const matches = selectorMatchesCompactElement(action.selector, target) ? [target] : [];
+        const targetTruncated = fresh.truncated[target.ref] || observation.truncated[ref];
+        const selectorForTarget = target.ref === ref ? action.selector : { ...action.selector, ref: target.ref };
+        const matches = selectorMatchesCompactElement(selectorForTarget, target) ? [target] : [];
         if (action.kind === "find") {
           result = { count: matches.length, matches };
         } else {
@@ -453,18 +546,27 @@ export class IphonesService {
           if (!target.enabled) throw new Error("目标 iPhone 控件已禁用。");
           const wdaType = `XCUIElementType${target.type}`;
           const clauses = ["visible == true", "enabled == true", `type == ${JSON.stringify(wdaType)}`];
-          if (target.name) clauses.push(`name == ${JSON.stringify(target.name)}`);
-          if (target.label && target.label !== "[密码]") clauses.push(`label == ${JSON.stringify(target.label)}`);
+          if (target.name) clauses.push(`name ${targetTruncated?.name ? "BEGINSWITH" : "=="} ${JSON.stringify(target.name)}`);
+          if (target.label && target.label !== "[密码]") clauses.push(`label ${targetTruncated?.label ? "BEGINSWITH" : "=="} ${JSON.stringify(target.label)}`);
           const found = z.array(z.record(z.string(), z.unknown())).max(1000).parse(
             await call("/elements", "POST", { using: "predicate string", value: clauses.join(" AND ") })
           );
-          const ids: string[] = [];
+          const exactIds: string[] = [];
+          const closeIds: string[] = [];
           for (const item of found) {
             const id = item["element-6066-11e4-a52e-4f735466cecf"] || item.ELEMENT;
             if (typeof id !== "string" || !/^[A-Za-z0-9-]{1,100}$/.test(id)) throw new Error("iPhone 控件标识无效。");
-            if (found.length === 1 || (target.rect && isDeepStrictEqual(normalizeRect(await call(`/element/${id}/rect`)), target.rect))) ids.push(id);
-            if (ids.length > 1) break;
+            if (found.length === 1) {
+              exactIds.push(id);
+              break;
+            }
+            if (target.rect) {
+              const actualRect = normalizeRect(await call(`/element/${id}/rect`));
+              if (rectWithinTolerance(actualRect, target.rect, 0)) exactIds.push(id);
+              if (rectWithinTolerance(actualRect, target.rect, RECT_TOLERANCE_PT)) closeIds.push(id);
+            }
           }
+          const ids = exactIds.length === 1 ? exactIds : closeIds;
           if (ids.length !== 1) throw phoneFailure("PHONE_STALE_REFERENCE", "iPhone 控件未能唯一定位，请重新获取 snapshot。");
           const element = ids[0];
           result = await elementInput(element, action);

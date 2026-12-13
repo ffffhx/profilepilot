@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -13,26 +14,63 @@ async function developerTools(root: string): Promise<string | undefined> {
   } catch { return undefined; }
 }
 
-/** Honor Xcode selection without changing the machine-wide developer directory. */
-export async function findXcode(): Promise<string | undefined> {
-  if (process.platform !== "darwin") return undefined;
-  if (process.env.DEVELOPER_DIR) return developerTools(process.env.DEVELOPER_DIR);
-  const selected = await promisify(execFile)("/usr/bin/xcode-select", ["-p"], { timeout: 3000 }).catch(() => undefined);
-  if (selected) {
-    const dir = await developerTools(selected.stdout.trim());
-    if (dir) return dir;
-  }
-  const apps = await fs.readdir("/Applications");
-  const candidates = await Promise.all(apps.filter(name => /^Xcode(?:[-_ .].*)?\.app$/i.test(name))
-    .map(name => developerTools(path.join("/Applications", name))));
-  const available = candidates.filter((dir): dir is string => !!dir);
-  return available.length === 1 ? available[0] : undefined;
+export interface FindXcodeOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  applicationsDir?: string;
+  execXcodeSelect?: () => Promise<string | undefined>;
 }
 
-export async function prepareXcodeRunner(udid: string, bundleId: string, developerDir: string) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "ppilot-wda-"));
+/** Honor Xcode selection without changing the machine-wide developer directory. */
+export async function findXcode(options: FindXcodeOptions = {}): Promise<string | undefined> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") return undefined;
+  const env = options.env ?? process.env;
+  if (env.DEVELOPER_DIR) return developerTools(env.DEVELOPER_DIR);
+  const selected = options.execXcodeSelect
+    ? await options.execXcodeSelect().catch(() => undefined)
+    : await promisify(execFile)("/usr/bin/xcode-select", ["-p"], { timeout: 3000 }).then(r => r.stdout.trim()).catch(() => undefined);
+  if (selected) {
+    const dir = await developerTools(selected);
+    if (dir) return dir;
+  }
+  const applicationsDir = options.applicationsDir ?? "/Applications";
+  let apps: string[];
+  try {
+    apps = await fs.readdir(applicationsDir);
+  } catch {
+    return undefined;
+  }
+  const matched = apps.filter(name => /^Xcode(?:[-_ .].*)?\.app$/i.test(name));
+  const candidates = await Promise.all(
+    matched.map(async name => ({ name, dir: await developerTools(path.join(applicationsDir, name)) }))
+  );
+  const available = candidates.filter((entry): entry is { name: string; dir: string } => !!entry.dir);
+  if (available.length === 0) return undefined;
+  if (available.length === 1) return available[0].dir;
+  // Prefer the standard stable Xcode.app when both Xcode.app and Xcode-beta.app (or versioned installs) exist.
+  const primary = available.find(entry => entry.name.toLowerCase() === "xcode.app");
+  if (primary) return primary.dir;
+  const nonPrerelease = available.filter(entry => !/(?:^|[-_ .])(beta|rc)\b/i.test(entry.name));
+  return nonPrerelease.length === 1 ? nonPrerelease[0].dir : undefined;
+}
+
+export async function prepareXcodeRunner(udid: string, bundleId: string, developerDir: string, tmpDir = os.tmpdir()) {
+  const directory = await fs.mkdtemp(path.join(tmpDir, "ppilot-wda-"));
   const configuration = path.join(directory, "Runner.xctestrun");
-  const cleanup = () => fs.rm(directory, { recursive: true, force: true });
+  let cleaned = false;
+  const onProcessExit = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { fsSync.rmSync(directory, { recursive: true, force: true }); } catch { /* Best-effort exit cleanup. */ }
+  };
+  process.once("exit", onProcessExit);
+  const cleanup = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    process.off("exit", onProcessExit);
+    await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+  };
   try {
     await fs.writeFile(configuration, plist.build({ WebDriverAgentRunner: {
       UseDestinationArtifacts: true,
@@ -43,11 +81,23 @@ export async function prepareXcodeRunner(udid: string, bundleId: string, develop
       ProductModuleName: "WebDriverAgentRunner", TestingEnvironmentVariables: {}
     } }), { mode: 0o600 });
   } catch (error) { await cleanup(); throw error; }
-  const start = (): ChildProcess => spawn(path.join(developerDir, "usr/bin/xcodebuild"), [
-    "test-without-building", "-xctestrun", configuration, "-destination", `platform=iOS,id=${udid}`,
-    "-parallel-testing-enabled", "NO", "-resultBundlePath", path.join(directory, "result.xcresult")
-  ], { cwd: directory, env: { ...process.env, DEVELOPER_DIR: developerDir }, stdio: ["ignore", "pipe", "pipe"] });
-  return { start, cleanup };
+  const start = (): ChildProcess => {
+    let child: ChildProcess;
+    try {
+      child = spawn(path.join(developerDir, "usr/bin/xcodebuild"), [
+        "test-without-building", "-xctestrun", configuration, "-destination", `platform=iOS,id=${udid}`,
+        "-parallel-testing-enabled", "NO", "-resultBundlePath", path.join(directory, "result.xcresult")
+      ], { cwd: directory, env: { ...process.env, DEVELOPER_DIR: developerDir }, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      void cleanup();
+      throw error;
+    }
+    child.once("error", () => { void cleanup(); });
+    child.once("exit", () => { void cleanup(); });
+    child.once("close", () => { void cleanup(); });
+    return child;
+  };
+  return { directory, start, cleanup };
 }
 
 export function xcodeLaunchIssue(output: string): string | undefined {

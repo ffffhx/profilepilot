@@ -131,7 +131,8 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
       args.slice(1),
       runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, profilePilotManagementCommandTimeoutMs(command, 125_000))),
       io,
-      runtime.stdin
+      runtime.stdin,
+      effectiveHomeDir
     );
   }
   if (args[0] === "electron") {

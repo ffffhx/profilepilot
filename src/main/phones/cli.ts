@@ -1,4 +1,3 @@
-import fs from "node:fs/promises";
 import type { Readable } from "node:stream";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "../profilepilot-management-protocol";
 import { runPhoneFlowCli } from "./flow-cli";
@@ -10,9 +9,10 @@ import { phoneAppCli } from "./app-cli";
 import { runGameFollowCli } from "./game-follow-cli";
 import { runIphoneCli } from "./iphone-cli";
 import { runInternetPhoneCli } from "./internet-cli";
+import { runPhoneSmsCli } from "./sms-cli";
 import { phoneErrorResult, phoneExitCode, phoneResponseError, phoneFailure } from "./errors";
 import { readPhoneParams } from "./cli-input";
-import { savePhoneFeedbackImage } from './action-feedback';
+import { savePhoneFeedbackImage, savePhoneScreenshotFile } from './action-feedback';
 import type { PhoneActionResult } from '../../shared/phones';
 import { phoneBooleanFlags, phoneCommandFlags, phoneGroupFlags, phoneCommandContract, phoneCommandHelp, phoneActionParamsSchema, phoneHostParamsSchema } from "./cli-contract";
 
@@ -21,6 +21,8 @@ export const phoneHelp = `ppilot phone CLI · 手机控制
 ppilot phone list
 ppilot phone default [--device <设备ID> | --clear]
 ppilot phone readiness --device default
+ppilot phone sms list [--device <设备ID|mac-messages|default>] [--limit <1-100>] [--since <时间戳|ISO|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
+ppilot phone sms wait [--device <设备ID|mac-messages|default>] [--timeout <毫秒|如30s>] [--since <时间戳|ISO|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
 ppilot phone internet status
 ppilot phone internet configure --params-file <启用和HTTPS地址JSON>
 ppilot phone internet pair --output <新配对文件>
@@ -128,7 +130,7 @@ unlock 从标准输入读取 PIN 或密码（不进命令行），点亮、上�
 只管理经过此入口的操作，不会拦截绕过此 CLI 直接使用原生 ADB 的指令。
 JSON 参数命令支持 --params-file 或 --params-stdin（二选一，UTF-8）；stdin 不兼用作 ADB 二进制输入。
 设备和会话命令输出 JSON；adb 保留兼容的文本/PNG 输出；wrap 保留子程序输出。
-截图使用 --output 保存到本地文件。旧命令 ppilot adb 仍作为 ppilot phone adb 的兼容别名。
+截图自动保存到临时 PNG 文件（或通过 --output 指定新路径，不覆盖已有文件）。旧命令 ppilot adb 仍作为 ppilot phone adb 的兼容别名。
 `;
 /** Read a lock credential without putting it in argv, a file, or the result. */
 async function readCredential(io: Pick<NodeJS.Process, "stdout" | "stderr">, input: Readable): Promise<string> {
@@ -190,21 +192,25 @@ function normalizePhoneArgs(args: string[]): string[] {
     }
     break;
   }
-  return leading.length && i < args.length && !args[i].startsWith("-")
-    ? [args[i], ...leading, ...args.slice(i + 1)]
-    : args;
+  if (!leading.length || i >= args.length || args[i].startsWith("-")) return args;
+  if (phoneGroupFlags[args[i]] && i + 1 < args.length && !args[i + 1].startsWith("-")) {
+    return [args[i], args[i + 1], ...leading, ...args.slice(i + 2)];
+  }
+  return [args[i], ...leading, ...args.slice(i + 1)];
 }
 
-export async function runPhoneCli(rawArgs: string[], request: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>, io: Pick<NodeJS.Process, "stdout" | "stderr">, input: Readable = process.stdin): Promise<number> {
+export async function runPhoneCli(rawArgs: string[], request: (command: ProfilePilotManagementCommand) => Promise<ProfilePilotManagementResponse>, io: Pick<NodeJS.Process, "stdout" | "stderr">, input: Readable = process.stdin, homeDir?: string): Promise<number> {
   const args = normalizePhoneArgs(rawArgs);
   if (!args.length || ["--help", "-h"].includes(args[0])) { io.stdout.write(phoneHelp); return 0; }
   let dispatching = false;
   const dispatch = (command: ProfilePilotManagementCommand) => { dispatching = true; return request(command); };
+  const compactJson = args.includes("--json");
+  const formatJson = (value: unknown) => (compactJson ? JSON.stringify(value) : JSON.stringify(value, null, 2)) + "\n";
   try {
     if (args[0] === "schema") {
       if (args.length > 3) throw phoneFailure("PHONE_INVALID_REQUEST", "用法：ppilot phone schema [命令 [子命令]]");
       const group = args.length === 2 ? phoneGroupFlags[args[1]] : undefined;
-      io.stdout.write(JSON.stringify(group ? { version: 1, command: `ppilot phone ${args[1]}`, commands: Object.keys(group) } : args[1] ? phoneCommandContract(args.slice(1).join(" ")) : { version: 1, commands: Object.keys(phoneCommandFlags), aliases: { doctor: "readiness" }, groups: Object.keys(phoneGroupFlags) }, null, 2) + "\n");
+      io.stdout.write(formatJson(group ? { version: 1, command: `ppilot phone ${args[1]}`, commands: Object.keys(group) } : args[1] ? phoneCommandContract(args.slice(1).join(" ")) : { version: 1, commands: Object.keys(phoneCommandFlags), aliases: { doctor: "readiness" }, groups: Object.keys(phoneGroupFlags) }));
       return 0;
     }
     if (args.includes("--help") || args.includes("-h") || args.length === 1 && phoneGroupFlags[args[0]]) {
@@ -212,6 +218,7 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
       const op = args[1] && !args[1].startsWith("-") ? args[1] : undefined;
       io.stdout.write(group && !op ? `ppilot phone ${args[0]} <命令>\n\n${Object.keys(group).join(" | ")}\n\n使用 ppilot phone ${args[0]} <命令> --help 或 ppilot phone schema ${args[0]} <命令> 查看格式。\n` : phoneCommandHelp(group ? `${args[0]} ${op}` : args[0])); return 0;
     }
+    if (args[0] === "sms") return runPhoneSmsCli(args.slice(1), dispatch, io);
     if (args[0] === "iphone") return runIphoneCli(args.slice(1), dispatch, io);
     if (args[0] === "internet") return await runInternetPhoneCli(args.slice(1), dispatch, io, input);
     if (args[0] === "camera") return runScreenCameraCli(args.slice(1), dispatch, io, input);
@@ -221,10 +228,20 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     const flags = new Map<string, string>();
     const booleans = phoneBooleanFlags;
     for (let index = 1; index < args.length; index++) {
-      const key = args[index]; if (key === "--json") continue;
-      if (booleans.has(key)) { if (flags.has(key)) throw new Error(`参数重复：${key}`); flags.set(key, "on"); continue; }
-      if (!phoneCommandFlags[method].includes(key) || flags.has(key) || !args[index + 1] || args[index + 1].startsWith("--")) throw new Error(`参数无效或缺少值：${key}`);
-      flags.set(key, args[++index]);
+      const token = args[index]; if (token === "--json") continue;
+      const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+      const key = eq > 0 ? token.slice(0, eq) : token;
+      const inlineValue = eq > 0 ? token.slice(eq + 1) : undefined;
+      if (booleans.has(key)) {
+        if (inlineValue !== undefined) throw new Error(`参数无效：${key}`);
+        if (flags.has(key)) throw new Error(`参数重复：${key}`);
+        flags.set(key, "on");
+        continue;
+      }
+      if (!phoneCommandFlags[method].includes(key) || flags.has(key)) throw new Error(`参数无效或缺少值：${key}`);
+      const value = inlineValue !== undefined ? inlineValue : args[++index];
+      if (value === undefined || (inlineValue === undefined && value.startsWith("--"))) throw new Error(`参数无效或缺少值：${key}`);
+      flags.set(key, value);
     }
     const allowed = phoneCommandFlags;
     const backend = flags.get("--backend") || "app";
@@ -233,11 +250,12 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     if (method === "default") {
       if (flags.has("--clear") && flags.has("--device")) throw new Error("--clear 和 --device 只能选择一个。");
       const response = await dispatch({ action: "phone", method, params: flags.has("--clear") ? { id: null } : flags.has("--device") ? { id: flags.get("--device") } : {} });
-      io.stdout.write(JSON.stringify(response, null, 2) + "\n"); return response.ok ? 0 : 1;
+      if (!response.ok) throw phoneResponseError(response);
+      io.stdout.write(formatJson(response)); return 0;
     }
     if (flags.get("--device") === "default") {
       const response = await dispatch({ action: "phone", method: "default" });
-      if (!response.ok) { io.stderr.write(JSON.stringify(response) + "\n"); return 1; }
+      if (!response.ok) throw phoneResponseError(response);
       const target = response.data as import("../../shared/default-targets").DefaultPhoneStatus;
       if (!target?.saved) throw new Error("尚未设置默认设备，请在手机页面设置或明确指定 --device。");
       if (!target.available || !target.deviceId) throw new Error(`默认设备“${target.saved.name}”未连接，请先连接该设备；不会自动选择其他手机。`);
@@ -247,11 +265,11 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     if (method === "app") return await phoneAppCli(flags, dispatch, io, input);
     if (method === "install") {
       const data = await installPhoneApkCli(flags, dispatch);
-      io.stdout.write(JSON.stringify({ ok: true, data }, null, 2) + "\n"); return 0;
+      io.stdout.write(formatJson({ ok: true, data })); return 0;
     }
     if (method === "run") {
       const data = await runPhoneFlowCli(flags, dispatch) as { ok: boolean };
-      io.stdout.write(JSON.stringify({ ok: data.ok, data }, null, 2) + "\n"); return data.ok ? 0 : 1;
+      io.stdout.write(formatJson({ ok: data.ok, data })); return data.ok ? 0 : 1;
     }
     let params: unknown = {};
     if (method === "host") {
@@ -338,17 +356,18 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
         throw phoneFailure('PHONE_INVALID_REQUEST', '--output 需要 screenshot，或开启自动观察的 basic 输入动作。');
     }
     const response = await dispatch({ action: "phone", method: requestMethod === "readiness" ? requestMethod : backend === "basic" ? `basic-${requestMethod}` : requestMethod === "inspect" ? "package-info" : requestMethod, params });
-    if (response.ok && (response.data as PhoneActionResult)?.actionOutcome === 'completed') {
-      response.data = await savePhoneFeedbackImage(response.data as PhoneActionResult, flags.get('--output'));
-    } else if (response.ok && flags.has("--output")) {
-      const data = response.data as { result?: { base64?: string; mime?: string }; state?: unknown };
-      if (!["image/jpeg", "image/png"].includes(data.result?.mime || "") || typeof data.result?.base64 !== "string") throw new Error("此操作未返回截图。");
-      await fs.writeFile(flags.get("--output")!, Buffer.from(data.result.base64, "base64"));
-      response.data = { state: data.state, output: flags.get("--output") };
+    if (!response.ok) throw phoneResponseError(response);
+    if ((response.data as PhoneActionResult)?.actionOutcome === 'completed') {
+      response.data = await savePhoneFeedbackImage(response.data as PhoneActionResult, flags.get('--output'), homeDir);
+    } else if (method === "action") {
+      const data = response.data as { result?: Record<string, unknown>; state?: unknown };
+      const hasImage = typeof data?.result?.base64 === "string" && ["image/jpeg", "image/png"].includes(String(data.result.mime || ""));
+      if (hasImage || flags.has("--output")) {
+        const saved = await savePhoneScreenshotFile(data?.result, flags.get("--output"), homeDir);
+        response.data = { state: data.state, output: saved.path, result: saved.metadata };
+      }
     }
-    const failure = response.ok ? undefined : phoneErrorResult(phoneResponseError(response), true);
-    const result = response.ok ? response : { ...response, recovery: failure!.recovery };
-    io.stdout.write(JSON.stringify(result, null, 2) + "\n"); return failure ? phoneExitCode(failure.recovery) : 0;
+    io.stdout.write(formatJson(response)); return 0;
   } catch (error) {
     const failure = phoneErrorResult(error, dispatching);
     io.stderr.write(JSON.stringify(failure) + "\n"); return phoneExitCode(failure.recovery);

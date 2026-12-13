@@ -1,7 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import net from "node:net";
-import type { ChildProcess } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { IphoneTools, iphoneUdid, parseGoIosJson } from "./iphone-tools";
@@ -14,7 +15,20 @@ import { findXcode, prepareXcodeRunner, xcodeLaunchIssue } from "./iphone-xcode"
 export const iphoneBundleId = z.string().regex(/^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/).max(255);
 export const iphoneUsbInput = z.object({ udid: iphoneUdid, launcher: z.enum(["auto", "xcode", "go-ios"]).optional(), bundleId: iphoneBundleId.optional(), name: z.string().trim().min(1).max(80).optional() }).strict();
 type Input = z.infer<typeof iphoneUsbInput>;
-type Job = { state: IphoneUsbStatus; abort: AbortController; children: Set<ChildProcess>; forward?: IphoneForward; work?: Promise<void>; stopping?: Promise<void> };
+type Job = { state: IphoneUsbStatus; abort: AbortController; children: Set<ChildProcess>; cleanups: Set<() => Promise<void>>; forward?: IphoneForward; work?: Promise<void>; stopping?: Promise<void> };
+export interface IphoneUsbTimingOptions {
+  disposeGraceMs?: number;
+  disposeForceMs?: number;
+  forceKillChild?: (child: ChildProcess, platform: string) => void | Promise<void>;
+}
+const execFileAsync = promisify(execFile);
+
+async function defaultForceKillChild(child: ChildProcess, platform: string): Promise<void> {
+  if (platform === "win32" && typeof child.pid === "number" && child.pid > 0) {
+    await execFileAsync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { timeout: 3000, windowsHide: true }).catch(() => {});
+  }
+  try { child.kill("SIGKILL"); } catch { /* Process may have already exited. */ }
+}
 type Hooks = { ready(state: IphoneUsbStatus): Promise<string>; ended(state: IphoneUsbStatus): void; changed(): void };
 const freePort = () => new Promise<number>((resolve, reject) => {
   const server = net.createServer(); server.once("error", reject);
@@ -37,7 +51,7 @@ export class IphoneUsb {
   private jobs = new Map<string, Job>();
   private closed = false;
   constructor(private tools: IphoneTools, private hooks: Hooks, private forward = forwardIphone, private request: WdaRequest = requestWda,
-    private locateXcode = findXcode, private prepareRunner = prepareXcodeRunner) {}
+    private locateXcode = findXcode, private prepareRunner = prepareXcodeRunner, private timing: IphoneUsbTimingOptions = {}) {}
   status(): IphoneUsbStatus[] { return [...this.jobs.values()].map(job => structuredClone(job.state)); }
   start(raw: unknown, profiles?: IphoneUsbStatus["profiles"]): IphoneUsbStatus {
     const input = iphoneUsbInput.parse(raw);
@@ -45,7 +59,7 @@ export class IphoneUsb {
     const previous = this.jobs.get(input.udid);
     if (previous && !["error", "stopped"].includes(previous.state.phase)) throw new Error("该 iPhone 已在连接；请查看状态或先停止连接。");
     if (previous?.stopping) throw new Error("上次 USB 连接尚在清理，请稍后重试。");
-    const job: Job = { state: { ...(profiles ? { profiles } : {}), udid: input.udid, name: input.name || "iPhone", bundleId: input.bundleId || "", phase: "checking", message: "检查 USB、信任状态与已安装的控制组件…" }, children: new Set(), abort: new AbortController() };
+    const job: Job = { state: { ...(profiles ? { profiles } : {}), udid: input.udid, name: input.name || "iPhone", bundleId: input.bundleId || "", phase: "checking", message: "检查 USB、信任状态与已安装的控制组件…" }, children: new Set(), cleanups: new Set(), abort: new AbortController() };
     this.jobs.set(input.udid, job); this.hooks.changed();
     job.work = this.run(job, input).catch(async error => {
       if (job.abort.signal.aborted) { await this.dispose(job); return; }
@@ -89,7 +103,13 @@ export class IphoneUsb {
     if (!device || device.error) throw new Error(device?.error || "没有找到所选 iPhone，请用数据线连接、解锁并信任电脑。");
     const { tunnelMode } = parseIosVersion(device.version);
     job.state.name = input.name || device.name.slice(0, 80);
-    job.forward = await this.forward(input.udid); this.check(job); job.state.endpoint = job.forward.endpoint;
+    const forward = await this.forward(input.udid);
+    if (job.abort.signal.aborted) {
+      await forward.close().catch(() => {});
+      this.check(job);
+    }
+    job.forward = forward;
+    job.state.endpoint = forward.endpoint;
     const existing = await this.request(job.forward.endpoint, "/status", "GET", undefined, AbortSignal.any([job.abort.signal, AbortSignal.timeout(2000)])).catch(() => undefined); this.check(job);
     if (existing) {
       const runningBundle = existing.value?.build?.productBundleIdentifier;
@@ -113,6 +133,11 @@ export class IphoneUsb {
         job.state.launcher = "xcode";
         this.phase(job, "runner", "正在用 Xcode 启动已安装的 WebDriverAgent，请解锁手机并确认 UI 自动化授权…");
         const runner = await this.prepareRunner(input.udid, job.state.bundleId, developerDir);
+        const runCleanup = async () => {
+          job.cleanups.delete(runCleanup);
+          await runner.cleanup().catch(() => {});
+        };
+        job.cleanups.add(runCleanup);
         try {
           this.check(job);
           let issue: string | undefined;
@@ -125,8 +150,9 @@ export class IphoneUsb {
               tail = output.slice(-256);
             });
           }
-          child.once("close", () => { void runner.cleanup().catch(() => {}); });
-        } catch (error) { await runner.cleanup(); throw error; }
+          child.once("close", () => { void runCleanup(); });
+          child.once("exit", () => { void runCleanup(); });
+        } catch (error) { await runCleanup(); throw error; }
       } else {
         if (input.launcher === "xcode") throw new Error("找不到完整的 Xcode；请在 macOS 选择已安装的 Xcode 或设置 DEVELOPER_DIR。");
         job.state.launcher = "go-ios";
@@ -169,15 +195,50 @@ export class IphoneUsb {
     this.phase(job, "runner", "正在启动 WebDriverAgent，请保持手机解锁…");
     this.child(job, ["runwda", `--bundleid=${job.state.bundleId}`, `--testrunnerbundleid=${job.state.bundleId}`, "--xctestconfig=WebDriverAgentRunner.xctest", ...common]);
   }
+  private terminateChild(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode) return Promise.resolve();
+    const graceMs = this.timing.disposeGraceMs ?? 3000;
+    const forceMs = this.timing.disposeForceMs ?? 1500;
+    const forceKill = this.timing.forceKillChild ?? defaultForceKillChild;
+    return new Promise<void>(resolve => {
+      let settled = false;
+      let forceTimer: NodeJS.Timeout | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(graceTimer);
+        if (forceTimer) clearTimeout(forceTimer);
+        child.off("exit", done);
+        child.off("close", done);
+        resolve();
+      };
+      const graceTimer = setTimeout(() => {
+        if (settled || child.exitCode !== null || child.signalCode) { done(); return; }
+        void Promise.resolve(forceKill(child, this.tools.platform)).catch(() => {});
+        forceTimer = setTimeout(done, forceMs);
+      }, graceMs);
+      child.once("exit", done);
+      child.once("close", done);
+      try { child.kill("SIGTERM"); } catch { done(); }
+    });
+  }
   private async dispose(job: Job): Promise<void> {
     if (job.stopping) return job.stopping;
     job.abort.abort();
+    const closeForward = async () => {
+      const current = job.forward;
+      job.forward = undefined;
+      if (current) await current.close();
+    };
     job.stopping = (async () => {
-      const waits = [...job.children].map(child => new Promise<void>(resolve => {
-        if (child.exitCode !== null || child.signalCode) return resolve();
-        const timer = setTimeout(resolve, 3000); child.once("exit", () => { clearTimeout(timer); resolve(); }); child.kill();
-      }));
-      await job.forward?.close(); await Promise.all(waits); job.children.clear(); job.state.endpoint = undefined;
+      const waits = [...job.children].map(child => this.terminateChild(child));
+      await closeForward();
+      await Promise.all(waits);
+      job.children.clear();
+      await Promise.allSettled([...job.cleanups].map(cleanup => cleanup()));
+      job.cleanups.clear();
+      await closeForward();
+      job.state.endpoint = undefined;
     })();
     await job.stopping; job.stopping = undefined;
   }

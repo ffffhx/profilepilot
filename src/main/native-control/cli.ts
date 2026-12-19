@@ -13,7 +13,8 @@ import { debugMethods, parseDebugArgs } from '../browser-debug/arguments';
 import { extensionCommandHint } from '../../shared/browser-command-contract';
 import { noteControlTraceCommand, noteControlTraceResponse } from '../control-trace-context';
 import { COMMON_BROWSER_ACTIONS } from '../../shared/browser-contract';
-import { takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
+import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
+import { loadBatchPlanFromInput } from './batch';
 export { nativeControlError } from "./errors";
 
 export function nativeControlRoot(env: NodeJS.ProcessEnv = process.env): string { return env.PROFILEPILOT_NATIVE_ROOT || path.join(env.CPM_DATA_DIR || defaultDataDir(env), "browser-tasks"); }
@@ -59,16 +60,27 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   tabs                           List existing ordinary tabs (always lock-free)
   tabs cleanup [--close-created-tabs] [--ungroup]
                                  Clean up orphan finished/cancelled task tab groups
-  claim --tab ID | --new-tab [--ttl DURATION]
-                                 Claim one tab (default idle auto-release TTL 30m, e.g. 300, 5m)
+  claim --tab ID | --new-tab | --new-window [--window-width W --window-height H] [--ttl DURATION]
+                                 Claim one tab or isolated background window (default idle TTL 30m)
   --controller NAME --task TEXT  Identify the owner/task in status (claim only)
   observe | read                 Read DOM and versioned element refs
   sites                          List site adapters and their input schemas
   site --params-file PATH        {operation:"zhihu.hot",params:{limit:10}}
-  observe --output PATH          Save PNG and return matching version/refs/path
+  observe [--output|--out PATH] [--allow-activate]
+                                 Save PNG and return matching version/refs/path
   action --params JSON           BrowserAction with current observation version
+  click REF [--version VER]      Shortcut for action {kind:"click"} using latest/explicit ref
+  fill REF TEXT [--version VER]  Shortcut for action {kind:"fill"} using latest/explicit ref
   pointer --params JSON          Coordinates from a screenshot observation
-  screenshot [--output PATH]     PNG capture (auto-saves to local file when --output is omitted)
+  screenshot [PATH] [--output|--out PATH] [--allow-activate]
+                                 PNG capture (positional path, --out/--output, or auto-save)
+  batch [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]
+                                 Run multi-step JSON/YAML sequence with console/network summary
+  assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow]
+         [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]
+                                 Run E2E assertions; exits non-zero with structured failures
+  record start|stop|status [PATH] [--out PATH] [--format mp4|webm|gif|frames] [--fps N]
+                                 Tab-isolated screen recording (never captures other desktop windows)
   open URL | switch ID | newTab [URL] | closeTab --tab ID
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
@@ -78,13 +90,14 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   extension-ui status|observe    Chrome approval status / versioned button refs
   extension-ui click            params {version,ref}; no password values exposed
   extension-ui disconnect       Close CDP companion before ordinary page commands
-  debug start|status|stop         Collect Network/Runtime/Log events for this owned tab
-  network requests               --filter URL --type fetch,xhr --method POST --status 4xx --failed
+  debug start|status|stop         Collect Network/Runtime/Log events (--capture-bodies optional)
+  network [requests]             --filter URL --match GLOB --type fetch,xhr --method POST --status 4xx --failed
+                                 --include-headers --include-body --full (includes x-tt-logid & bodies)
   network request ID             Request detail; --offset N --text-limit N --no-body
   network clear                  Clear the query list; active HAR keeps its records
   network har start|stop [PATH]   --content text|all|none; proactively retain response bodies
-  network route URL              --abort OR --body TEXT [--status 200 --content-type TYPE]
-  network unroute [URL] | routes  Remove matching/all routes or list them
+  route [--match GLOB|GLOB]      --delay MS (slow net) --status CODE --body JSON --headers JSON --abort
+  route list | route clear [GLOB]  List or clear active request routes (alias: network route/unroute)
   console | errors               --filter TEXT --level error --since CURSOR --limit N --clear
   profiler start|stop [PATH]      CDP performance trace JSON (trace is an alias)
   events --params JSON           Read events after {since:cursor,limit:100}
@@ -145,8 +158,8 @@ export function parseClaimTtlMs(value: unknown): number {
   return ms;
 }
 
-export async function main(argv = process.argv.slice(2)): Promise<void> {
-  if (!argv.length || argv.includes("--help") || argv.includes("-h")) { process.stdout.write(nativeControlHelp); return; }
+export async function main(argv = process.argv.slice(2)): Promise<number> {
+  if (!argv.length || argv.includes("--help") || argv.includes("-h")) { process.stdout.write(nativeControlHelp); return 0; }
   if (argv[0] === 'service') {
     const rest = argv.slice(1);
     const rootFlag = takeLongFlag(rest, '--root', { onError: invalidInput, missingMessage: '--root 需要目录。' });
@@ -155,13 +168,18 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     let connection = rest[0] === 'start' ? await ensureBrowserService(root) : readBrowserServiceConnection(root);
     if (connection && !processAlive(connection.pid)) connection = undefined;
     const result = connection ? (await serviceRequest(connection, rest[0] === 'stop' ? 'stop' : 'ping')).result : { service: 'browser', running: false };
-    process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return;
+    process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return 0;
   }
   const args = [...argv];
   const flag = (name: string): string | undefined => takeLongFlag(args, name, { onError: invalidInput, missingMessage: `${name} 需要参数。` });
   const boolean = (name: string): boolean => takeBooleanFlag(args, name, invalidInput);
   const profileId = flag("--profile"), sessionId = flag("--session"), root = flag("--root"), requestId = flag("--request-id") || randomUUID();
-  const output = flag("--output"), cdpSessionId = flag("--cdp-session"), tabId = flag("--tab"), newTab = boolean("--new-tab"), activeTab = boolean("--active-tab");
+  const outputFlag = flag("--output"), outFlag = flag("--out");
+  if (outputFlag !== undefined && outFlag !== undefined) invalidInput("不要同时指定 --output 和 --out。");
+  let output = outputFlag ?? outFlag;
+  const cdpSessionId = flag("--cdp-session"), tabId = flag("--tab"), newTab = boolean("--new-tab"), activeTab = boolean("--active-tab");
+  const newWindow = boolean("--new-window"), windowWidth = flag("--window-width"), windowHeight = flag("--window-height");
+  const allowActivate = boolean("--allow-activate");
   const controller = flag("--controller"), task = flag("--task"), ttl = flag("--ttl");
   const closeCreatedTabs = boolean("--close-created-tabs"), ungroup = boolean("--ungroup");
   const inline = flag("--params"), file = flag("--params-file"), stdin = boolean("--params-stdin");
@@ -169,7 +187,12 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   if ([inline !== undefined, file !== undefined, stdin].filter(Boolean).length > 1) invalidInput("只使用一种 params 输入方式。");
   let method = args.shift();
   if (method === "tabs" && args[0] === "cleanup") { args.shift(); method = "tabs.cleanup"; }
-  if ((controller !== undefined || task !== undefined || ttl !== undefined) && method !== "claim") invalidInput("--controller、--task 和 --ttl 仅用于 claim。");
+  if ((controller !== undefined || task !== undefined || ttl !== undefined || newWindow || windowWidth !== undefined || windowHeight !== undefined) && method !== "claim") {
+    invalidInput("--controller、--task、--ttl、--new-window、--window-width 和 --window-height 仅用于 claim。");
+  }
+  if (allowActivate && !["screenshot", "observe"].includes(method || "")) {
+    invalidInput("--allow-activate 仅用于 screenshot 或 observe。");
+  }
   if ((closeCreatedTabs || ungroup) && !["complete", "release", "tabs.cleanup"].includes(method || "")) {
     invalidInput("--close-created-tabs 和 --ungroup 仅用于 complete、release 或 tabs cleanup。");
   }
@@ -178,16 +201,124 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (args.length || sessionId || output || tabId || newTab || inline !== undefined || file !== undefined || stdin) invalidInput('pair/connect 只接受 --profile 和 --root。');
     const connection = await ensureBrowserService(root);
     const { result } = await serviceRequest(connection, method === 'pair' ? 'pair' : 'authorize', [profileId, profileId.slice(7)]);
-    process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return;
+    process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return 0;
   }
   const controlAlias = ["handoff", "resume", "complete", "release"].includes(method || "");
-  if (!isNativeControlMethod(method) && !controlAlias) invalidInput(method ? extensionCommandHint(method) || `未知浏览器方法：${method}。运行 ppilot browser --connection extension schema 查看可用命令。` : "需要浏览器方法；运行 ppilot browser --help 查看用法。");
+  const actionShortcut = method === "click" || method === "fill";
+  if (!isNativeControlMethod(method) && !controlAlias && !actionShortcut) {
+    invalidInput(method ? extensionCommandHint(method) || `未知浏览器方法：${method}。运行 ppilot browser --connection extension schema 查看可用命令。` : "需要浏览器方法；运行 ppilot browser --help 查看用法。");
+  }
   if (!/^[\w.-]{1,128}$/.test(requestId)) invalidInput("requestId 必须是 1–128 个字母、数字、下划线、连字符或点。");
-  if (output && !["screenshot", "observe",...debugMethods].includes(method!)) invalidInput("--output 仅支持截图或调试导出。");
-  const positional = ["open", "newTab", "switch", "closeTab", "cdp", "extension-ui", "dialog"].includes(method!) && args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
-  let params = readParams(inline, file, stdin);
-  if(debugMethods.includes(method!)){params=parseDebugArgs(method!,args,params);if(output)params.path=output;args.length=0;}
-  if (args.length) invalidInput(`未知参数：${args.join(" ")}。运行 ppilot browser ${method} --help 查看当前连接的用法。`);
+  if (output && !["screenshot", "observe", "record", ...debugMethods].includes(method!)) invalidInput("--output / --out 仅支持截图、录屏或调试导出。");
+  let params: Record<string, any>;
+  let positional: string | undefined;
+  if (actionShortcut) {
+    const versionFlag = takeLongFlag(args, "--version", { onError: invalidInput, missingMessage: "--version 需要参数。" });
+    params = readParams(inline, file, stdin);
+    const refArg = args.shift();
+    if (!refArg || !refArg.trim() || refArg.startsWith("--")) {
+      invalidInput(`${method} 需要非空元素引用（例如 ppilot browser --session TASK ${method} e1${method === "fill" ? " '文本'" : ""}）。`);
+    }
+    const normalizedRef = refArg.trim().replace(/^@/, "");
+    if (method === "fill") {
+      if (!args.length) invalidInput("fill 需要第二个参数 TEXT（允许空字符串 ''）。");
+      const textArg = args.shift()!;
+      params = { ...params, kind: "fill", ref: normalizedRef, value: textArg };
+    } else {
+      params = { ...params, kind: "click", ref: normalizedRef };
+    }
+    if (args.length) invalidInput(`未知参数：${args.join(" ")}。运行 ppilot browser ${method} --help 查看当前连接的用法。`);
+    if (versionFlag !== undefined) params.version = versionFlag;
+    else if (params.version === undefined) params.useLatestVersion = true;
+    method = "action";
+  } else if (method === "batch") {
+    const batchFile = takeLongFlag(args, "--file", { onError: invalidInput, missingMessage: "--file 需要文件路径。" });
+    const batchSteps = takeLongFlag(args, "--steps", { onError: invalidInput, missingMessage: "--steps 需要 JSON。", allowLeadingDash: true });
+    const batchStdin = takeBooleanFlag(args, "--stdin", invalidInput);
+    const bailFlag = takeBooleanFlag(args, "--bail", invalidInput);
+    const continueFlag = takeBooleanFlag(args, "--continue-on-error", invalidInput);
+    if (bailFlag && continueFlag) invalidInput("batch 不能同时指定 --bail 和 --continue-on-error。");
+    const posBatch = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
+    if (args.length) invalidInput(`未知参数：${args.join(" ")}。运行 ppilot browser batch --help 查看用法。`);
+    if ([batchFile !== undefined, batchSteps !== undefined, batchStdin, posBatch !== undefined, inline !== undefined, file !== undefined, stdin].filter(Boolean).length > 1) {
+      invalidInput("batch 只接受一种步骤输入来源（--file、--steps、--stdin、--params* 或位置参数）。");
+    }
+    const bailOverride = bailFlag ? true : continueFlag ? false : undefined;
+    const plan = loadBatchPlanFromInput({
+      file: batchFile ?? file,
+      inline: batchSteps ?? inline,
+      stdin: batchStdin || stdin,
+      positional: posBatch,
+      bail: bailOverride
+    });
+    params = { steps: plan.steps, bail: plan.bail };
+  } else if (method === "assert") {
+    params = readParams(inline, file, stdin);
+    const texts: string[] = Array.isArray(params.text) ? [...params.text] : typeof params.text === "string" ? [params.text] : [];
+    const notTexts: string[] = Array.isArray(params.notText) ? [...params.notText] : typeof params.notText === "string" ? [params.notText] : [];
+    const selectors: string[] = Array.isArray(params.selector) ? [...params.selector] : typeof params.selector === "string" ? [params.selector] : [];
+    while (args.length) {
+      const arg = args.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) invalidInput(`assert 不支持位置参数：${arg}。请使用 --text / --selector / --no-console-errors 等选项。`);
+      const key = parsed.flag;
+      const takeVal = () => {
+        const val = parsed.hasInlineValue ? parsed.inlineValue : args.shift();
+        if (val === undefined) invalidInput(`${key} 需要参数。`);
+        return val;
+      };
+      if (key === "--no-console-errors") { if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`); params.noConsoleErrors = true; }
+      else if (key === "--no-page-errors") { if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`); params.noPageErrors = true; }
+      else if (key === "--no-network-errors") { if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`); params.noNetworkErrors = true; }
+      else if (key === "--no-horizontal-overflow") { if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`); params.noHorizontalOverflow = true; }
+      else if (key === "--visible") { if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`); params.visible = true; }
+      else if (key === "--overflow-tolerance") { params.overflowTolerance = Number(takeVal()); }
+      else if (key === "--since") { params.sinceCursor = Number(takeVal()); }
+      else if (key === "--text") { texts.push(takeVal()); }
+      else if (key === "--not-text") { notTexts.push(takeVal()); }
+      else if (key === "--selector") { selectors.push(takeVal()); }
+      else if (key === "--url") { params.url = takeVal(); }
+      else if (key === "--title") { params.title = takeVal(); }
+      else invalidInput(`未知 assert 参数：${arg}。运行 ppilot browser assert --help 查看用法。`);
+    }
+    if (texts.length) params.text = texts;
+    if (notTexts.length) params.notText = notTexts;
+    if (selectors.length) params.selector = selectors;
+  } else if (method === "record") {
+    params = readParams(inline, file, stdin);
+    const sub = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
+    if (sub) params.action = sub;
+    if (!params.action) invalidInput("record 需要子命令：start、stop 或 status。");
+    const posOut = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
+    if (posOut) {
+      if (output) invalidInput("record 不要同时指定位置输出路径和 --output/--out。");
+      output = posOut;
+    }
+    const formatFlag = takeLongFlag(args, "--format", { onError: invalidInput, missingMessage: "--format 需要参数（mp4|webm|gif|frames）。" });
+    const fpsFlag = takeLongFlag(args, "--fps", { onError: invalidInput, missingMessage: "--fps 需要数字。" });
+    const qualityFlag = takeLongFlag(args, "--quality", { onError: invalidInput, missingMessage: "--quality 需要数字。" });
+    const maxWidthFlag = takeLongFlag(args, "--max-width", { onError: invalidInput, missingMessage: "--max-width 需要数字。" });
+    const maxHeightFlag = takeLongFlag(args, "--max-height", { onError: invalidInput, missingMessage: "--max-height 需要数字。" });
+    const maxDurationFlag = takeLongFlag(args, "--max-duration", { onError: invalidInput, missingMessage: "--max-duration 需要秒数。" });
+    if (args.length) invalidInput(`未知 record 参数：${args.join(" ")}。运行 ppilot browser record --help 查看用法。`);
+    if (formatFlag !== undefined) params.format = formatFlag;
+    if (fpsFlag !== undefined) params.fps = Number(fpsFlag);
+    if (qualityFlag !== undefined) params.quality = Number(qualityFlag);
+    if (maxWidthFlag !== undefined) params.maxWidth = Number(maxWidthFlag);
+    if (maxHeightFlag !== undefined) params.maxHeight = Number(maxHeightFlag);
+    if (maxDurationFlag !== undefined) params.maxDurationSec = Number(maxDurationFlag);
+    if (output) params.outputPath = output;
+  } else {
+    positional = ["open", "newTab", "switch", "closeTab", "cdp", "extension-ui", "dialog", "screenshot"].includes(method!) && args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
+    if (method === "screenshot" && positional !== undefined) {
+      if (output !== undefined) invalidInput("screenshot 不要同时指定位置路径和 --output/--out。");
+      output = positional;
+      positional = undefined;
+    }
+    params = readParams(inline, file, stdin);
+    if (debugMethods.includes(method!)) { params = parseDebugArgs(method!, args, params); if (output) params.path = output; args.length = 0; }
+    if (args.length) invalidInput(`未知参数：${args.join(" ")}。运行 ppilot browser ${method} --help 查看当前连接的用法。`);
+  }
   if (method === 'extension-ui') {
     if (positional !== undefined) params.action = positional;
     if (!['connect', 'status', 'observe', 'click', 'disconnect'].includes(params.action)) invalidInput('extension-ui 需要 connect/status/observe/click/disconnect。');
@@ -197,7 +328,16 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     if (task !== undefined) params.task = task;
     if (ttl !== undefined) params.ttlMs = parseClaimTtlMs(ttl);
     else if (params.ttl !== undefined && params.ttlMs === undefined) params.ttlMs = parseClaimTtlMs(params.ttl);
+    if (newWindow) params.newWindow = true;
+    if (windowWidth !== undefined) params.windowWidth = Number(windowWidth);
+    if (windowHeight !== undefined) params.windowHeight = Number(windowHeight);
+    if (params.newWindow === true && (tabId !== undefined || params.tabId !== undefined)) {
+      invalidInput("claim 不能同时指定 --new-window 和 --tab。");
+    }
     params.source ??= process.env.CODEX_THREAD_ID ? `codex:${process.env.CODEX_THREAD_ID}` : process.env.CLAUDE_CODE_SESSION_ID ? `claude:${process.env.CLAUDE_CODE_SESSION_ID}` : undefined;
+  }
+  if (allowActivate && (method === "screenshot" || method === "observe")) {
+    params.allowActivate = true;
   }
   if (output && method === "observe") {
     if (params.screenshot === false) invalidInput("observe --output 需要截图，不能同时指定 screenshot:false。");
@@ -231,7 +371,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
   if (method === "switch" || method === "closeTab" || params.tabId !== undefined) params.tabId = positiveTabId(params.tabId);
   if (newTab) params.newTab = true;
   if (activeTab) params.activeTab = true;
-  if (method === "claim" && params.tabId === undefined && params.newTab === undefined && !params.activeTab && !params.useCurrentTab) {
+  if (method === "claim" && params.tabId === undefined && params.newTab === undefined && params.newWindow !== true && !params.activeTab && !params.useCurrentTab) {
     params.newTab = true;
   }
   await ensureBrowserService(root);
@@ -257,11 +397,12 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
     // screenshot/observe would create a different visual state. Keep image bytes
     // out of the text tool result; the calling Agent opens this local artifact.
     process.stdout.write(JSON.stringify({ ok: true, requestId, result: { ...result, screenshotDataUrl: undefined, screenshotPath: written.path } }) + "\n");
+    return 0;
   } else if (method === "screenshot") {
     if (typeof result?.data !== "string") {
       if (output) throw new Error("--output 仅支持截图。");
       process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
-      return;
+      return 0;
     }
     const written = await writeScreenshotOutput({
       data: result.data,
@@ -272,7 +413,28 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       allowOverwriteExplicit: true
     });
     process.stdout.write(JSON.stringify({ ok: true, requestId, path: written.path, capturedAt: result.capturedAt, stable: result.stable, coordinateObservation: false }) + "\n");
-  } else process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
+    return 0;
+  } else if (method === "assert") {
+    if (result?.passed === false) {
+      const reasons = Array.isArray(result.failures) ? result.failures.map((f: any) => f.reason || f.name).join("; ") : "页面断言失败";
+      throw Object.assign(
+        new NativeControlError("NATIVE_ASSERTION_FAILED", `断言未通过：${reasons}`, controlRecovery("NATIVE_ASSERTION_FAILED")),
+        { partialResult: result, requestId, sessionId }
+      );
+    }
+    process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
+    return 0;
+  } else if (method === "batch") {
+    process.stdout.write(JSON.stringify({ ok: Boolean(result?.ok), requestId, result }) + "\n");
+    if (result?.ok === false) {
+      process.exitCode = 1;
+      return 1;
+    }
+    return 0;
+  } else {
+    process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
+    return 0;
+  }
 }
 export function reportNativeControlError(error: unknown): void {
   const result = nativeControlError(error);

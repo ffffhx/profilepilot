@@ -77,8 +77,9 @@ remain compatible. A takeover/conflict never triggers a switch to another route.
 `;
 
 const VALUE_OPTIONS = new Set([
-  "--session", "--profile", "--root", "--request-id", "--output", "--params", "--params-file",
-  "--tab", "--cdp-session", "--timeout", "--format", "--log-level", "--target", "--controller", "--task", "--ttl"
+  "--session", "--profile", "--root", "--request-id", "--output", "--out", "--params", "--params-file",
+  "--tab", "--cdp-session", "--timeout", "--format", "--log-level", "--target", "--controller", "--task", "--ttl",
+  "--window-width", "--window-height"
 ]);
 const INTERNAL_COMMANDS = new Set(["use", "profiles", "readiness", "status", "handoff", "wait-control", "resume", "complete", "release", "close", "cdp", "extension", "device", "bifrost"]);
 const LOCAL_COMMANDS = new Set(["help", "version", "skills"]);
@@ -222,7 +223,10 @@ export async function runBrowserCli(
       const result = command === "wait-control" ? await waitForBrowserControl(options) : await createBrowserDoctor(options);
       io.stdout.write(JSON.stringify({ ok: true, result }) + "\n"); return 0;
     }
-    if (route.connection === "extension") { await (runtime.extension || runExtensionCli)(route.args); return 0; }
+    if (route.connection === "extension") {
+      const code = await (runtime.extension || runExtensionCli)(route.args);
+      return typeof code === "number" ? code : 0;
+    }
     if (command === "doctor") { route.args[route.commandIndex] = command = "readiness"; }
     if (!command && !route.args.includes("--version") && !route.args.includes("-V")) invalid("需要浏览器命令；运行 ppilot browser --help 查看用法。");
     // A trailing output switch is harmless for fixed-arity commands. Preserve

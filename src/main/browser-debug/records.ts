@@ -38,13 +38,31 @@ export function statusMatcher(input: unknown): (status?: number) => boolean {
   if (lo! > hi!) invalid('status range is reversed');
   return status => status !== undefined && status >= lo! && status <= hi!;
 }
+export function globToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(`^${escaped}$`);
+}
+export function findResponseLogId(headers?: Record<string, string>): string | undefined {
+  if (!headers) return undefined;
+  const targets = ['x-tt-logid', 'x-request-id', 'x-trace-id', 'x-b3-traceid'];
+  const entries = Object.entries(headers);
+  for (const name of targets) {
+    const found = entries.find(([k]) => k.toLowerCase() === name);
+    if (found && found[1]) return found[1];
+  }
+  return undefined;
+}
 export function requestPredicate(p: Record<string, any>): (r: RequestRecord) => boolean {
   const status = statusMatcher(p.status);
   const filter = p.filter === undefined ? '' : string(p.filter, 'filter');
+  const matchPattern = p.match === undefined ? '' : string(p.match, 'match');
+  const matchRegex = matchPattern ? (/[*?]/.test(matchPattern) ? globToRegExp(matchPattern) : undefined) : undefined;
   const method = p.method === undefined ? '' : string(p.method, 'method',32).toUpperCase();
   const types = p.type === undefined ? [] : string(p.type,'type',256).toLowerCase().split(',').map(v=>v.trim());
   if (p.failed !== undefined && typeof p.failed !== 'boolean') invalid('failed must be boolean');
-  return r => (!filter || r.url.includes(filter)) && (!method || r.method.toUpperCase() === method) &&
+  return r => (!filter || r.url.includes(filter)) &&
+    (!matchPattern || (matchRegex ? matchRegex.test(r.url) : r.url.includes(matchPattern))) &&
+    (!method || r.method.toUpperCase() === method) &&
     (!types.length || types.includes(r.type.toLowerCase())) && status(r.status) &&
     (p.failed === undefined || (r.state === 'failed' || (r.status ?? 0) >= 400) === p.failed);
 }
@@ -68,9 +86,21 @@ export function preview(value: any, depth = 0): string {
   }
   return short(value.description || value.className || value.type);
 }
-export function requestSummary(r: RequestRecord) {
+export function requestSummary(r: RequestRecord, options: { includeHeaders?: boolean; includeBody?: boolean; textLimit?: number } = {}) {
   const { requestHeaders, responseHeaders, postData, timing, body, session, timestamp, responseAt, finishedAt, ...summary } = r;
-  return { ...summary, body: { ...body, text: undefined } };
+  const includeHeaders = options.includeHeaders === true || options.includeBody === true;
+  const includeBody = options.includeBody === true;
+  const textLimit = options.textLimit ?? 16000;
+  const bodyText = includeBody && !body.base64Encoded && typeof body.text === 'string'
+    ? body.text.slice(0, textLimit)
+    : undefined;
+  const logId = includeHeaders ? findResponseLogId(responseHeaders) : undefined;
+  return {
+    ...summary,
+    ...(includeHeaders ? { requestHeaders, responseHeaders: responseHeaders || {}, ...(postData !== undefined ? { postData } : {}), ...(logId ? { logId } : {}) } : {}),
+    body: { ...body, text: bodyText },
+    ...(includeBody ? { ...(postData !== undefined ? { requestBody: postData } : {}), ...(bodyText !== undefined ? { responseBody: bodyText } : {}) } : {})
+  };
 }
 const headers = (h: Record<string,string> = {}) => Object.entries(h).map(([name,value])=>({name,value}));
 export function harEntry(r: RequestRecord) {

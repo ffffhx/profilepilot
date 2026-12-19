@@ -10,6 +10,8 @@ import { parseCommonBrowserAction } from "../../shared/browser-contract";
 import { BrowserDebugSession } from '../browser-debug/session';
 import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
+import { runBrowserAssertions } from '../native-control/assert';
+import { splitLongFlag } from '../cli-flag-parser';
 
 const OBSERVE_AFTER_COMMAND = new Set(['action', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
@@ -401,7 +403,8 @@ export class BrowserEngine {
       case "download": return this.download(arg(0, "selector"), path.resolve(arg(1, "download path")));
       case "cookies": return this.cookies(args);
       case "storage": return this.storage(args);
-      case "network": case "debug": case "profiler": return this.debugCommand(verb,args);
+      case "network": case "route": case "debug": case "profiler": return this.debugCommand(verb,args);
+      case "assert": return this.assertPage(args);
       case "dialog": {
         if (!args[0] || args[0] === "status") {
           return {
@@ -908,7 +911,7 @@ export class BrowserEngine {
   }
   private async screenshot(args: string[]): Promise<any> {
     const { page, frame } = this.current();
-    const destination = path.resolve(option(args, "--output") || (args[0] && !args[0].startsWith("-") ? args[0] : path.join(option(args, "--screenshot-dir") || os.tmpdir(), `profilepilot-${randomUUID()}.png`)));
+    const destination = path.resolve(option(args, "--output", "--out") || (args[0] && !args[0].startsWith("-") ? args[0] : path.join(option(args, "--screenshot-dir") || os.tmpdir(), `profilepilot-${randomUUID()}.png`)));
     await mkdir(path.dirname(destination), { recursive: true });
     const quality = option(args, "--screenshot-quality", "--quality");
     const type = option(args, "--screenshot-format") || (/\.jpe?g$/i.test(destination) ? "jpeg" : "png");
@@ -1024,6 +1027,50 @@ export class BrowserEngine {
       default: throw new EngineError("Unknown browser setting", "BROWSER_INVALID_ARGUMENTS");
     }
     return {};
+  }
+  private async assertPage(args: string[]): Promise<any> {
+    const { frame } = this.current();
+    const params: Record<string, any> = {};
+    const texts: string[] = [];
+    const notTexts: string[] = [];
+    const selectors: string[] = [];
+    const rest = [...args];
+    while (rest.length) {
+      const arg = rest.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) throw new EngineError(`assert does not accept positional argument: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+      const key = parsed.flag;
+      const val = () => {
+        const v = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
+        if (v === undefined) throw new EngineError(`${key} requires a value`, "BROWSER_INVALID_ARGUMENTS");
+        return v;
+      };
+      if (key === "--no-console-errors") params.noConsoleErrors = true;
+      else if (key === "--no-page-errors") params.noPageErrors = true;
+      else if (key === "--no-network-errors") params.noNetworkErrors = true;
+      else if (key === "--no-horizontal-overflow") params.noHorizontalOverflow = true;
+      else if (key === "--visible") params.visible = true;
+      else if (key === "--overflow-tolerance") params.overflowTolerance = Number(val());
+      else if (key === "--since") params.sinceCursor = Number(val());
+      else if (key === "--text") texts.push(val());
+      else if (key === "--not-text") notTexts.push(val());
+      else if (key === "--selector") selectors.push(val());
+      else if (key === "--url") params.url = val();
+      else if (key === "--title") params.title = val();
+      else throw new EngineError(`Unknown assert option: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+    }
+    if (texts.length) params.text = texts;
+    if (notTexts.length) params.notText = notTexts;
+    if (selectors.length) params.selector = selectors;
+    const result = await runBrowserAssertions(params, {
+      evaluate: (expression) => frame.evaluate(expression),
+      getDebugSummary: (sinceCursor) => this.debug?.summary({ sinceCursor })
+    });
+    if (!result.passed) {
+      const reasons = result.failures.map((f) => f.reason || f.name).join("; ");
+      throw Object.assign(new EngineError(`Assertion failed: ${reasons}`, "BROWSER_ASSERTION_FAILED"), { partialResult: result });
+    }
+    return result;
   }
   private async state(args: string[]): Promise<any> {
     const { context } = this.current();

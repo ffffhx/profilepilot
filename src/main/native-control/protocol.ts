@@ -1,6 +1,7 @@
 export const NATIVE_CONTROL_METHODS = [
   "status", "tabs", "tabs.cleanup", "claim", "observe", "read", "action", "pointer", "screenshot",
-  "open", "switch", "newTab", "closeTab", "dialog", "cdp", "debug", "network", "console", "errors", "trace", "profiler", "events", "history", "download", "control", "sites", "site",
+  "open", "switch", "newTab", "closeTab", "dialog", "cdp", "debug", "network", "route", "console", "errors", "trace", "profiler", "events", "history", "download", "control", "sites", "site",
+  "batch", "assert", "record",
   "cookies.export", "cookies.import",
   "extension-ui", "extension.reload", "downloads.start", "downloads.search", "downloads.wait", "downloads.cancel", "downloads.disarm"
 ] as const;

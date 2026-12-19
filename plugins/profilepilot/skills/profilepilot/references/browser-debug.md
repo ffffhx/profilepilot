@@ -6,15 +6,15 @@ the interaction: earlier traffic cannot be recovered. Queries do not invoke a mo
 The extension route requires extension 0.2.14+ with the `debugCapture` capability.
 
 ```text
-debug start
-network requests --filter /api --type fetch,xhr --method POST --status 4xx --limit 50
+debug start [--capture-bodies]
+network requests --filter /api --match "*/api/v2/*" --type fetch,xhr --method POST --status 4xx --include-headers --include-body --full --limit 50
 network request REQUEST_ID --offset 0 --text-limit 16000
 console --filter failed --level error
 errors --since CURSOR
 debug status
 ```
 
-Filters combine with AND; resource types are comma-separated alternatives.
+Filters combine with AND; resource types are comma-separated alternatives. `--match` accepts glob patterns (`*`, `?`). `--include-headers` includes `requestHeaders`, `responseHeaders`, `postData`, and convenience `logId` (from `x-tt-logid` / `x-request-id` / `x-trace-id`); `--include-body` / `--full` also fetches and returns bounded response bodies. Passing `--capture-bodies` on `debug start` retains XHR/Fetch text bodies proactively on completion before SPA navigation evicts them.
 Status accepts `404`, `4xx`, or `400-599`; `--failed` includes network failures
 and HTTP errors. Lists contain metadata, unique IDs, a cursor and `hasMore`.
 Continue with `--since CURSOR`. Details include request/response headers and a
@@ -46,20 +46,19 @@ export writes an artifact. Export paths use exclusive creation and never
 silently replace an existing file. HAR may contain the selected requests'
 headers, request data and response bodies; choose the task's scope accordingly.
 
-## Reproduce failures
+## Reproduce failures & slow networks (`route`)
 
 ```text
-network route "*/api/example" --body '{"available":false}' --status 503
-network route "*/api/example" --abort
-network routes
-network unroute "*/api/example"
+route --match "*/api/example*" --delay 2500
+route --match "*/api/example*" --status 409 --body '{"error":"conflict"}' --headers '{"x-tt-logid":"mock-1"}'
+route --match "*/api/example*" --status 501
+route --match "*/api/example*" --abort
+route list
+route clear "*/api/example*"
+route clear
 ```
 
-URL patterns support `*` and `?`. Optional `--type` restricts resource types.
-The newest matching route wins. `network unroute` without a pattern removes
-all routes. These intercept requests from the selected tab and attached child
-frames, not browser-wide traffic. Service Worker/cache paths that do not reach
-the network may bypass interception. Use fresh requests when validating mocks.
+`network route` / `network routes` / `network unroute` remain fully compatible aliases. URL patterns support `*` and `?`. `--delay <ms>` (0–120000 ms) injects slow-network latency alone (forwarding to the real backend via `Fetch.continueRequest` after the delay) or combined with `--status`/`--body`/`--abort`. Optional `--type` restricts resource types. The newest matching route wins. `route clear` without a pattern removes all routes. These intercept requests from the selected tab and attached child frames, not browser-wide traffic. Service Worker/cache paths that do not reach the network may bypass interception. Use fresh requests when validating mocks.
 
 ## Performance and lifecycle
 

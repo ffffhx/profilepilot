@@ -25,6 +25,10 @@ function visualReadTimedOut(error: unknown): boolean {
   return error instanceof Error && error.message === "截图无响应，已停止等待。" &&
     (code === undefined || code === "NATIVE_RENDER_UNAVAILABLE");
 }
+function isCaptureGuardRefusal(error: unknown): boolean {
+  const code = (error as { code?: unknown })?.code;
+  return code === "NATIVE_RENDER_UNAVAILABLE" && !visualReadTimedOut(error);
+}
 const visualStateExpression = "({url:location.href,document:performance.timeOrigin,width:innerWidth,height:innerHeight,x:scrollX,y:scrollY,scale:visualViewport?.scale||1,scrollWidth:document.documentElement.scrollWidth,scrollHeight:document.documentElement.scrollHeight})";
 
 /** Frame ownership follows the extension's debugger session tree, never a
@@ -209,8 +213,8 @@ export class NativePage {
           // This image is only a compositor pulse, not the requested output.
           // Chrome can paint/dispatch rAF while its image read times out. Poll
           // the same registered barrier before deciding whether paint failed.
-          // Never hide a real ownership/disconnect error or a candidate PNG
-          // failure; the next poll still passes through the owned CDP route.
+          // Never hide a real ownership/disconnect error or crash-guard refusal.
+          if (isCaptureGuardRefusal(error)) throw error;
           if (!visualReadTimedOut(error)) throw error;
         }
       }
@@ -252,17 +256,24 @@ export class NativePage {
   }
   async captureScreenshot(task: BrowserTask, params: Record<string, unknown> = {}, allowDynamic = false): Promise<{ result: any; visual: any; capturedAt: string; stable: boolean; captureState: unknown }> {
     if ((await this.visualState(task)).url === "about:blank") throw new NativePaintError("当前是空白任务页，没有可截图的内容。请先打开目标网站。");
+    const { allowActivate, ...restParams } = params;
+    const captureParams: Record<string, unknown> = {
+      format: "png",
+      captureBeyondViewport: false,
+      ...restParams,
+      ...(allowActivate === true ? { safeActivate: true } : {})
+    };
     for (let attempt = 0; attempt < 3; attempt++) {
       // A visual inspection needs a fresh compositor frame, not an entirely
       // motionless document. Coordinates still require a matching stable state.
       await this.synchronizePaint(task, undefined, !allowDynamic);
       const before = await this.captureState(task);
       let result;
-      try { result = await this.cdp(task, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false, ...params }); }
+      try { result = await this.cdp(task, "Page.captureScreenshot", captureParams); }
       catch (error) {
         // Only a known image-read timeout can consume another bounded capture
-        // attempt. The next iteration rechecks ownership, frames and DOM; no
-        // input is replayed, and a real control error always stops immediately.
+        // attempt. Crash-prevention refusals and real control errors stop immediately.
+        if (isCaptureGuardRefusal(error)) throw error;
         if (attempt < 2 && visualReadTimedOut(error)) continue;
         throw error;
       }

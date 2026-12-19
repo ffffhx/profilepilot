@@ -18,7 +18,7 @@ ppilot browser --profile native:Default --session research claim --tab 123
 ppilot browser --session research observe
 ```
 
-Replace `native:Default` and `123` with actual status/tabs results. Choose a unique session name and reuse it. Claim an explicit existing tab when known; `--new-tab` requests a new page. Extensions with `multiSession` support allow multiple concurrent sessions/Agents to share one Profile on disjoint tabs (`--tab ID` or `--new-tab`); claiming a tab already owned by another session or claiming while the Profile is under user takeover returns `NATIVE_SESSION_CONFLICT`. `connected: true` alone does not guarantee compatibility: a claim requires extension 0.2.0+ with current capabilities. For `NATIVE_EXTENSION_UPDATE_REQUIRED`, update/reload the extension, preserving pairing.
+Replace `native:Default` and `123` with actual status/tabs results. Choose a unique session name and reuse it. Claim an explicit existing tab when known; `--new-tab` requests a new background tab, and `--new-window [--window-width W --window-height H]` creates an isolated background window (`focused: false`) ideal for parallel multi-Agent E2E runs without competing for active tab focus. Extensions with `multiSession` support allow multiple concurrent sessions/Agents to share one Profile on disjoint tabs or isolated windows; claiming a tab already owned by another session or claiming while the Profile is under user takeover returns `NATIVE_SESSION_CONFLICT`. `connected: true` alone does not guarantee compatibility: a claim requires extension 0.2.0+ with current capabilities. For `NATIVE_EXTENSION_UPDATE_REQUIRED`, update/reload the extension, preserving pairing.
 
 ## Observe and act
 
@@ -34,9 +34,24 @@ Each `fast.candidates[].semantics` retains known effects, Enter effects, search/
 
 ```sh
 ppilot browser --session research action --params-file action.json
+ppilot browser --session research click e1
+ppilot browser --session research fill e2 "hello"
 ppilot browser --session research observe
-ppilot browser --session research screenshot --output page.png
+ppilot browser --session research screenshot page.png
+ppilot browser --session research screenshot --out page.png
+ppilot browser --session research assert --no-console-errors --no-page-errors --no-horizontal-overflow --text "Ready"
+ppilot browser --session research batch --file flow.yaml
+ppilot browser --session research record start --format mp4 --out demo.mp4
+ppilot browser --session research record stop
 ```
+
+`click REF` and `fill REF TEXT` are intuitive shortcuts over `action` (automatically binding the latest `observe` version while preserving server-side DOM freshness checks; pass `--version` to pin explicitly). `screenshot` accepts a positional path (`screenshot page.png`), `--out PATH`, `--output PATH`, or omits the path to auto-save. Built-in crash protection blocks stacked/overlapping `Page.captureScreenshot` calls, zero-size/discarded/frozen tabs, and background full-page captures (`captureBeyondViewport`) before touching Chrome; opt-in `--allow-activate` serializes through the per-profile focus mutex and restores the user's previous active tab immediately without stealing OS window focus.
+
+`batch` accepts JSON or YAML (`--file`, `--steps`, `--stdin`) with steps (`open`, `wait`, `observe`, `click`, `fill`, `press`, `scroll`, `screenshot`, `assert`, `route`, `network`, `eval`) in a single invocation and returns structured per-step outcomes plus a `console`/`pageErrors`/`network` summary (non-zero exit code on failure).
+
+`assert` runs one-click E2E hard checks (`--no-console-errors`, `--no-page-errors`, `--no-network-errors`, `--no-horizontal-overflow`, `--text`, `--not-text`, `--selector`, `--visible`, `--url`, `--title`), exiting non-zero with `NATIVE_ASSERTION_FAILED` and structured failure diagnostics when any check fails.
+
+`record start|stop|status` captures frames strictly from the owned tab via CDP `Page.startScreencast` (never capturing the desktop or other Chrome windows). Encodes to `mp4`/`webm`/`gif` via `ffmpeg`; if `ffmpeg` is not installed, preserves the tab-only JPEG frames + `manifest.json` with a clear install hint.
 
 On Windows PowerShell 5.1/7, use `ppilot` (the installed `ppilot.ps1` entry takes precedence) or `ppilot.ps1`. This preserves `&` in URLs and uses UTF-8 for piped text within that invocation. Check `(Get-Command ppilot).Source` if routing is unclear. Explicit `ppilot.cmd` calls still pass through cmd parsing: use `--params-file` for complex inputs. When bypassing `.ps1`, PowerShell 5.1's default native pipe encoding can turn Chinese text into `?`; prefer a UTF-8 file, or set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` locally before `--params-stdin`.
 

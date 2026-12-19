@@ -112,13 +112,15 @@ find role|text|label|placeholder|alt|title|testid QUERY ACTION [VALUE]
 find first|last SELECTOR ACTION | find nth INDEX SELECTOR ACTION
 wait SELECTOR|MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
 tab [list|new [URL]|close [ID]|ID] | window new [URL] | frame SELECTOR|main
-screenshot [PATH] [--full] [--annotate] | pdf PATH
+screenshot [PATH] [--output|--out PATH] [--full] [--annotate] | pdf PATH
 eval JS | eval --stdin | eval -b BASE64
 download SELECTOR PATH | cookies [set NAME VALUE|clear]
 storage local|session [KEY|set KEY VALUE|clear]
-network route PATTERN [--abort|--body TEXT] | network unroute PATTERN
+route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body TEXT] [--abort] | route list | route clear [GLOB]
+network route PATTERN [--delay MS] [--abort|--body TEXT] | network unroute PATTERN
+assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--selector CSS]
 debug start|status|stop
-network requests [--filter TEXT --type fetch,xhr --method POST --status 4xx --failed --since N --limit N]
+network requests [--filter TEXT --match GLOB --type fetch,xhr --method POST --status 4xx --failed --include-headers --include-body --full --since N --limit N]
 network request ID [--offset N --text-limit N --no-body] | network clear | network routes
 network har start [--content text|all|none] | network har stop [PATH]
 profiler start | profiler stop [PATH] (Chrome performance trace JSON)

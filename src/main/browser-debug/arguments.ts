@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { invalid } from './records';
 import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
 
-export const debugMethods = ['debug','network','console','errors','trace','profiler'];
+export const debugMethods = ['debug','network','route','console','errors','trace','profiler'];
 /** Shared by the extension CLI and Gateway engine. JSON is useful for headers and categories. */
 export function parseDebugArgs(method:string,input:string[],initial:Record<string,any>={}):Record<string,any>{
   const args=[...input];let p={...initial};
@@ -17,9 +17,16 @@ export function parseDebugArgs(method:string,input:string[],initial:Record<strin
     if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))invalid('params must be an object');
     p={...p,...parsed};
   }
-  const strings:Record<string,string>={'--filter':'filter','--type':'type','--method':'method','--status':'status','--level':'level','--body':'body','--content-type':'contentType','--content':'content','--output':'path','--id':'id'};
-  const numbers:Record<string,string>={'--limit':'limit','--since':'since','--offset':'offset','--text-limit':'textLimit'};
-  const bools:Record<string,string>={'--clear':'clear','--failed':'failed','--abort':'abort','--details':'details'};
+  const strings:Record<string,string>={
+    '--filter':'filter','--match':'match','--type':'type','--method':'method','--status':'status',
+    '--level':'level','--body':'body','--content-type':'contentType','--content':'content',
+    '--output':'path','--out':'path','--id':'id','--headers':'headers'
+  };
+  const numbers:Record<string,string>={'--limit':'limit','--since':'since','--offset':'offset','--text-limit':'textLimit','--delay':'delayMs'};
+  const bools:Record<string,string>={
+    '--clear':'clear','--failed':'failed','--abort':'abort','--details':'details',
+    '--include-headers':'includeHeaders','--include-body':'includeBody','--full':'full','--capture-bodies':'captureBodies'
+  };
   const positionals:string[]=[];
   while(args.length){
     const arg=args.shift()!;
@@ -35,12 +42,28 @@ export function parseDebugArgs(method:string,input:string[],initial:Record<strin
       }else invalid(`Unknown debug option ${arg}`);
     }else positionals.push(arg);
   }
-  if(method==='network'){
+  if(method==='route'){
+    const sub=positionals[0];
+    if(sub==='clear'||sub==='unroute'){
+      positionals.shift();
+      p.action='unroute';
+      if(positionals.length)p.url=positionals.shift();
+    }else if(sub==='list'||sub==='routes'){
+      positionals.shift();
+      p.action='routes';
+    }else{
+      p.action='route';
+      if(positionals.length)p.url=positionals.shift();
+    }
+    if(p.match!==undefined && p.url===undefined)p.url=p.match;
+    if(p.action==='route'&&p.status!==undefined)p.status=Number(p.status);
+  }else if(method==='network'){
     if(positionals.length)p.action=positionals.shift();
     p.action??='requests';
     if(p.action==='har'){if(positionals.length)p.operation=positionals.shift();if(positionals.length)p.path=positionals.shift();}
     else if(p.action==='request'&&positionals.length)p.id=positionals.shift();
     else if(['route','unroute'].includes(p.action)&&positionals.length)p.url=positionals.shift();
+    if(['route','unroute'].includes(p.action)&&p.match!==undefined&&p.url===undefined)p.url=p.match;
     if(p.action==='route'&&p.status!==undefined)p.status=Number(p.status);
   }else if(['debug','trace','profiler'].includes(method)){
     if(positionals.length)p.action=positionals.shift();

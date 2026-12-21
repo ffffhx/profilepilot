@@ -9,7 +9,7 @@ import { isAgentOverlayClient } from "./agent-overlay";
 import { type GatewayControlResponse } from "./browser-gateway-client";
 import { makeCdpUrl, requestCdpTargets } from "./cdp-client";
 import { resolveCdpContention } from "./cdp-contention";
-import { frontmostMacProcessId, getDirectChromeCommand, makeIsolatedProfileId, makeIsolatedSubProfileId, makeNativeProfileId, nativeChromeUserDataDir, normalizeBrowserKind, readIsolatedProfileUserName, resolveIsolatedProfileDataPath, scanChromeProfilesInDir, scanNativeChromeProfiles } from "./chrome-launch";
+import { frontmostMacProcessId, getDirectChromeCommand, makeIsolatedProfileId, makeIsolatedSubProfileId, makeNativeProfileId, nativeChromeUserDataDir, normalizeBrowserKind, readIsolatedProfileUserName, resolveIsolatedProfileDataPath, scanChromeProfilesInDir, scanNativeChromeProfilesWithStatus } from "./chrome-launch";
 import { isSameFilesystemPath, isSafePathSegment } from "./fs-util";
 import { RuntimeProfile } from "./internal-types";
 import { addRuntimeProcess, attachListeningPorts, createControlRuntimeScan, emptyRuntimeProfile, findExternalChromeInstances, getCdpClientsByPort, getOpenProfilePidsByPath, isGoogleChromeMainProcess, isImplicitDefaultChromeProcess, listRuntimeProcesses, makeNativeRuntimeKey, mergeRuntimeProfiles, parseProfileDirectoryFlag, parseUserDataDirFlag, type RuntimeScanOptions, type ControlDiscovery } from "./process-scan";
@@ -67,7 +67,12 @@ export class ProfileStateReader {
     const gatewayStatus = await this.input.readGatewayStatus();
     const registry = await this.input.loadRegistry(strict);
     const scan: RuntimeScanOptions = strict ? await createControlRuntimeScan(options.windowsSample) : {};
-    const nativeChromeProfiles = strict ? await this.scanProfilesForControl(nativeChromeUserDataDir()) : await scanNativeChromeProfiles();
+    // Display collection keeps the reason a system profile list is empty, so an
+    // unreadable Local State is not presented as "no system profiles".
+    const nativeScan = strict
+      ? { profiles: await this.scanProfilesForControl(nativeChromeUserDataDir()), metadata: null }
+      : await scanNativeChromeProfilesWithStatus();
+    const nativeChromeProfiles = nativeScan.profiles;
     const nativePaths = nativeChromeProfiles.map((profile) => profile.path);
     const isolatedPaths = registry.profiles.map((profile) => this.isolatedProfilePath(profile));
     const runtime = await this.getRuntime(nativePaths.concat(isolatedPaths), nativeChromeProfiles, scan);
@@ -271,6 +276,7 @@ export class ProfileStateReader {
       nativeProfileCount: nativeProfiles.length,
       isolatedProfileCount: rows.isolatedCount,
       nativeChromeProfiles,
+      ...(nativeScan.metadata ? { nativeProfileListRead: nativeScan.metadata } : {}),
       runningProfiles,
       currentProfile: runningProfiles[0] || lastLaunchedProfile,
       chromeLauncher: this.getLauncherLabel(),

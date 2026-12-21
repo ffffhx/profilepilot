@@ -2,11 +2,16 @@ import type { NativeBrowserState } from "../shared/tasks";
 import type { PublicProfile } from "../shared/types";
 import type { NativeBrowserServiceState } from "../shared/browser-connection";
 import { nativeConnectionPresentation, nativeInstallationMessage } from "./native-connection-presentation";
+import { extensionOnlyNativeProfiles } from "./native-extension-only";
+import type { NativeProfileListRead } from "../shared/types";
 
 const escape = (value: string): string => value.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
 export interface NativePairing { profileId: string; code: string; expiresAt: string }
-export function nativeBrowserSettings(profiles: PublicProfile[], states: NativeBrowserState[], pairing?: NativePairing, authorization?: { profileId: string; expiresAt: string }, installations: Array<{ profileId: string; stage: string; message: string }> = [], service?: NativeBrowserServiceState): string {
+export function nativeBrowserSettings(profiles: PublicProfile[], states: NativeBrowserState[], pairing?: NativePairing, authorization?: { profileId: string; expiresAt: string }, installations: Array<{ profileId: string; stage: string; message: string }> = [], service?: NativeBrowserServiceState, metadata?: NativeProfileListRead): string {
   const native = profiles.filter(p => p.source === "native");
+  // Paired profiles the extension reports but the local profile list lacks:
+  // status and unpairing only — they cannot be selected for a new authorization.
+  const extensionOnly = extensionOnlyNativeProfiles(profiles, states, metadata);
   const authorizedBrowser = states.find(s => s.profileId === authorization?.profileId);
   const serviceUnavailable = service?.status === "disconnected" || service?.status === "connecting";
   return `<section class="panel native-browser-settings"><div class="panel-header"><h2>连接系统 Chrome</h2><span class="pill">浏览器扩展</span></div>
@@ -21,6 +26,6 @@ export function nativeBrowserSettings(profiles: PublicProfile[], states: NativeB
     <div class="native-connections" aria-live="polite">${native.map(p => {
       const state = states.find(s => s.profileId === p.id);
       return `<div class="item"><div class="task-row-copy"><strong>${escape(p.name)}</strong><p class="muted">${escape(nativeConnectionPresentation(state, service).status)}${state?.connected && !serviceUnavailable && state.tabTitle ? ` · ${escape(state.tabTitle)}` : ""}</p></div>${state ? `<button type="button" class="danger" data-disconnect-native="${escape(p.id)}">断开配对</button>` : ""}</div>`;
-    }).join("")}</div><small>默认在后台操作页面，不主动切走你正在浏览的标签页。Chrome 内部页面及系统弹窗仍受浏览器限制；必要时任务会说明原因。可在扩展的“网站与确认设置”中禁止个别网站或启用逐次确认。关闭应用或扩展断线会停止操作。</small>
+    }).join("")}${extensionOnly.map(item => `<div class="item" data-extension-only="${escape(item.profileId)}"><div class="task-row-copy"><strong>${escape(item.dirName)}</strong><p class="muted">${escape(nativeConnectionPresentation(item.state, service).status)} · 未读取到本机 Profile 信息</p></div><button type="button" class="danger" data-disconnect-native="${escape(item.profileId)}">断开配对</button></div>`).join("")}</div><small>默认在后台操作页面，不主动切走你正在浏览的标签页。Chrome 内部页面及系统弹窗仍受浏览器限制；必要时任务会说明原因。可在扩展的“网站与确认设置”中禁止个别网站或启用逐次确认。关闭应用或扩展断线会停止操作。</small>
   </section>`;
 }

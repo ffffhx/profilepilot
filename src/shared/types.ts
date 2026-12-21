@@ -527,6 +527,16 @@ export interface NativeChromeProfile {
   isDefault: boolean;
 }
 
+/**
+ * Outcome of reading the system Chrome profile list (Local State). Only an
+ * error code is exposed — never the path or file contents.
+ */
+export type NativeProfileListReadStatus = "ok" | "missing" | "permission_denied" | "read_error" | "invalid";
+export interface NativeProfileListRead {
+  status: NativeProfileListReadStatus;
+  errorCode: string | null;
+}
+
 export interface ExternalChromeInstance {
   userDataDir: string;
   label: string;
@@ -644,6 +654,8 @@ export interface AppState {
   nativeProfileCount: number;
   isolatedProfileCount: number;
   nativeChromeProfiles: NativeChromeProfile[];
+  /** Absent on older producers; treat as "ok". */
+  nativeProfileListRead?: NativeProfileListRead;
   runningProfiles: PublicProfile[];
   currentProfile: PublicProfile | null;
   chromeLauncher: string;

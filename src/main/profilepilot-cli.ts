@@ -884,7 +884,7 @@ function writeCliOutput(
   stream.write(formatHumanSuccess(payload as ProfilePilotManagementResponse, action));
 }
 
-function formatHumanSuccess(response: ProfilePilotManagementResponse, action?: ProfilePilotManagementCommand["action"]): string {
+export function formatHumanSuccess(response: ProfilePilotManagementResponse, action?: ProfilePilotManagementCommand["action"]): string {
   if (!response.ok) return "";
   const data = response.data as Record<string, unknown>;
   if (action === "ping") {
@@ -896,13 +896,17 @@ function formatHumanSuccess(response: ProfilePilotManagementResponse, action?: P
   }
   if (action === "profile.list") {
     const profiles = Array.isArray(data.profiles) ? data.profiles as Array<Record<string, unknown>> : [];
-    if (!profiles.length) return "没有可用 Profile。\n";
+    const metadata = data.native_profile_metadata as { status?: unknown; error_code?: unknown } | undefined;
+    const note = metadata && typeof metadata.status === "string"
+      ? `注意：未能读取系统 Chrome 的 Profile 清单（${metadata.status === "permission_denied" ? "无读取权限" : metadata.status === "invalid" ? "清单格式无法识别" : `读取失败${typeof metadata.error_code === "string" ? ` ${metadata.error_code}` : ""}`}），系统 Profile 可能未列出；已连接的扩展 Profile 可用 ppilot browser status 查看。\n`
+      : "";
+    if (!profiles.length) return `没有可用 Profile。\n${note}`;
     const rows = profiles.map((profile) => {
       const state = profile.running ? "运行中" : "未运行";
       const access = profile.agent_access === "blocked" ? "Agent 禁止" : "Agent 可用";
       return `${profile.is_agent_default ? "[默认] " : ""}${state.padEnd(5)}  ${access.padEnd(8)}  ${String(profile.name)}  ${String(profile.id)}`;
     });
-    return `${rows.join("\n")}\n`;
+    return `${rows.join("\n")}\n${note}`;
   }
   if (action === "profile.default") {
     const saved = data.saved as { id: string; name: string } | null;

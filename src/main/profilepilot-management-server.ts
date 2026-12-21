@@ -248,7 +248,11 @@ export async function executeProfilePilotManagementCommand(
   }
   if (command.action === "profile.list") {
     const state = await manager.getState();
-    return { defaultProfile: state.defaultProfile || null, profiles: state.profiles.map(profile => ({ ...toManagementProfile(profile, options.getTaskService?.()?.profileAvailability(profile.id)), is_agent_default: profile.id === state.defaultProfile?.id })) };
+    const metadata = state.nativeProfileListRead;
+    // Only report a failed system-profile read; ok/missing keep the response unchanged.
+    const nativeProfileListRead = metadata && metadata.status !== "ok" && metadata.status !== "missing"
+      ? { native_profile_metadata: { status: metadata.status, error_code: metadata.errorCode } } : {};
+    return { defaultProfile: state.defaultProfile || null, profiles: state.profiles.map(profile => ({ ...toManagementProfile(profile, options.getTaskService?.()?.profileAvailability(profile.id)), is_agent_default: profile.id === state.defaultProfile?.id })), ...nativeProfileListRead };
   }
   if (command.action === "profile.get") {
     const state = await manager.getState();

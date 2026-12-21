@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import type { GatewayControlEvent } from "./browser-gateway-control";
@@ -354,11 +354,31 @@ export function subscribeBrowserGatewayEvents(
   };
 }
 
+export function resolveBrowserGatewayDaemonScriptPath(
+  baseDir = __dirname,
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (candidate: string) => boolean = existsSync
+): string {
+  const explicit = env.PROFILEPILOT_GATEWAY_DAEMON_PATH?.trim();
+  if (explicit) return path.resolve(explicit);
+  const candidates = [
+    path.join(baseDir, "browser-gateway-daemon.cjs"),
+    path.join(baseDir, "browser-gateway-daemon.js"),
+    path.join(baseDir, "..", "main", "browser-gateway-daemon.cjs"),
+    path.join(baseDir, "..", "main", "browser-gateway-daemon.js")
+  ];
+  for (const candidate of candidates) {
+    if (fileExists(candidate)) return candidate;
+  }
+  return path.join(baseDir, "browser-gateway-daemon.js");
+}
+
 interface GatewayStartOptions {
   homeDir?: string;
   runtimePath?: string;
   daemonScriptPath?: string;
   timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
 }
 const pendingStarts = new Map<string, Promise<GatewayControlResponse>>();
 
@@ -404,8 +424,9 @@ async function startBrowserGateway(options: GatewayStartOptions): Promise<Gatewa
   }
   const root = browserGatewayRoot(homeDir);
   mkdirSync(root, { recursive: true });
+  const effectiveEnv = options.env || process.env;
   const runtimePath = options.runtimePath || process.execPath;
-  const daemonScriptPath = options.daemonScriptPath || path.join(__dirname, "browser-gateway-daemon.js");
+  const daemonScriptPath = options.daemonScriptPath || resolveBrowserGatewayDaemonScriptPath(__dirname, effectiveEnv);
   let spawnError: Error | undefined;
   const launch = () => {
     const child = spawn(runtimePath, [daemonScriptPath], {
@@ -413,7 +434,7 @@ async function startBrowserGateway(options: GatewayStartOptions): Promise<Gatewa
       windowsHide: true,
       stdio: "ignore",
       env: {
-        ...process.env,
+        ...effectiveEnv,
         HOME: homeDir,
         ELECTRON_RUN_AS_NODE: "1",
         PROFILEPILOT_GATEWAY_HOME: homeDir

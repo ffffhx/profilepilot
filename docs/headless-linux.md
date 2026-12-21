@@ -1,0 +1,126 @@
+# ProfilePilot on Headless Linux
+
+ProfilePilot supports running on headless Linux servers and DevBoxes **without Electron**. It uses pure Node.js (`>= 22.13.0`), the standalone `browser-gateway-daemon`, persistent Chrome/Chromium profiles (`--user-data-dir`), and the bundled TypeScript CDP browser engine (`playwright-core`).
+
+## Requirements
+
+- **Node.js `>= 22.13.0`** (uses built-in `node:sqlite` for gateway daemon lock ownership)
+- **Google Chrome or Chromium** (`google-chrome`, `google-chrome-stable`, `chromium`, or `chromium-browser` on `PATH` or standard Linux install paths, or `CHROME_BINARY=/path/to/chrome`)
+- **Optional: `xvfb`** (only needed if you want `--headed` / `--xvfb` interactive login on a server with no `$DISPLAY` / `$WAYLAND_DISPLAY`)
+
+## Build & Package (macOS or Linux)
+
+Build the standalone, relocatable bundle (works on both Linux `x64` and `arm64`, zero native binaries):
+
+```bash
+npm run build:linux-headless
+# Output: dist/linux-headless/
+```
+
+Create a distributable tarball:
+
+```bash
+npm run dist:linux-headless
+# Output: release/profilepilot-headless-linux-<version>.tar.gz
+```
+
+Bundle layout:
+
+```text
+linux-headless/
+  bin/ppilot                             # POSIX launcher shim
+  lib/profilepilot-cli.cjs               # Standalone CLI bundle
+  lib/browser-gateway-daemon.cjs         # Standalone Browser Gateway daemon
+  browser-runtime/
+    profilepilot-browser-engine.cjs      # Bundled CDP automation engine
+    node_modules/playwright-core/        # Pure-JS CDP client
+  manifest.json
+```
+
+Deploy on any Linux host:
+
+```bash
+tar -xzf profilepilot-headless-linux-*.tar.gz -C ~/.local/
+export PATH="$HOME/.local/linux-headless/bin:$PATH"
+ppilot --version
+```
+
+## Quickstart on a Headless Linux DevBox
+
+### 1. Start and check the Gateway Daemon
+
+```bash
+ppilot gateway start --json
+ppilot gateway ping --json
+ppilot gateway status --json
+ppilot doctor --json
+```
+
+### 2. Create and launch a persistent Chrome Profile
+
+By default on Linux, profiles launch with `--headless=new`, `--disable-gpu`, `--disable-dev-shm-usage`, and `--window-size=1280,800`:
+
+```bash
+# Create an isolated persistent profile (stored under ~/.config/profilepilot/profiles/)
+ppilot browser profile create --name work --json
+
+# Launch via browser-gateway-daemon on CDP port 9223 (headless by default)
+ppilot browser profile start work --cdp 9223 --json
+
+# Verify active profiles
+ppilot browser profile list --json
+```
+
+### 3. Automate pages over CDP
+
+```bash
+ppilot browser --session devbox-task --cdp 9223 open https://example.com
+ppilot browser --session devbox-task --cdp 9223 snapshot -i
+ppilot browser --session devbox-task --cdp 9223 screenshot --output /tmp/page.png
+ppilot browser --session devbox-task --cdp 9223 complete
+```
+
+### 4. One-Time Interactive Login (`--headed` / `$DISPLAY` / `Xvfb`)
+
+If you need a one-time interactive SSO login (e.g., ByteDance SSO) into a persistent profile:
+
+```bash
+# Option A: Use an existing X11/VNC display
+DISPLAY=:1 ppilot browser profile start work --cdp 9223 --headed --json
+
+# Option B: Let ProfilePilot start a managed Xvfb display automatically
+ppilot browser profile start work --cdp 9223 --xvfb --json
+```
+
+Once signed in, stop the profile and restart it in default headless mode — cookies and session storage persist inside the profile's `--user-data-dir`:
+
+```bash
+ppilot browser profile stop work --json
+ppilot browser profile start work --cdp 9223 --json
+```
+
+### 5. Stop everything cleanly
+
+```bash
+ppilot browser profile stop work --json
+ppilot gateway stop --json
+```
+
+## Headless Focus & Handoff Behavior
+
+On headless Linux where OS window activation (`AppKit` / Win32 `SetForegroundWindow`) is unavailable:
+
+- `ppilot browser --session TASK --cdp PORT handoff` still pauses the agent session, activates the target tab over CDP (`Target.activateTarget`), and returns a clean structured result with `profile_focused: false` and `focus_skipped: "linux_window_focus_unavailable"` instead of failing.
+
+## Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `CHROME_BINARY` | Explicit path to Chrome/Chromium binary |
+| `EDGE_BINARY` / `BRAVE_BINARY` / `CHROMIUM_BINARY` | Explicit binary override per browser kind |
+| `PROFILEPILOT_HOME` | Override `~/.profilepilot` home directory (gateway socket, leases, sessions) |
+| `CPM_DATA_DIR` | Override profile registry & persistent `--user-data-dir` storage directory |
+| `PROFILEPILOT_HEADED=1` / `PROFILEPILOT_HEADLESS=0` | Default to headed launch on Linux |
+| `PROFILEPILOT_HEADLESS=1` | Force `--headless=new` |
+| `PROFILEPILOT_CHROME_NO_SANDBOX=1` | Append `--no-sandbox` (also auto-enabled when running as root `uid=0`) |
+| `XVFB_BINARY` | Explicit path to `Xvfb` binary |

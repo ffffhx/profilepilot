@@ -203,7 +203,9 @@ export async function launchBrowser(
     const displayName = browserKindDisplayName(normalizedKind);
     throw new ProfileManagerError(
       normalizedKind === "chrome"
-        ? "找不到 Google Chrome。请安装 Chrome，或通过 CHROME_BINARY 指定 chrome.exe。"
+        ? process.platform === "win32"
+          ? "找不到 Google Chrome。请安装 Chrome，或通过 CHROME_BINARY 指定 chrome.exe。"
+          : "找不到 Google Chrome / Chromium。请安装 Chrome 或 Chromium，或通过 CHROME_BINARY 指定可执行文件路径。"
         : `找不到 ${displayName}。请先安装 ${displayName}，或改用其他浏览器内核。`,
       normalizedKind === "chrome" ? "CHROME_NOT_FOUND" : "BROWSER_NOT_FOUND"
     );
@@ -233,7 +235,14 @@ export async function launchChrome(
     }
     launchDetached(executable, args);
   } else {
-    launchDetached("google-chrome", args);
+    const executable = resolveBrowserExecutable("chrome", env, process.platform);
+    if (!executable) {
+      throw new ProfileManagerError(
+        "找不到 Google Chrome / Chromium。请安装 Chrome 或 Chromium，或通过 CHROME_BINARY 指定可执行文件路径。",
+        "CHROME_NOT_FOUND"
+      );
+    }
+    launchDetached(executable, args);
   }
 }
 
@@ -252,7 +261,14 @@ export async function openChromeUrl(url: string): Promise<void> {
     }
     launchDetached(executable, [url]);
   } else {
-    launchDetached("google-chrome", [url]);
+    const executable = resolveBrowserExecutable("chrome", process.env, process.platform);
+    if (!executable) {
+      throw new ProfileManagerError(
+        "找不到 Google Chrome / Chromium。请安装 Chrome 或 Chromium，或通过 CHROME_BINARY 指定可执行文件路径。",
+        "CHROME_NOT_FOUND"
+      );
+    }
+    launchDetached(executable, [url]);
   }
 }
 
@@ -291,13 +307,25 @@ export function launchDetached(command: string, args: string[]): void {
   child.unref();
 }
 
-export async function focusProfileWindow(pids: number[], signal?: AbortSignal): Promise<boolean> {
-  if (process.platform === "win32") {
+export function isWindowFocusSupported(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "darwin" || platform === "win32";
+}
+
+export async function focusProfileWindow(
+  pids: number[],
+  signal?: AbortSignal,
+  options: { platform?: NodeJS.Platform } = {}
+): Promise<boolean> {
+  const platform = options.platform ?? process.platform;
+  if (platform === "win32") {
     signal?.throwIfAborted();
     return focusWindowsProcess(pids);
   }
-  if (process.platform !== "darwin") {
-    throw new ProfileManagerError("当前系统不支持把 Profile 窗口显示到最前面。", "FOCUS_UNSUPPORTED");
+  if (platform !== "darwin") {
+    // Headless Linux and non-macOS/Windows POSIX hosts do not support native OS
+    // window activation; degrade cleanly to a no-op instead of throwing.
+    signal?.throwIfAborted();
+    return false;
   }
 
   signal?.throwIfAborted();
@@ -467,11 +495,13 @@ export async function hasRendererProcessForProfile(profilePath: string): Promise
     });
 
     return stdout.split("\n").some((command) => {
-      return (
-        /(?:Google Chrome|Chromium|Microsoft Edge|Brave Browser|Arc|Vivaldi).*Helper \(Renderer\)/.test(command) &&
-        command.includes("--type=renderer") &&
-        command.includes(`--user-data-dir=${profilePath}`)
-      );
+      if (!command.includes("--type=renderer") || !command.includes(`--user-data-dir=${profilePath}`)) {
+        return false;
+      }
+      if (process.platform === "darwin") {
+        return /(?:Google Chrome|Chromium|Microsoft Edge|Brave Browser|Arc|Vivaldi).*Helper \(Renderer\)/.test(command);
+      }
+      return /(?:google-chrome|chrome|chromium|msedge|microsoft-edge|brave)/i.test(command);
     });
   } catch {
     return true;
@@ -526,16 +556,211 @@ export function resolveBrowserExecutable(
   }
 
   const linuxExecutables: Record<BrowserKind, string[]> = {
-    chrome: ["google-chrome", "google-chrome-stable", "chromium"],
-    edge: ["microsoft-edge", "microsoft-edge-stable"],
-    brave: ["brave-browser", "brave"],
+    chrome: ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "google-chrome-beta", "google-chrome-unstable"],
+    edge: ["microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta"],
+    brave: ["brave-browser", "brave-browser-stable", "brave"],
     chromium: ["chromium", "chromium-browser"]
   };
   for (const name of linuxExecutables[normalizedKind]) {
     const found = executableFromPath(name, env, platform, fileExists);
     if (found) return found;
   }
+  const linuxFallbackPaths: Record<BrowserKind, string[]> = {
+    chrome: [
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/google-chrome",
+      "/opt/google/chrome/chrome",
+      "/usr/local/bin/google-chrome",
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/snap/bin/chromium"
+    ],
+    edge: [
+      "/usr/bin/microsoft-edge",
+      "/usr/bin/microsoft-edge-stable",
+      "/opt/microsoft/msedge/microsoft-edge"
+    ],
+    brave: [
+      "/usr/bin/brave-browser",
+      "/opt/brave.com/brave/brave-browser",
+      "/snap/bin/brave"
+    ],
+    chromium: [
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/snap/bin/chromium",
+      "/usr/local/bin/chromium"
+    ]
+  };
+  for (const candidate of linuxFallbackPaths[normalizedKind]) {
+    if (fileExists(candidate)) return candidate;
+  }
   return null;
+}
+
+export interface LinuxDisplayResolution {
+  mode: "headless" | "headed";
+  display: string | null;
+  waylandDisplay: string | null;
+  needsXvfb: boolean;
+  headlessFlag: "--headless=new" | null;
+  reason:
+    | "non-linux"
+    | "explicit-headless"
+    | "explicit-headed"
+    | "explicit-xvfb"
+    | "env-headless"
+    | "env-headed"
+    | "linux-default-headless";
+}
+
+export interface LinuxChromeLaunchOptions {
+  headless?: boolean;
+  headed?: boolean;
+  xvfb?: boolean;
+  noSandbox?: boolean;
+  windowSize?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  uid?: number | null;
+}
+
+export function resolveXvfbExecutable(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  fileExists: (candidate: string) => boolean = existsSync
+): string | null {
+  if (platform === "win32") return null;
+  const override = env.XVFB_BINARY?.trim();
+  if (override) return override;
+  const fromPath = executableFromPath("Xvfb", env, platform, fileExists);
+  if (fromPath) return fromPath;
+  for (const candidate of ["/usr/bin/Xvfb", "/usr/local/bin/Xvfb", "/opt/X11/bin/Xvfb"]) {
+    if (fileExists(candidate)) return candidate;
+  }
+  return null;
+}
+
+export function resolveLinuxDisplayMode(options: LinuxChromeLaunchOptions = {}): LinuxDisplayResolution {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux") {
+    return {
+      mode: "headed",
+      display: null,
+      waylandDisplay: null,
+      needsXvfb: false,
+      headlessFlag: null,
+      reason: "non-linux"
+    };
+  }
+  const env = options.env ?? process.env;
+  const display = env.DISPLAY?.trim() || null;
+  const waylandDisplay = env.WAYLAND_DISPLAY?.trim() || null;
+  const hasDisplay = Boolean(display || waylandDisplay);
+
+  if (options.headless === true && (options.headed === true || options.xvfb === true)) {
+    throw new ProfileManagerError("--headless 不能与 --headed 或 --xvfb 同时指定。", "INVALID_DISPLAY_MODE");
+  }
+  if (options.xvfb === true) {
+    return {
+      mode: "headed",
+      display,
+      waylandDisplay,
+      needsXvfb: true,
+      headlessFlag: null,
+      reason: "explicit-xvfb"
+    };
+  }
+  if (options.headed === true || options.headless === false) {
+    return {
+      mode: "headed",
+      display,
+      waylandDisplay,
+      needsXvfb: !hasDisplay,
+      headlessFlag: null,
+      reason: "explicit-headed"
+    };
+  }
+  if (options.headless === true) {
+    return {
+      mode: "headless",
+      display,
+      waylandDisplay,
+      needsXvfb: false,
+      headlessFlag: "--headless=new",
+      reason: "explicit-headless"
+    };
+  }
+  const envHeaded = parseOptionalBooleanEnv(env.PROFILEPILOT_HEADED);
+  const envHeadless = parseOptionalBooleanEnv(env.PROFILEPILOT_HEADLESS);
+  if (envHeaded === true || envHeadless === false) {
+    return {
+      mode: "headed",
+      display,
+      waylandDisplay,
+      needsXvfb: !hasDisplay,
+      headlessFlag: null,
+      reason: "env-headed"
+    };
+  }
+  if (envHeadless === true) {
+    return {
+      mode: "headless",
+      display,
+      waylandDisplay,
+      needsXvfb: false,
+      headlessFlag: "--headless=new",
+      reason: "env-headless"
+    };
+  }
+  return {
+    mode: "headless",
+    display,
+    waylandDisplay,
+    needsXvfb: false,
+    headlessFlag: "--headless=new",
+    reason: "linux-default-headless"
+  };
+}
+
+export function buildLinuxChromeLaunchArgs(
+  baseArgs: readonly string[],
+  options: LinuxChromeLaunchOptions = {}
+): { args: string[]; display: LinuxDisplayResolution } {
+  const platform = options.platform ?? process.platform;
+  const display = resolveLinuxDisplayMode(options);
+  if (platform !== "linux") {
+    return { args: [...baseArgs], display };
+  }
+  const env = options.env ?? process.env;
+  const args = display.mode === "headed"
+    ? baseArgs.filter((arg) => arg !== "--headless" && !arg.startsWith("--headless="))
+    : [...baseArgs];
+
+  const hasFlag = (prefix: string): boolean => args.some((arg) => arg === prefix || arg.startsWith(`${prefix}=`));
+
+  if (display.mode === "headless") {
+    if (!hasFlag("--headless")) args.push("--headless=new");
+    if (!hasFlag("--disable-gpu")) args.push("--disable-gpu");
+    if (!hasFlag("--window-size")) args.push(`--window-size=${options.windowSize?.trim() || "1280,800"}`);
+  }
+
+  if (!hasFlag("--disable-dev-shm-usage")) args.push("--disable-dev-shm-usage");
+  if (!hasFlag("--no-default-browser-check")) args.push("--no-default-browser-check");
+
+  const uid = options.uid !== undefined
+    ? options.uid
+    : (typeof process.getuid === "function" ? process.getuid() : null);
+  const wantNoSandbox =
+    options.noSandbox === true ||
+    parseOptionalBooleanEnv(env.PROFILEPILOT_CHROME_NO_SANDBOX) === true ||
+    uid === 0;
+  if (wantNoSandbox && !hasFlag("--no-sandbox")) {
+    args.push("--no-sandbox");
+  }
+
+  return { args, display };
 }
 
 export function resolveWindowsBrowserExecutable(

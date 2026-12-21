@@ -96,6 +96,13 @@ Additional shared control rules:
 - Complete operations within the current task authorization without repeatedly asking for the same permission. A saved target or mode never grants new permissions or resumes a paused session.
 - Check the actual OS and installed tools. Use discovered IDs/ports and portable `--params-file` JSON input; do not copy fixed macOS paths, shell syntax or personal port tables to Windows.
 
+## Verification media (Redline screenshots & annotated recordings)
+
+Both browser routes (`ppilot browser` extension and `ppilot browser --cdp PORT` / `ppilot electron --cdp PORT` Gateway) support built-in UI verification media without touching the OS screen or leaving stray DOM behind:
+
+- **Redline DOM measurement & wide-context screenshots**: Pass `--redline "<CSS selectors or JSON spec>"` (or `--redline-spec-file spec.json`, optional `--redline-title`) with `--container <CSS|@ref>` / `--selector <CSS|@ref>` and `--context-padding <PX>` on `screenshot`. ProfilePilot reads live `getBoundingClientRect()` & `getComputedStyle()` (dimensions, typography, colors, radius, borders, padding, pairwise gaps), renders a CSP-safe Figma Dev Mode style Shadow DOM + SVG redline overlay with non-overlapping callout pills, captures a crisp PNG, removes the overlay in `finally`, and returns structured `redline.measurements` and `redline.gaps`.
+- **Annotated unredacted video & compact GIF recording**: Use `record start --cursor --ripple --gif --fps 12 --out demo.mp4` (add `--crisp` for high-resolution lossless PNG capture) followed by ordinary actions (`click`/`fill`/`pointer`) and `record stop`. Captures strictly from the owned tab via CDP `Page.startScreencast` (never other desktop windows), injects a smooth animated cursor trajectory + high-contrast click ripple that persists across navigations, encodes crisp unredacted H.264 `yuv420p` MP4 plus an optional compact Feishu/Meego-friendly GIF (`--gif [GIF_PATH]`), and cleans up the cursor overlay automatically on stop, suspend, or error. See [ProfilePilot Browser CLI](references/browser-extension.md) and [Gateway connection and Electron apps](references/agent-browser.md) for exact recipes.
+
 ## Installation and saved settings
 
 The app's “Install ProfilePilot CLI” entry installs the executable and these instructions for shared Agents, Codex and Claude. Updates refresh bundled instructions and preserve existing `local/` files; removal archives managed instructions and retains those files. External skills and links remain externally maintained. Profile and phone defaults are application settings shared with the CLI, outside the Skill, so updating instructions does not reset them. Backups reside under `~/.profilepilot/skill-backups/`.

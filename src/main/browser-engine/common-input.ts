@@ -6,6 +6,59 @@ import { parseCommonBrowserAction } from "../../shared/browser-contract";
 /** Resolve files in the caller's cwd, not the persistent engine's startup cwd. */
 export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin = () => readFileSync(0, "utf8")): string[] {
   const verb = args[0];
+  if (verb === "screenshot" || verb === "record") {
+    const out = [verb];
+    const pathFlags = verb === "screenshot"
+      ? new Set(["--output", "--out", "--screenshot-dir", "--redline-spec-file"])
+      : new Set(["--output", "--out"]);
+    const valueFlags = verb === "screenshot"
+      ? new Set(["--output", "--out", "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--quality", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title"])
+      : new Set(["--output", "--out", "--format", "--fps", "--quality", "--max-width", "--max-height", "--max-duration"]);
+    let positionalIndex = 0;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg.startsWith("--")) {
+        const split = arg.indexOf("=");
+        const flag = split < 0 ? arg : arg.slice(0, split);
+        if (flag === "--gif" && verb === "record") {
+          if (split >= 0) {
+            const val = arg.slice(split + 1);
+            out.push(val ? `--gif=${path.resolve(cwd, val)}` : arg);
+          } else if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
+            out.push("--gif", path.resolve(cwd, args[++i]));
+          } else {
+            out.push(arg);
+          }
+          continue;
+        }
+        if (pathFlags.has(flag)) {
+          if (split >= 0) {
+            const val = arg.slice(split + 1);
+            out.push(val ? `${flag}=${path.resolve(cwd, val)}` : arg);
+          } else if (i + 1 < args.length) {
+            out.push(flag, path.resolve(cwd, args[++i]));
+          } else {
+            out.push(flag);
+          }
+          continue;
+        }
+        out.push(arg);
+        if (split < 0 && valueFlags.has(flag) && i + 1 < args.length) {
+          out.push(args[++i]);
+        }
+        continue;
+      }
+      if (verb === "screenshot" && positionalIndex === 0 && !arg.startsWith("-")) {
+        out.push(path.resolve(cwd, arg));
+      } else if (verb === "record" && positionalIndex === 1 && !arg.startsWith("-")) {
+        out.push(path.resolve(cwd, arg));
+      } else {
+        out.push(arg);
+      }
+      positionalIndex++;
+    }
+    return out;
+  }
   const hasJsonParamFlag = args.slice(1).some((arg) =>
     arg === "--params" ||
     arg === "--params-file" ||

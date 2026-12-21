@@ -233,10 +233,10 @@ export async function runBrowserCli(
     // A trailing output switch is harmless for fixed-arity commands. Preserve
     // literal fill/eval values and option values that happen to be '--json'.
     const arity: Record<string, number> = { status: 0, readiness: 0, complete: 0, release: 0, resume: 0, handoff: 0, profiles: 0,
-      observe: 0, action: 0, snapshot: 0, screenshot: 0, open: 1, click: 1, hover: 1, fill: 2, type: 2, eval: 1,
+      observe: 0, action: 0, snapshot: 0, screenshot: 0, record: 1, open: 1, click: 1, hover: 1, fill: 2, type: 2, eval: 1,
       get: tail[0] === "attr" ? 3 : ["title", "url"].includes(tail[0]) ? 1 : 2 };
     if (tail.at(-1) === "--json" && arity[command] !== undefined && tail.length > arity[command] &&
-        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "-s", "-d"]).has(tail.at(-2) || "")) {
+        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title", "--fps", "--quality", "--max-width", "--max-height", "--max-duration", "-s", "-d"]).has(tail.at(-2) || "")) {
       route.args.pop(); route.args.splice(route.commandIndex, 0, "--json"); route.commandIndex++;
     }
     if (["click", "dblclick", "hover", "focus", "fill", "type", "check", "uncheck", "select", "upload", "scrollintoview"].includes(command) &&

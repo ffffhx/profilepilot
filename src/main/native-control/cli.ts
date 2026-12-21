@@ -15,6 +15,7 @@ import { noteControlTraceCommand, noteControlTraceResponse } from '../control-tr
 import { COMMON_BROWSER_ACTIONS } from '../../shared/browser-contract';
 import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
 import { loadBatchPlanFromInput } from './batch';
+import { loadRedlineSpecFromInputs, parseContextPadding } from '../browser-media/redline';
 export { nativeControlError } from "./errors";
 
 export function nativeControlRoot(env: NodeJS.ProcessEnv = process.env): string { return env.PROFILEPILOT_NATIVE_ROOT || path.join(env.CPM_DATA_DIR || defaultDataDir(env), "browser-tasks"); }
@@ -73,14 +74,17 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   fill REF TEXT [--version VER]  Shortcut for action {kind:"fill"} using latest/explicit ref
   pointer --params JSON          Coordinates from a screenshot observation
   screenshot [PATH] [--output|--out PATH] [--allow-activate]
-                                 PNG capture (positional path, --out/--output, or auto-save)
+             [--selector CSS] [--container CSS] [--context-padding PX]
+             [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]
+                                 PNG capture (with optional element crop, context padding & Figma-style DOM redline)
   batch [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]
                                  Run multi-step JSON/YAML sequence with console/network summary
   assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow]
          [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]
                                  Run E2E assertions; exits non-zero with structured failures
   record start|stop|status [PATH] [--out PATH] [--format mp4|webm|gif|frames] [--fps N]
-                                 Tab-isolated screen recording (never captures other desktop windows)
+         [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]
+                                 Tab-isolated crisp recording with optional cursor trajectory, click ripple & compact GIF
   open URL | switch ID | newTab [URL] | closeTab --tab ID
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
@@ -284,6 +288,50 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (texts.length) params.text = texts;
     if (notTexts.length) params.notText = notTexts;
     if (selectors.length) params.selector = selectors;
+  } else if (method === "screenshot") {
+    params = readParams(inline, file, stdin);
+    const redlineArgs: string[] = [];
+    let redlineSpecFile: string | undefined;
+    let redlineTitle: string | undefined;
+    let selectorFlag: string | undefined;
+    let containerFlag: string | undefined;
+    let contextPaddingFlag: number | undefined;
+    while (args.length) {
+      const arg = args.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) {
+        if (arg.startsWith("-")) invalidInput(`未知 screenshot 参数：${arg}。运行 ppilot browser screenshot --help 查看用法。`);
+        if (output !== undefined) invalidInput("screenshot 不要同时指定位置路径和 --output/--out。");
+        output = arg;
+        continue;
+      }
+      const key = parsed.flag;
+      const takeVal = () => {
+        const val = parsed.hasInlineValue ? parsed.inlineValue : args.shift();
+        if (val === undefined || !val.length) invalidInput(`${key} 需要参数。`);
+        return val;
+      };
+      if (key === "--selector") selectorFlag = takeVal();
+      else if (key === "--container") containerFlag = takeVal();
+      else if (key === "--context-padding") contextPaddingFlag = parseContextPadding(takeVal(), invalidInput);
+      else if (key === "--redline") redlineArgs.push(takeVal());
+      else if (key === "--redline-spec-file") redlineSpecFile = takeVal();
+      else if (key === "--redline-title") redlineTitle = takeVal();
+      else invalidInput(`未知 screenshot 参数：${arg}。运行 ppilot browser screenshot --help 查看用法。`);
+    }
+    if (selectorFlag !== undefined) params.selector = selectorFlag;
+    if (containerFlag !== undefined) params.container = containerFlag;
+    if (contextPaddingFlag !== undefined) params.contextPadding = contextPaddingFlag;
+    else if (params.contextPadding !== undefined) params.contextPadding = parseContextPadding(params.contextPadding, invalidInput);
+    const redlineSpec = loadRedlineSpecFromInputs({
+      redlineArgs,
+      specFile: redlineSpecFile,
+      inlineSpec: params.redline,
+      container: typeof params.container === "string" ? params.container : undefined,
+      contextPadding: typeof params.contextPadding === "number" ? params.contextPadding : undefined,
+      title: redlineTitle ?? (typeof params.redlineTitle === "string" ? params.redlineTitle : undefined)
+    }, invalidInput);
+    if (redlineSpec) params.redline = redlineSpec;
   } else if (method === "record") {
     params = readParams(inline, file, stdin);
     const sub = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
@@ -300,6 +348,30 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     const maxWidthFlag = takeLongFlag(args, "--max-width", { onError: invalidInput, missingMessage: "--max-width 需要数字。" });
     const maxHeightFlag = takeLongFlag(args, "--max-height", { onError: invalidInput, missingMessage: "--max-height 需要数字。" });
     const maxDurationFlag = takeLongFlag(args, "--max-duration", { onError: invalidInput, missingMessage: "--max-duration 需要秒数。" });
+    const cursorFlag = takeBooleanFlag(args, "--cursor", invalidInput);
+    const noCursorFlag = takeBooleanFlag(args, "--no-cursor", invalidInput);
+    const rippleFlag = takeBooleanFlag(args, "--ripple", invalidInput);
+    const noRippleFlag = takeBooleanFlag(args, "--no-ripple", invalidInput);
+    const crispFlag = takeBooleanFlag(args, "--crisp", invalidInput);
+    if (cursorFlag && noCursorFlag) invalidInput("record 不能同时指定 --cursor 和 --no-cursor。");
+    if (rippleFlag && noRippleFlag) invalidInput("record 不能同时指定 --ripple 和 --no-ripple。");
+    let gifFlag = false;
+    let gifPathFlag: string | undefined;
+    for (let i = 0; i < args.length; ) {
+      const parsed = splitLongFlag(args[i]);
+      if (parsed && parsed.flag === "--gif") {
+        gifFlag = true;
+        args.splice(i, 1);
+        if (parsed.hasInlineValue) {
+          if (!parsed.inlineValue) invalidInput("--gif 路径不能为空。");
+          gifPathFlag = path.resolve(parsed.inlineValue);
+        } else if (i < args.length && !args[i].startsWith("-")) {
+          gifPathFlag = path.resolve(args.splice(i, 1)[0]);
+        }
+        continue;
+      }
+      i++;
+    }
     if (args.length) invalidInput(`未知 record 参数：${args.join(" ")}。运行 ppilot browser record --help 查看用法。`);
     if (formatFlag !== undefined) params.format = formatFlag;
     if (fpsFlag !== undefined) params.fps = Number(fpsFlag);
@@ -307,7 +379,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (maxWidthFlag !== undefined) params.maxWidth = Number(maxWidthFlag);
     if (maxHeightFlag !== undefined) params.maxHeight = Number(maxHeightFlag);
     if (maxDurationFlag !== undefined) params.maxDurationSec = Number(maxDurationFlag);
-    if (output) params.outputPath = output;
+    if (cursorFlag) params.cursor = true;
+    else if (noCursorFlag) params.cursor = false;
+    if (rippleFlag) params.ripple = true;
+    else if (noRippleFlag) params.ripple = false;
+    if (crispFlag) params.crisp = true;
+    if (gifFlag) params.gif = true;
+    if (gifPathFlag !== undefined) params.gifPath = gifPathFlag;
+    if (output) params.outputPath = path.resolve(output);
   } else {
     positional = ["open", "newTab", "switch", "closeTab", "cdp", "extension-ui", "dialog", "screenshot"].includes(method!) && args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
     if (method === "screenshot" && positional !== undefined) {
@@ -412,7 +491,16 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       defaultExtension: "png",
       allowOverwriteExplicit: true
     });
-    process.stdout.write(JSON.stringify({ ok: true, requestId, path: written.path, capturedAt: result.capturedAt, stable: result.stable, coordinateObservation: false }) + "\n");
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      requestId,
+      path: written.path,
+      capturedAt: result.capturedAt,
+      stable: result.stable,
+      coordinateObservation: false,
+      ...(result.clip ? { clip: result.clip } : {}),
+      ...(result.redline ? { redline: result.redline } : {})
+    }) + "\n");
     return 0;
   } else if (method === "assert") {
     if (result?.passed === false) {

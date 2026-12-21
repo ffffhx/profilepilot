@@ -51,6 +51,28 @@ Use the same `ppilot browser --session TASK --cdp PORT` prefix for:
 
 Compatibility: the former `agent-browser --cdp PORT COMMAND` maps to `ppilot browser --cdp PORT COMMAND`; `agent-browser profilepilot ACTION` maps to `ppilot browser --connection gateway ACTION`. Do not require the legacy launcher for new tasks.
 
+## Verification media (Redline screenshots & annotated recordings)
+
+Gateway (`ppilot browser --cdp PORT`) and Electron (`ppilot electron --cdp PORT`) share the TypeScript browser engine's first-class verification media commands:
+
+```sh
+# Wide-context element crop
+ppilot browser --session verify --cdp 9225 screenshot --out card.png --container ".hero-card" --context-padding 48 --json
+
+# Figma Dev Mode DOM redline measurement screenshot (CSS selectors or @eN refs; auto-cleans overlay)
+ppilot browser --session verify --cdp 9225 screenshot --out redline.png \
+  --redline ".hero-title, .primary-cta, .status-badge" \
+  --container ".hero-card" --context-padding 56 --redline-title "Hero Card Audit" --json
+
+# Crisp unredacted H.264 yuv420p MP4 + compact Feishu/Meego GIF with smooth cursor & click ripple
+ppilot browser --session verify --cdp 9225 record start --out demo.mp4 --cursor --ripple --gif --fps 12 --json
+ppilot browser --session verify --cdp 9225 click "@e3"
+ppilot browser --session verify --cdp 9225 record stop --json
+```
+
+- **Screenshots**: supports `--full` (full scrollable page), `--annotate` (Shadow DOM `@eN` ref boxes), `--selector`/`--container` + `--context-padding <PX>` (wide context crop), and `--redline <SPEC>` / `--redline-spec-file FILE` / `--redline-title TEXT` (reads live `getBoundingClientRect()` & `getComputedStyle()`, renders non-overlapping Figma-style redline boxes, gap arrows, and callout pills via CSP-safe Shadow DOM + SVG, removes the overlay in `finally`, and returns structured `redline.measurements` and `redline.gaps`).
+- **Recording (`record start|stop|status`)**: captures unredacted frames strictly from the active tab via CDP `Page.startScreencast` on an isolated CDP session. `--cursor` and `--ripple` smoothly glide a high-contrast cursor across clicks/hovers/fills/pointer moves and spawn concentric click ripples (persisting across page navigations and auto-cleaning on stop, tab switch, disconnect, or error). `--crisp` switches screencast capture to lossless PNG at 15fps / 1920×1080; `--gif [GIF_PATH]` generates a compact companion GIF alongside the H.264 `yuv420p` MP4. Honors `PROFILEPILOT_FFMPEG_BIN` and falls back gracefully to `frames` + `manifest.json` when `ffmpeg` is absent.
+
 ## Engine behavior
 
 See [Network, Console and performance inspection](browser-debug.md) for the

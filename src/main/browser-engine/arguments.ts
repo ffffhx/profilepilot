@@ -112,7 +112,8 @@ find role|text|label|placeholder|alt|title|testid QUERY ACTION [VALUE]
 find first|last SELECTOR ACTION | find nth INDEX SELECTOR ACTION
 wait SELECTOR|MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
 tab [list|new [URL]|close [ID]|ID] | window new [URL] | frame SELECTOR|main
-screenshot [PATH] [--output|--out PATH] [--full] [--annotate] | pdf PATH
+screenshot [PATH] [--output|--out PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT] | pdf PATH
+record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]
 eval JS | eval --stdin | eval -b BASE64
 download SELECTOR PATH | cookies [set NAME VALUE|clear]
 storage local|session [KEY|set KEY VALUE|clear]

@@ -5,7 +5,7 @@ import path from 'node:path';
 const events = new Set(['worker-start', 'worker-ready', 'initialization-failed', 'runtime-error', 'unhandled-rejection',
   'browser-startup', 'extension-installed', 'connect-attempt', 'socket-open', 'authenticated', 'socket-error',
   'socket-close', 'connect-pending', 'heartbeat-checkpoint', 'disconnect-requested', 'reload-requested',
-  'popup-unreachable', 'popup-recovered', 'service-start', 'service-stopping', 'transport-connected', 'transport-closed', 'heartbeat-timeout']);
+  'popup-unreachable', 'popup-recovered', 'service-start', 'service-stopping', 'transport-connected', 'transport-closed', 'heartbeat-timeout', 'pairing-storage-failed']);
 export interface ExtensionConnectionEvent {
   id: string; at: string; instance: string; source: 'worker' | 'popup' | 'service'; event: string;
   port?: number; closeCode?: number; line?: number; column?: number; elapsedMs?: number;
@@ -57,7 +57,8 @@ export function readExtensionConnectionDiagnostics(root: string, profileId?: str
     'socket-error': '扩展连接本机服务失败；单凭此事件无法确定是否为端口拒绝。',
     'connect-pending': '连接或认证持续未完成；检查 step 和 elapsedMs。',
     'popup-unreachable': '弹窗无法取得后台响应；这不能单独证明后台崩溃。',
-    'heartbeat-timeout': '服务未及时收到扩展消息；Chrome 退出、休眠或后台失效均可能造成。'
+    'heartbeat-timeout': '服务未及时收到扩展消息；Chrome 退出、休眠或后台失效均可能造成。',
+    'pairing-storage-failed': '配对令牌有效，但浏览器服务无法写入系统安全存储（macOS 钥匙串 / Windows DPAPI）；重启浏览器服务并允许钥匙串访问。'
   };
   return { path: journalPath(root), readError, events: history.slice(-100), maxEvents, maxAgeDays: 7,
     signals: history.filter(row => descriptions[row.event]).slice(-8).map(row => ({ eventId: row.id, at: row.at,

@@ -55,6 +55,11 @@ export type NativeConnectionState = NativeBrowserState & {
   dialogPending?: NativeDialogPending;
   sessions?: NativeSessionConnectionState[];
 };
+/** The pairing token was valid but could not be persisted (e.g. macOS Keychain or
+ * Windows DPAPI unavailable to the service process). Never reported as a bad token. */
+export class PairingStorageError extends Error {
+  constructor(readonly cause: unknown) { super("系统安全存储不可用，无法保存扩展配对。"); this.name = "PairingStorageError"; }
+}
 const equalSecret = (a: string, b: string): boolean => { const left = Buffer.from(a), right = Buffer.from(b); return left.length === right.length && timingSafeEqual(left, right); };
 export const NATIVE_EXTENSION_ID = "gmdaabnoocjlpimglalnbegfdaklfnaj";
 
@@ -101,7 +106,13 @@ export class NativeBrowserBridge {
       peer.onClose = () => clearTimeout(timeout);
       peer.onText = text => {
         clearTimeout(timeout);
-        try { this.authenticate(peer, JSON.parse(text)); } catch { peer.close(4001, "Pairing failed"); }
+        try { this.authenticate(peer, JSON.parse(text)); } catch (error) {
+          // 4001 tells the extension its token is wrong and a new pairing is needed.
+          // A credential-store failure is a local service fault: the token was valid,
+          // so the extension must keep it and the user must not be sent to re-pair.
+          if (error instanceof PairingStorageError) peer.close(4004, "Pairing storage unavailable");
+          else peer.close(4001, "Pairing failed");
+        }
       };
     });
   }
@@ -211,7 +222,13 @@ export class NativeBrowserBridge {
     if (this.connections.has(profileId)) { peer.close(4009, "This Profile already has a connection"); return; }
     if (newlyPaired) {
       const tokens = { ...this.tokens, [profileId]: message.token };
-      this.secrets.write(tokens); this.tokens = tokens; this.pairings.delete(profileId);
+      try { this.secrets.write(tokens); } catch (cause) {
+        // Keep the short-lived pairing so the extension's automatic retry can
+        // succeed once the system credential store is available again.
+        this.connectionJournal.record('pairing-storage-failed', { errorName: cause instanceof Error ? cause.name : undefined }, profileId);
+        throw new PairingStorageError(cause);
+      }
+      this.tokens = tokens; this.pairings.delete(profileId);
     }
     const connection: Connection = { peer, state: { profileId, connected: true, taskTabs: false, ownership: "user" }, generation: ++this.generation, lastSeen: Date.now(), pending: new Map() };
     this.connections.set(profileId, connection);

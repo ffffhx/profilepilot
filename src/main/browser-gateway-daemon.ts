@@ -28,7 +28,7 @@ import {
 import { BrowserGatewayServer } from "./browser-gateway-server";
 import { ChromePipeTransport } from "./browser-gateway-transport";
 import { ElectronCdpTransport } from "./electron-cdp-transport";
-import { focusProfileWindow } from "./chrome-launch";
+import { focusProfileWindow, isWindowFocusSupported } from "./chrome-launch";
 import { validateUnpackedExtensionPath } from "./unpacked-extension";
 
 const MAX_CONTROL_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -41,6 +41,7 @@ export const DEFAULT_DRIVER_RECONNECT_GRACE_MS = 30_000;
 
 export interface BrowserGatewayDaemonOptions {
   focusProfileWindow?: (pids: number[], signal?: AbortSignal) => Promise<boolean>;
+  platform?: NodeJS.Platform;
   handoffRevealDeadlineMs?: number;
   agentCommandQuiesceTimeoutMs?: number;
   driverReconnectGraceMs?: number;
@@ -81,6 +82,8 @@ export class BrowserGatewayDaemon {
   private readonly subscribers = new Set<Socket>();
   private readonly sessionControlQueues = new Map<string, Promise<void>>();
   private readonly focusProfileWindow: (pids: number[], signal?: AbortSignal) => Promise<boolean>;
+  private readonly hasCustomFocusProfileWindow: boolean;
+  private readonly platform: NodeJS.Platform;
   private readonly handoffRevealDeadlineMs: number;
   private readonly agentCommandQuiesceTimeoutMs: number;
   private readonly driverReconnectGraceMs: number;
@@ -104,6 +107,8 @@ export class BrowserGatewayDaemon {
     this.lockPath = path.join(this.root, "daemon.lock");
     this.managedProfilesPath = path.join(this.root, "managed-profiles.json");
     this.focusProfileWindow = options.focusProfileWindow || focusProfileWindow;
+    this.hasCustomFocusProfileWindow = Boolean(options.focusProfileWindow);
+    this.platform = options.platform ?? process.platform;
     this.handoffRevealDeadlineMs = Number.isFinite(options.handoffRevealDeadlineMs) && Number(options.handoffRevealDeadlineMs) > 0
       ? Math.floor(Number(options.handoffRevealDeadlineMs))
       : DEFAULT_HANDOFF_REVEAL_DEADLINE_MS;
@@ -392,16 +397,25 @@ export class BrowserGatewayDaemon {
           expectedGeneration
         );
         let profileFocused = false;
-        let focusError = null;
+        let focusError: string | null = null;
+        let focusSkipped: string | null = null;
         try {
-          profileFocused = await this.focusGatewayProfile(current);
+          const focusResult = await this.focusGatewayProfile(current);
+          profileFocused = focusResult.focused;
+          focusSkipped = focusResult.skippedReason ?? null;
         } catch (error) {
           // The trusted CDP path has already activated and brought the tab forward.
-          // Keep that success visible while reporting that macOS could not confirm
+          // Keep that success visible while reporting that the OS could not confirm
           // the exact Profile window as the frontmost application.
           focusError = error instanceof Error ? error.message : String(error || "显示 Chrome Profile 失败");
         }
-        return { ok: true, target, profileFocused, focusError };
+        return {
+          ok: true,
+          target,
+          profileFocused,
+          focusError,
+          ...(focusSkipped ? { focusSkipped } : {})
+        };
       });
     }
     if (request.action === "attach-electron" || request.action === "reconnect-electron" || request.action === "detach-electron") {
@@ -779,8 +793,9 @@ export class BrowserGatewayDaemon {
     }
 
     let revealedTarget = null;
-    let revealError = null;
+    let revealError: string | null = null;
     let profileFocused = false;
+    let focusSkipped: string | null = null;
     let revealAttempted = false;
     if (
       request.command === "takeover" &&
@@ -803,11 +818,13 @@ export class BrowserGatewayDaemon {
             preserveDeviceEmulation
           );
           signal.throwIfAborted();
-          profileFocused = await this.focusGatewayProfile(profile, signal);
+          const focusResult = await this.focusGatewayProfile(profile, signal);
+          profileFocused = focusResult.focused;
+          focusSkipped = focusResult.skippedReason ?? null;
         });
       } catch (error) {
         // The takeover is already effective and must never be rolled back merely
-        // because the target disappeared or macOS could not raise the exact window.
+        // because the target disappeared or the OS could not raise the exact window.
         revealError = error instanceof Error ? error.message : String(error || "显示 Agent 标签页失败");
       }
     }
@@ -821,6 +838,7 @@ export class BrowserGatewayDaemon {
         revealAttempted,
         revealedTarget,
         profileFocused,
+        ...(focusSkipped ? { focusSkipped } : {}),
         revealError
       } : {})
     };
@@ -1008,15 +1026,25 @@ export class BrowserGatewayDaemon {
     return sessionId;
   }
 
-  private async focusGatewayProfile(profile: GatewayProfileBinding, signal?: AbortSignal): Promise<boolean> {
+  private async focusGatewayProfile(
+    profile: GatewayProfileBinding,
+    signal?: AbortSignal
+  ): Promise<{ focused: boolean; skippedReason?: string }> {
+    signal?.throwIfAborted();
+    if (!this.hasCustomFocusProfileWindow && !isWindowFocusSupported(this.platform)) {
+      return { focused: false, skippedReason: "linux_window_focus_unavailable" };
+    }
     if (!profile.chromePid) {
       throw new Error("Gateway 没有记录这个 Chrome Profile 的进程，无法精确带到台前");
     }
     const focused = await this.focusProfileWindow([profile.chromePid], signal);
     if (!focused) {
-      throw new Error(`${process.platform === "win32" ? "Windows" : "macOS"} 没有确认目标 Chrome Profile 已到台前`);
+      if (!isWindowFocusSupported(this.platform)) {
+        return { focused: false, skippedReason: "linux_window_focus_unavailable" };
+      }
+      throw new Error(`${this.platform === "win32" ? "Windows" : "macOS"} 没有确认目标 Chrome Profile 已到台前`);
     }
-    return true;
+    return { focused: true };
   }
 
   private async withHandoffRevealDeadline<T>(

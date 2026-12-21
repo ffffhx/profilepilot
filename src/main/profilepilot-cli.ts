@@ -13,6 +13,13 @@ import { runRemoteCli } from "./remote-control-cli";
 import { runDesktopCli } from "./desktop/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
+import {
+  HeadlessProfileService,
+  isHeadlessLinuxCliMode,
+  runGatewayCli,
+  supportsHeadlessManagementCommand
+} from "./headless-profile-service";
+import { resolveBrowserExecutable, resolveXvfbExecutable } from "./chrome-launch";
 import path from "node:path";
 import { createBrowserDoctor, createApplicationDoctor, type ControlDoctorTarget, type DoctorCheck } from "./control-doctor";
 import { buildDriftWarning, RUNNING_CONTROL_BUILD } from "./runtime-identity";
@@ -120,6 +127,9 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   const effectiveEnv = runtime.env || process.env;
   const effectiveHomeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, effectiveEnv);
   // Keep the former top-level adb spelling as a compatibility alias.
+  if (args[0] === "gateway") {
+    return runGatewayCli(args.slice(1), io, effectiveHomeDir, effectiveEnv);
+  }
   if (args[0] === "flow") {
     return runFlowCli(args.slice(1), io, {
       homeDir: effectiveHomeDir,
@@ -199,8 +209,14 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   }
 
   let response: ProfilePilotManagementResponse;
+  const allowHeadlessFallback =
+    !runtime.request &&
+    isHeadlessLinuxCliMode(env) &&
+    supportsHeadlessManagementCommand(parsed.command);
   try {
-    response = await requestProfilePilotManagement(parsed.command, homeDir, env);
+    response = await (runtime.request
+      ? runtime.request(parsed.command)
+      : requestProfilePilotManagement(parsed.command, homeDir, env));
   } catch (error) {
     if (isSandboxSocketPermissionError(error)) {
       const wrapped = createSandboxSocketEpermError(error);
@@ -226,17 +242,22 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
     }
     const candidate = error as NodeJS.ErrnoException;
     const unavailable = candidate?.code === "ENOENT" || candidate?.code === "ECONNREFUSED" || candidate?.code === "EPIPE";
-    const payload = {
-      ok: false,
-      error: {
-        code: unavailable ? "PROFILEPILOT_APP_NOT_RUNNING" : "PROFILEPILOT_CLI_CONNECTION_ERROR",
-        message: unavailable
-          ? "无法连接 ProfilePilot。请先启动桌面应用后重试。"
-          : candidate?.message || String(error)
-      }
-    };
-    writeCliOutput(io, parsed.json, payload, true);
-    return unavailable ? SERVER_UNAVAILABLE_EXIT_CODE : COMMAND_FAILED_EXIT_CODE;
+    if (unavailable && allowHeadlessFallback) {
+      const headlessService = new HeadlessProfileService({ homeDir, env });
+      response = await headlessService.execute(parsed.command);
+    } else {
+      const payload = {
+        ok: false,
+        error: {
+          code: unavailable ? "PROFILEPILOT_APP_NOT_RUNNING" : "PROFILEPILOT_CLI_CONNECTION_ERROR",
+          message: unavailable
+            ? "无法连接 ProfilePilot。请先启动桌面应用后重试。"
+            : candidate?.message || String(error)
+        }
+      };
+      writeCliOutput(io, parsed.json, payload, true);
+      return unavailable ? SERVER_UNAVAILABLE_EXIT_CODE : COMMAND_FAILED_EXIT_CODE;
+    }
   }
 
   if (!response.ok) {
@@ -330,6 +351,10 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     let cdp = false;
     let cdpPort: number | undefined;
     let background = false;
+    let headless = false;
+    let headed = false;
+    let xvfb = false;
+    let noSandbox = false;
     for (let i = 0; i < rest.length; i += 1) {
       const arg = rest[i];
       if (arg === "--cdp") {
@@ -352,18 +377,37 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
       } else if (arg === "--background") {
         if (background) throw new Error("start 不能重复指定 --background。");
         background = true;
+      } else if (arg === "--headless") {
+        if (headless) throw new Error("start 不能重复指定 --headless。");
+        headless = true;
+      } else if (arg === "--headed") {
+        if (headed) throw new Error("start 不能重复指定 --headed。");
+        headed = true;
+      } else if (arg === "--xvfb") {
+        if (xvfb) throw new Error("start 不能重复指定 --xvfb。");
+        xvfb = true;
+      } else if (arg === "--no-sandbox") {
+        if (noSandbox) throw new Error("start 不能重复指定 --no-sandbox。");
+        noSandbox = true;
       } else if (!arg.startsWith("--") && selector === undefined) {
         selector = arg;
       } else {
-        throw new Error("start 用法：profile start <名称|ID> [--cdp [端口]] [--background] [--json]");
+        throw new Error("start 用法：profile start <名称|ID> [--cdp [端口]] [--background] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]");
       }
+    }
+    if (headless && (headed || xvfb)) {
+      throw new Error("--headless 不能与 --headed 或 --xvfb 同时指定。");
     }
     const command: ProfilePilotManagementCommand & { background?: boolean } = {
       action: "profile.start",
       selector: requiredValue(selector, "start 需要 Profile 名称或 ID"),
       ...(cdp ? { cdp: true } : {}),
       ...(cdpPort !== undefined ? { cdpPort } : {}),
-      ...(background ? { background: true } : {})
+      ...(background ? { background: true } : {}),
+      ...(headless ? { headless: true } : {}),
+      ...(headed ? { headed: true } : {}),
+      ...(xvfb ? { xvfb: true } : {}),
+      ...(noSandbox ? { noSandbox: true } : {})
     };
     return { json, command };
   }
@@ -626,9 +670,36 @@ export async function createDoctorReport(
   });
   const latestError = recentErrors.at(-1);
   const checks: DoctorCheck[] = [];
-  const aligned = RUNNING_CONTROL_BUILD.buildId && appStatus.build?.buildId === RUNNING_CONTROL_BUILD.buildId;
-  checks.push({ id: "desktop-build", status: aligned ? "ok" : "warning", message: aligned ? "桌面与 CLI 的实际运行构建一致。" : "桌面与 CLI 构建不同或尚未确认。",
-    ...(aligned ? {} : { nextStep: "核对运行路径，更新 CLI 后重启桌面；浏览器扩展路径可独立于桌面运行。" }) });
+  const headlessLinux = isHeadlessLinuxCliMode(env);
+  if (headlessLinux && !appStatus.running) {
+    const chromeExecutable = resolveBrowserExecutable("chrome", env, "linux");
+    const xvfbExecutable = resolveXvfbExecutable(env, "linux");
+    const displayValue = env.DISPLAY?.trim() || env.WAYLAND_DISPLAY?.trim() || null;
+    checks.push({
+      id: "linux-headless-mode",
+      status: "ok",
+      message: "无头 Linux 独立模式：无需 Electron 桌面应用，通过 Node browser-gateway-daemon 管理 Profile。"
+    });
+    checks.push({
+      id: "linux-chrome",
+      status: chromeExecutable ? "ok" : "warning",
+      message: chromeExecutable ? `已发现浏览器可执行文件：${chromeExecutable}` : "未找到 Chrome / Chromium 可执行文件。",
+      ...(chromeExecutable ? {} : { nextStep: "安装 google-chrome 或 chromium，或设置 CHROME_BINARY。" })
+    });
+    checks.push({
+      id: "linux-display",
+      status: "ok",
+      message: displayValue
+        ? `当前有图形显示（${displayValue}），默认仍使用 --headless=new；需要交互登录时可加 --headed。`
+        : xvfbExecutable
+          ? `无图形显示环境，默认使用 --headless=new；已发现 Xvfb（${xvfbExecutable}），支持 --headed/--xvfb 交互登录。`
+          : "无图形显示环境，默认使用 --headless=new；如需 --headed 交互登录请先安装 xvfb 或设置 DISPLAY。"
+    });
+  } else {
+    const aligned = RUNNING_CONTROL_BUILD.buildId && appStatus.build?.buildId === RUNNING_CONTROL_BUILD.buildId;
+    checks.push({ id: "desktop-build", status: aligned ? "ok" : "warning", message: aligned ? "桌面与 CLI 的实际运行构建一致。" : "桌面与 CLI 构建不同或尚未确认。",
+      ...(aligned ? {} : { nextStep: "核对运行路径，更新 CLI 后重启桌面；浏览器扩展路径可独立于桌面运行。" }) });
+  }
   const browserRoot = env.PROFILEPILOT_NATIVE_ROOT || (env.CPM_DATA_DIR ? path.join(env.CPM_DATA_DIR, "browser-tasks") : resolvedHome !== defaultHome ? path.join(resolvedHome, ".profilepilot", "browser-tasks") : undefined);
   const [browser, phones, applications] = await Promise.all([
     createBrowserDoctor({ root: browserRoot, profileId: target.profileId, sessionId: target.sessionId }),
@@ -815,6 +886,10 @@ function formatHumanSuccess(response: ProfilePilotManagementResponse, action?: P
   if (!response.ok) return "";
   const data = response.data as Record<string, unknown>;
   if (action === "ping") {
+    if (data.mode === "headless-linux") {
+      const gw = (data.gateway && typeof data.gateway === "object" ? data.gateway : {}) as { running?: boolean; pid?: number | null; ports?: number[] };
+      return `ProfilePilot 无头 Linux 模式 · CLI ${String(data.app_version || "unknown")} · Gateway ${gw.running ? `运行中 (PID ${gw.pid ?? "?"})` : "未启动"}\n`;
+    }
     return `ProfilePilot 正在运行 · App ${String(data.app_version || "unknown")} · Protocol v${String(data.protocol_version || "?")}\n`;
   }
   if (action === "profile.list") {
@@ -878,6 +953,7 @@ function helpText(): string {
   ppilot browser <method>                     ppilot browser CLI：扩展 / Gateway 统一浏览器控制
   ppilot browser --help                       浏览器命令与会话说明
   ppilot browser profile <操作>               Profile 查询、创建、重命名、配置、启动、停止、删除
+  ppilot gateway <start|status|ping|stop>     管理独立 Browser Gateway 守护进程（纯 Node，无头 Linux 无需 Electron）
   ppilot electron --help                      Electron 应用窗口控制与会话说明
   ppilot desktop --help                       本机 Windows / macOS 桌面、原生窗口与控件
   ppilot gpui --help                          GPUI 应用元素树、交互、截图与性能调试
@@ -905,6 +981,7 @@ function helpText(): string {
   ppilot browser profile rename <名称|ID> <新名称> [--json]
   ppilot browser profile configure <名称|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--background] [--json]
+  ppilot browser profile start <名称|ID> [--cdp [端口]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <名称|ID> [--json]
   ppilot browser profile delete <名称|ID> --yes [--json]
 

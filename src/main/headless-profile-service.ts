@@ -1,0 +1,900 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { existsSync, promises as fs, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import packageMetadata from "../../package.json";
+import type { BrowserKind, Registry, StoredProfile } from "../shared/types";
+import { writeAgentBrowserRuntimeProfilesSync, type AgentBrowserRuntimeProfile } from "./agent-browser-lease";
+import {
+  browserGatewayRoot,
+  browserGatewaySocketPath,
+  ensureBrowserGatewayDaemon,
+  requestBrowserGateway,
+  type GatewayControlResponse
+} from "./browser-gateway-client";
+import type { GatewayProfileBinding } from "./browser-gateway-control";
+import { findAvailableCdpPort, isPortAvailable, normalizeCdpPortInput, waitForCdp } from "./cdp-client";
+import {
+  browserKindDisplayName,
+  buildLinuxChromeLaunchArgs,
+  cleanStaleSingletonLocks,
+  makeIsolatedProfileId,
+  makeNativeProfileId,
+  normalizeBrowserKind,
+  parseProfileId,
+  resolveBrowserExecutable,
+  resolveLinuxDisplayMode,
+  resolveXvfbExecutable,
+  scanNativeChromeProfiles
+} from "./chrome-launch";
+import { DefaultTargetStore } from "./default-targets";
+import {
+  defaultDataDir,
+  makeSlug,
+  normalizeProfile,
+  normalizeProfileName,
+  readJsonFile,
+  sleep,
+  writeJsonFileAtomic
+} from "./fs-util";
+import { ProfileManagerError } from "./profile-manager-error";
+import { resolveProfilePilotHomeDir } from "./profilepilot-home";
+import {
+  PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
+  type ProfilePilotManagementCommand,
+  type ProfilePilotManagementResponse
+} from "./profilepilot-management-protocol";
+
+export interface HeadlessServiceOptions {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  dataDir?: string;
+}
+
+interface XvfbRecord {
+  pid: number;
+  display: string;
+}
+
+interface HeadlessProfileView {
+  id: string;
+  name: string;
+  source: "isolated" | "native";
+  browser_kind: BrowserKind;
+  dir_name: string;
+  path: string;
+  running: boolean;
+  cdp_port: number | null;
+  fixed_cdp_port: number | null;
+  hide_automation: boolean;
+  agent_access: "allowed" | "blocked";
+  manageable: boolean;
+  is_agent_default?: boolean;
+  created_at: string | null;
+  last_launched_at: string | null;
+  display_mode?: "headless" | "headed";
+  display?: string | null;
+}
+
+export function isHeadlessLinuxCliMode(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (env.PROFILEPILOT_HEADLESS_MODE === "1" || env.PROFILEPILOT_HEADLESS_MODE === "true") {
+    return true;
+  }
+  if (env.PROFILEPILOT_HEADLESS_MODE === "0" || env.PROFILEPILOT_HEADLESS_MODE === "false") {
+    return false;
+  }
+  return platform === "linux";
+}
+
+export function supportsHeadlessManagementCommand(command: ProfilePilotManagementCommand): boolean {
+  return (
+    command.action === "ping" ||
+    command.action === "profile.list" ||
+    command.action === "profile.default" ||
+    command.action === "profile.get" ||
+    command.action === "profile.create" ||
+    command.action === "profile.rename" ||
+    command.action === "profile.configure" ||
+    command.action === "profile.start" ||
+    command.action === "profile.stop" ||
+    command.action === "profile.delete"
+  );
+}
+
+export class HeadlessProfileService {
+  private readonly env: NodeJS.ProcessEnv;
+  private readonly homeDir: string;
+  private readonly dataDir: string;
+  private readonly profilesDir: string;
+  private readonly registryPath: string;
+  private readonly effectivePlatform: NodeJS.Platform;
+
+  constructor(options: HeadlessServiceOptions = {}) {
+    this.env = options.env || process.env;
+    this.homeDir = options.homeDir
+      ? path.resolve(options.homeDir)
+      : resolveProfilePilotHomeDir(undefined, this.env);
+    this.dataDir = options.dataDir
+      ? path.resolve(options.dataDir)
+      : this.env.CPM_DATA_DIR?.trim()
+        ? path.resolve(this.env.CPM_DATA_DIR.trim())
+        : defaultDataDir(this.env);
+    this.profilesDir = path.join(this.dataDir, "profiles");
+    this.registryPath = path.join(this.dataDir, "profiles.json");
+    this.effectivePlatform =
+      options.platform ||
+      (this.env.PROFILEPILOT_HEADLESS_MODE === "1" || this.env.PROFILEPILOT_HEADLESS_MODE === "true"
+        ? "linux"
+        : process.platform);
+  }
+
+  async execute(command: ProfilePilotManagementCommand): Promise<ProfilePilotManagementResponse> {
+    const id = randomUUID();
+    try {
+      const data = await this.dispatch(command);
+      return {
+        version: PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
+        id,
+        ok: true,
+        data
+      };
+    } catch (error) {
+      const candidate = error as { code?: unknown; message?: unknown; details?: unknown };
+      return {
+        version: PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
+        id,
+        ok: false,
+        error: {
+          code: typeof candidate?.code === "string" ? candidate.code : "PROFILEPILOT_HEADLESS_ERROR",
+          message: typeof candidate?.message === "string" ? candidate.message : String(error),
+          ...(candidate?.details === undefined ? {} : { details: candidate.details })
+        }
+      };
+    }
+  }
+
+  private async dispatch(command: ProfilePilotManagementCommand): Promise<unknown> {
+    if (command.action === "ping") {
+      const gateway = await this.probeGatewayStatus();
+      return {
+        service: "ProfilePilot",
+        mode: "headless-linux",
+        app_version: packageMetadata.version,
+        protocol_version: PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
+        pid: process.pid,
+        data_dir: this.dataDir,
+        gateway
+      };
+    }
+
+    if (command.action === "profile.list") {
+      const { profiles, defaultProfile } = await this.collectProfiles();
+      return {
+        defaultProfile,
+        profiles: profiles.map((profile) => ({
+          ...profile,
+          is_agent_default: profile.id === defaultProfile?.id
+        }))
+      };
+    }
+
+    if (command.action === "profile.default") {
+      const defaults = new DefaultTargetStore(this.dataDir);
+      if (command.selector !== undefined) {
+        if (command.selector === null) {
+          defaults.setProfile(null);
+        } else {
+          const { profiles } = await this.collectProfiles();
+          const target = this.resolveProfileView(profiles, command.selector);
+          defaults.setProfile({ id: target.id, name: target.name });
+        }
+      }
+      const { profiles, defaultProfile } = await this.collectProfiles();
+      const matched = defaultProfile ? profiles.find((item) => item.id === defaultProfile.id) || null : null;
+      return { saved: defaultProfile, profile: matched };
+    }
+
+    if (command.action === "profile.get") {
+      const { profiles } = await this.collectProfiles();
+      return { profile: this.resolveProfileView(profiles, command.selector) };
+    }
+
+    if (command.action === "profile.create") {
+      const name = normalizeProfileName(command.name);
+      const browserKind = normalizeBrowserKind(command.browserKind);
+      await fs.mkdir(this.profilesDir, { recursive: true });
+      const registry = await this.loadRegistry();
+      const id = randomUUID();
+      const dirName = `${makeSlug(name)}-${id.slice(0, 8)}`;
+      const profilePath = path.join(this.profilesDir, dirName);
+      const stored: StoredProfile = {
+        id,
+        name,
+        dirName,
+        browserKind,
+        createdAt: new Date().toISOString(),
+        lastLaunchedAt: null
+      };
+      await fs.mkdir(profilePath, { recursive: false });
+      try {
+        registry.profiles.push(stored);
+        await this.saveRegistry(registry);
+      } catch (error) {
+        await fs.rm(profilePath, { recursive: true, force: true }).catch(() => undefined);
+        throw error;
+      }
+      await this.syncRuntimeProfiles(registry);
+      const { profiles } = await this.collectProfiles();
+      return {
+        changed: true,
+        profile: this.resolveProfileView(profiles, makeIsolatedProfileId(id))
+      };
+    }
+
+    if (command.action === "profile.rename") {
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+      const nextName = normalizeProfileName(command.name);
+      const registry = await this.loadRegistry();
+      const stored = this.findStoredProfile(registry, target.id);
+      stored.name = nextName;
+      await this.saveRegistry(registry);
+      await this.syncRuntimeProfiles(registry);
+      const after = await this.collectProfiles();
+      return { changed: true, profile: this.resolveProfileView(after.profiles, target.id) };
+    }
+
+    if (command.action === "profile.configure") {
+      if (typeof command.hideAutomation !== "boolean") {
+        throw new ProfileManagerError("hideAutomation 必须是布尔值。", "PROFILE_BROWSER_SETTINGS_INVALID");
+      }
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+      const changed = target.hide_automation !== command.hideAutomation;
+      const registry = await this.loadRegistry();
+      const stored = this.findStoredProfile(registry, target.id);
+      if (command.hideAutomation) stored.hideAutomation = true;
+      else delete stored.hideAutomation;
+      await this.saveRegistry(registry);
+      const after = await this.collectProfiles();
+      return {
+        changed,
+        restart_required: changed && target.running,
+        profile: this.resolveProfileView(after.profiles, target.id)
+      };
+    }
+
+    if (command.action === "profile.start") {
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+
+      const requestedPort = command.cdpPort === undefined ? null : normalizeCdpPortInput(command.cdpPort);
+      if (command.cdp === false && requestedPort !== null) {
+        throw new ProfileManagerError("指定 cdpPort 时必须启用 CDP 启动。", "PROFILE_START_OPTIONS_INVALID");
+      }
+
+      if (target.running) {
+        if (requestedPort !== null && target.cdp_port !== requestedPort) {
+          throw new ProfileManagerError(
+            `Profile“${target.name}”已在 CDP 端口 ${target.cdp_port} 运行，与请求的端口 ${requestedPort} 不一致。请先停止后再更换端口启动。`,
+            "PROFILE_CDP_PORT_MISMATCH"
+          );
+        }
+        return { changed: false, profile: target };
+      }
+
+      const registry = await this.loadRegistry();
+      const stored = this.findStoredProfile(registry, target.id);
+      const browserKind = normalizeBrowserKind(stored.browserKind);
+      const executable = resolveBrowserExecutable(browserKind, this.env, this.effectivePlatform);
+      if (!executable) {
+        throw new ProfileManagerError(
+          `找不到可供启动的 ${browserKindDisplayName(browserKind)} 二进制。请安装 Google Chrome / Chromium，或设置 CHROME_BINARY。`,
+          browserKind === "chrome" ? "CHROME_NOT_FOUND" : "BROWSER_NOT_FOUND"
+        );
+      }
+
+      const displayResolution = resolveLinuxDisplayMode({
+        headless: command.headless,
+        headed: command.headed,
+        xvfb: command.xvfb,
+        noSandbox: command.noSandbox,
+        env: this.env,
+        platform: this.effectivePlatform
+      });
+
+      const reserved = new Set<number>();
+      for (const candidate of registry.profiles) {
+        if (candidate.id !== stored.id && candidate.fixedCdpPort) {
+          reserved.add(candidate.fixedCdpPort);
+        }
+      }
+      if (requestedPort !== null && reserved.has(requestedPort)) {
+        throw new ProfileManagerError(`CDP 端口 ${requestedPort} 已被其他 Profile 预留。`, "CDP_PORT_RESERVED");
+      }
+
+      const preferredPort = requestedPort ?? stored.fixedCdpPort ?? stored.lastCdpPort ?? 9223;
+      const cdpPort = requestedPort !== null
+        ? requestedPort
+        : await this.pickFreeUnreservedPort(preferredPort, reserved);
+
+      if (!(await isPortAvailable(cdpPort))) {
+        throw new ProfileManagerError(`CDP 端口 ${cdpPort} 已被占用。`, "CDP_PORT_IN_USE");
+      }
+
+      const profilePath = path.join(this.profilesDir, stored.dirName);
+      await fs.mkdir(profilePath, { recursive: true });
+      await cleanStaleSingletonLocks(profilePath);
+
+      let xvfbRecord: XvfbRecord | null = null;
+      const launchEnv: Record<string, string> = {};
+      if (displayResolution.needsXvfb) {
+        xvfbRecord = await this.startManagedXvfb(cdpPort);
+        launchEnv.DISPLAY = xvfbRecord.display;
+      } else if (displayResolution.display) {
+        launchEnv.DISPLAY = displayResolution.display;
+      }
+      if (displayResolution.waylandDisplay) {
+        launchEnv.WAYLAND_DISPLAY = displayResolution.waylandDisplay;
+      }
+      if (this.env.FAKE_CHROME_ARGS_FILE) {
+        launchEnv.FAKE_CHROME_ARGS_FILE = this.env.FAKE_CHROME_ARGS_FILE;
+      }
+
+      const baseArgs = [
+        `--user-data-dir=${profilePath}`,
+        "--no-first-run",
+        ...(stored.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : [])
+      ];
+      const { args: chromeArgs } = buildLinuxChromeLaunchArgs(baseArgs, {
+        headless: command.headless,
+        headed: command.headed,
+        xvfb: command.xvfb,
+        noSandbox: command.noSandbox,
+        env: { ...this.env, ...launchEnv },
+        platform: this.effectivePlatform
+      });
+
+      try {
+        await ensureBrowserGatewayDaemon({ homeDir: this.homeDir, env: this.env });
+        await requestBrowserGateway({
+          action: "launch-profile",
+          profileId: makeIsolatedProfileId(stored.id),
+          profileName: stored.name,
+          publicPort: cdpPort,
+          agentAccessDisabled: stored.agentAccessDisabled === true,
+          executable,
+          args: chromeArgs,
+          ...(Object.keys(launchEnv).length ? { env: launchEnv } : {})
+        }, { homeDir: this.homeDir, timeoutMs: 10_000 });
+        await waitForCdp(cdpPort, 8_000, this.homeDir);
+      } catch (error) {
+        await requestBrowserGateway(
+          { action: "unregister-profile", publicPort: cdpPort, closeChrome: true },
+          { homeDir: this.homeDir, timeoutMs: 3_000 }
+        ).catch(() => undefined);
+        if (xvfbRecord) {
+          this.stopManagedXvfb(cdpPort);
+        }
+        throw error;
+      }
+
+      stored.lastLaunchedAt = new Date().toISOString();
+      stored.lastCdpPort = cdpPort;
+      if (!stored.fixedCdpPort) {
+        stored.fixedCdpPort = cdpPort;
+      }
+      await this.saveRegistry(registry);
+      await this.syncRuntimeProfiles(registry);
+
+      const after = await this.collectProfiles();
+      const startedView = this.resolveProfileView(after.profiles, target.id);
+      return {
+        changed: true,
+        profile: {
+          ...startedView,
+          display_mode: displayResolution.mode,
+          display: launchEnv.DISPLAY || displayResolution.waylandDisplay || null
+        }
+      };
+    }
+
+    if (command.action === "profile.stop") {
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+
+      if (!target.running || target.cdp_port === null) {
+        this.stopManagedXvfb(target.fixed_cdp_port ?? undefined);
+        return { changed: false, profile: target };
+      }
+
+      const port = target.cdp_port;
+      await requestBrowserGateway(
+        { action: "unregister-profile", publicPort: port, closeChrome: true },
+        { homeDir: this.homeDir, timeoutMs: 8_000 }
+      ).catch(() => undefined);
+      this.stopManagedXvfb(port);
+
+      const registry = await this.loadRegistry();
+      await this.syncRuntimeProfiles(registry);
+      const after = await this.collectProfiles();
+      return { changed: true, profile: this.resolveProfileView(after.profiles, target.id) };
+    }
+
+    if (command.action === "profile.delete") {
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+      if (command.confirmed !== true) {
+        throw new ProfileManagerError(
+          `删除 Profile“${target.name}”需要显式确认。请重新执行并添加 --yes。`,
+          "PROFILE_DELETE_CONFIRMATION_REQUIRED"
+        );
+      }
+      if (target.running && target.cdp_port !== null) {
+        await requestBrowserGateway(
+          { action: "unregister-profile", publicPort: target.cdp_port, closeChrome: true },
+          { homeDir: this.homeDir, timeoutMs: 8_000 }
+        ).catch(() => undefined);
+        this.stopManagedXvfb(target.cdp_port);
+      }
+
+      const registry = await this.loadRegistry();
+      const stored = this.findStoredProfile(registry, target.id);
+      registry.profiles = registry.profiles.filter((item) => item.id !== stored.id);
+      await this.saveRegistry(registry);
+      const profilePath = path.join(this.profilesDir, stored.dirName);
+      await fs.rm(profilePath, { recursive: true, force: true });
+      const defaults = new DefaultTargetStore(this.dataDir);
+      if (defaults.profile()?.id === target.id) {
+        defaults.setProfile(null);
+      }
+      await this.syncRuntimeProfiles(registry);
+
+      return {
+        changed: true,
+        deleted_profile: { ...target, running: false, cdp_port: null },
+        recoverable: false,
+        trash_path: null
+      };
+    }
+
+    throw new ProfileManagerError("无头 Linux 模式下不支持此管理命令。", "MANAGEMENT_COMMAND_UNSUPPORTED");
+  }
+
+  private async probeGatewayStatus(): Promise<{
+    running: boolean;
+    pid: number | null;
+    protocol_version: number | null;
+    ports: number[];
+    managed_ports: number[];
+    socket_path: string;
+  }> {
+    const socketPath = browserGatewaySocketPath(this.homeDir, this.env);
+    try {
+      const ping = await requestBrowserGateway({ action: "ping" }, { homeDir: this.homeDir, timeoutMs: 1_500 });
+      return {
+        running: ping.shuttingDown !== true,
+        pid: typeof ping.pid === "number" ? ping.pid : null,
+        protocol_version: typeof ping.protocolVersion === "number" ? ping.protocolVersion : null,
+        ports: Array.isArray(ping.ports) ? ping.ports.map(Number).filter(Number.isFinite) : [],
+        managed_ports: Array.isArray(ping.managedPorts) ? ping.managedPorts.map(Number).filter(Number.isFinite) : [],
+        socket_path: socketPath
+      };
+    } catch {
+      return {
+        running: false,
+        pid: null,
+        protocol_version: null,
+        ports: [],
+        managed_ports: [],
+        socket_path: socketPath
+      };
+    }
+  }
+
+  private async readGatewayActiveProfiles(): Promise<Map<string, GatewayProfileBinding>> {
+    const byId = new Map<string, GatewayProfileBinding>();
+    try {
+      const status = await requestBrowserGateway({ action: "status" }, { homeDir: this.homeDir, timeoutMs: 1_500 });
+      const activePorts = new Set(Array.isArray(status.ports) ? status.ports.map(Number) : []);
+      const state = status.state as { profiles?: GatewayProfileBinding[] } | undefined;
+      for (const binding of state?.profiles || []) {
+        if (binding?.profileId && activePorts.has(binding.publicPort)) {
+          byId.set(binding.profileId, binding);
+        }
+      }
+    } catch {
+      // Gateway daemon is not running yet.
+    }
+    return byId;
+  }
+
+  private async collectProfiles(): Promise<{
+    profiles: HeadlessProfileView[];
+    defaultProfile: { id: string; name: string } | null;
+  }> {
+    const registry = await this.loadRegistry();
+    const activeById = await this.readGatewayActiveProfiles();
+    const profiles: HeadlessProfileView[] = [];
+
+    for (const stored of registry.profiles) {
+      const id = makeIsolatedProfileId(stored.id);
+      const binding = activeById.get(id);
+      profiles.push({
+        id,
+        name: stored.name,
+        source: "isolated",
+        browser_kind: normalizeBrowserKind(stored.browserKind),
+        dir_name: stored.dirName,
+        path: path.join(this.profilesDir, stored.dirName),
+        running: Boolean(binding),
+        cdp_port: binding ? binding.publicPort : null,
+        fixed_cdp_port: stored.fixedCdpPort ?? null,
+        hide_automation: stored.hideAutomation === true,
+        agent_access: stored.agentAccessDisabled === true ? "blocked" : "allowed",
+        manageable: true,
+        created_at: stored.createdAt,
+        last_launched_at: stored.lastLaunchedAt
+      });
+    }
+
+    // Best-effort read-only discovery of native Linux Chrome profiles if present.
+    if (this.effectivePlatform === "linux" && !this.env.CPM_DATA_DIR) {
+      try {
+        const nativeProfiles = await scanNativeChromeProfiles();
+        for (const nativeProfile of nativeProfiles) {
+          profiles.push({
+            id: makeNativeProfileId(nativeProfile.dirName),
+            name: nativeProfile.name,
+            source: "native",
+            browser_kind: "chrome",
+            dir_name: nativeProfile.dirName,
+            path: nativeProfile.path,
+            running: false,
+            cdp_port: null,
+            fixed_cdp_port: null,
+            hide_automation: false,
+            agent_access: "allowed",
+            manageable: false,
+            created_at: null,
+            last_launched_at: null
+          });
+        }
+      } catch {
+        // Native Chrome config may not exist on a fresh headless server.
+      }
+    }
+
+    const defaultProfile = new DefaultTargetStore(this.dataDir).profile();
+    return { profiles, defaultProfile };
+  }
+
+  private async syncRuntimeProfiles(registry: Registry): Promise<void> {
+    const activeById = await this.readGatewayActiveProfiles();
+    const runtimeProfiles: AgentBrowserRuntimeProfile[] = [];
+    for (const stored of registry.profiles) {
+      const profileId = makeIsolatedProfileId(stored.id);
+      const active = activeById.get(profileId);
+      const cdpPort = active?.publicPort ?? stored.fixedCdpPort ?? stored.lastCdpPort;
+      if (!cdpPort) continue;
+      runtimeProfiles.push({
+        profileId,
+        profileName: stored.name,
+        cdpPort,
+        source: "isolated",
+        running: Boolean(active),
+        ...(stored.agentAccessDisabled === true ? { agentAccessDisabled: true } : {}),
+        ...(stored.lastLaunchedAt ? { lastLaunchedAt: stored.lastLaunchedAt } : {})
+      });
+    }
+    try {
+      writeAgentBrowserRuntimeProfilesSync(runtimeProfiles, this.homeDir);
+    } catch {
+      // Best-effort catalog update.
+    }
+  }
+
+  private resolveProfileView(profiles: HeadlessProfileView[], selector: string): HeadlessProfileView {
+    const normalized = String(selector || "").trim();
+    if (!normalized) {
+      throw new ProfileManagerError("请提供 Profile 名称或 ID。", "PROFILE_SELECTOR_REQUIRED");
+    }
+    const byId = profiles.find((item) => item.id === normalized || item.id === `isolated:${normalized}`);
+    if (byId) return byId;
+    const byName = profiles.filter((item) => item.name === normalized);
+    if (byName.length === 1) return byName[0];
+    if (byName.length > 1) {
+      throw new ProfileManagerError(`存在多个同名 Profile“${normalized}”，请改用 ID。`, "PROFILE_SELECTOR_AMBIGUOUS");
+    }
+    const byDir = profiles.filter((item) => item.dir_name === normalized);
+    if (byDir.length === 1) return byDir[0];
+    throw new ProfileManagerError(`没有找到 Profile“${normalized}”。`, "PROFILE_NOT_FOUND");
+  }
+
+  private assertManageable(profile: HeadlessProfileView): void {
+    if (!profile.manageable) {
+      throw new ProfileManagerError(
+        `Profile“${profile.name}”不是 ProfilePilot 创建的独立 Profile，不能通过 CLI 修改。`,
+        "PROFILE_CLI_MANAGED_ONLY"
+      );
+    }
+  }
+
+  private findStoredProfile(registry: Registry, profileId: string): StoredProfile {
+    const ref = parseProfileId(profileId);
+    const id = ref.source === "isolated" ? ref.id : profileId;
+    const found = registry.profiles.find((item) => item.id === id);
+    if (!found) {
+      throw new ProfileManagerError(`没有找到 Profile“${profileId}”。`, "PROFILE_NOT_FOUND");
+    }
+    return found;
+  }
+
+  private async loadRegistry(): Promise<Registry> {
+    const raw = await readJsonFile<Partial<Registry>>(this.registryPath);
+    const profiles = Array.isArray(raw?.profiles)
+      ? raw.profiles.map(normalizeProfile).filter((item): item is StoredProfile => Boolean(item))
+      : [];
+    return {
+      profiles,
+      ...(raw?.nativeProfiles ? { nativeProfiles: raw.nativeProfiles } : {}),
+      ...(raw?.accountSyncRecords ? { accountSyncRecords: raw.accountSyncRecords } : {}),
+      ...(raw?.miniProfileIds ? { miniProfileIds: raw.miniProfileIds } : {}),
+      ...(raw?.miniProfileOrder ? { miniProfileOrder: raw.miniProfileOrder } : {}),
+      ...(raw?.mainProfileOrder ? { mainProfileOrder: raw.mainProfileOrder } : {}),
+      ...(raw?.quickLaunchShortcuts ? { quickLaunchShortcuts: raw.quickLaunchShortcuts } : {})
+    };
+  }
+
+  private async saveRegistry(registry: Registry): Promise<void> {
+    await fs.mkdir(this.dataDir, { recursive: true });
+    await writeJsonFileAtomic(this.registryPath, registry);
+  }
+
+  private async pickFreeUnreservedPort(startPort: number, reserved: ReadonlySet<number>): Promise<number> {
+    let candidate = Math.max(1024, startPort);
+    while (candidate <= 65535) {
+      while (reserved.has(candidate) && candidate <= 65535) candidate += 1;
+      if (candidate > 65535) break;
+      const port = await findAvailableCdpPort(candidate);
+      if (!reserved.has(port)) return port;
+      candidate = port + 1;
+    }
+    throw new ProfileManagerError("没有找到可用的 CDP 端口。", "NO_CDP_PORT_AVAILABLE");
+  }
+
+  private xvfbRecordPath(port: number): string {
+    return path.join(browserGatewayRoot(this.homeDir, this.env), `xvfb-${port}.json`);
+  }
+
+  private async startManagedXvfb(port: number): Promise<XvfbRecord> {
+    const xvfbBin = resolveXvfbExecutable(this.env, this.effectivePlatform);
+    if (!xvfbBin) {
+      throw new ProfileManagerError(
+        "已请求有头模式（--headed / --xvfb），但当前环境没有 $DISPLAY / $WAYLAND_DISPLAY 且未安装 Xvfb。请安装 xvfb（如 sudo apt install xvfb），或设置 DISPLAY，或省略 --headed 以默认无头模式启动。",
+        "XVFB_NOT_FOUND"
+      );
+    }
+    let displayNum = 99;
+    while (displayNum < 250) {
+      if (!existsSync(`/tmp/.X${displayNum}-lock`) && !existsSync(`/tmp/.X11-unix/X${displayNum}`)) {
+        break;
+      }
+      displayNum += 1;
+    }
+    if (displayNum >= 250) {
+      throw new ProfileManagerError("没有可用的 Xvfb 显示编号（:99–:249 均已占用）。", "XVFB_NO_DISPLAY_AVAILABLE");
+    }
+    const display = `:${displayNum}`;
+    const child = spawn(xvfbBin, [display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"], {
+      detached: true,
+      stdio: "ignore"
+    });
+    let spawnError: Error | undefined;
+    child.once("error", (error) => {
+      spawnError = error;
+    });
+    child.unref();
+
+    const socketPath = `/tmp/.X11-unix/X${displayNum}`;
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      const currentSpawnError = spawnError;
+      if (currentSpawnError) {
+        throw new ProfileManagerError(`启动 Xvfb 失败：${currentSpawnError.message}`, "XVFB_START_FAILED");
+      }
+      if (child.exitCode !== null) {
+        throw new ProfileManagerError(`Xvfb 意外退出（exit ${child.exitCode}）。`, "XVFB_START_FAILED");
+      }
+      if (existsSync(socketPath)) {
+        const record: XvfbRecord = { pid: child.pid || 0, display };
+        const recordPath = this.xvfbRecordPath(port);
+        await fs.mkdir(path.dirname(recordPath), { recursive: true, mode: 0o700 });
+        writeFileSync(recordPath, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+        return record;
+      }
+      await sleep(50);
+    }
+    if (child.pid) {
+      try {
+        process.kill(child.pid, "SIGTERM");
+      } catch {
+        // Ignore if already gone.
+      }
+    }
+    throw new ProfileManagerError(`等待 Xvfb (${display}) 就绪超时。`, "XVFB_START_TIMEOUT");
+  }
+
+  private stopManagedXvfb(port?: number): void {
+    if (!port) return;
+    const recordPath = this.xvfbRecordPath(port);
+    try {
+      const parsed = JSON.parse(readFileSync(recordPath, "utf8")) as Partial<XvfbRecord>;
+      if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
+        try {
+          process.kill(parsed.pid, "SIGTERM");
+        } catch {
+          // Already exited.
+        }
+      }
+    } catch {
+      // No managed Xvfb for this port.
+    } finally {
+      rmSync(recordPath, { force: true });
+    }
+  }
+}
+
+export async function runGatewayCli(
+  args: string[],
+  io: Pick<NodeJS.Process, "stdout" | "stderr"> = process,
+  homeDir?: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<number> {
+  const json = args.includes("--json");
+  const positionals = args.filter((arg) => arg !== "--json");
+  const sub = positionals[0];
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    io.stdout.write(`ppilot gateway · Standalone Browser Gateway Daemon (pure Node, no Electron required)
+
+Usage:
+  ppilot gateway start [--json]     Start (or verify) the local browser-gateway-daemon
+  ppilot gateway status [--json]    Inspect daemon status, active CDP ports, and sessions
+  ppilot gateway ping [--json]      Check daemon liveness and protocol version
+  ppilot gateway stop [--json]      Gracefully stop the local browser-gateway-daemon
+`);
+    return 0;
+  }
+
+  const resolvedHome = homeDir ? path.resolve(homeDir) : resolveProfilePilotHomeDir(undefined, env);
+  const socketPath = browserGatewaySocketPath(resolvedHome, env);
+
+  const writeOut = (payload: Record<string, unknown>, human: string, isError = false): void => {
+    const stream = isError ? io.stderr : io.stdout;
+    if (json) stream.write(`${JSON.stringify(payload, null, 2)}\n`);
+    else stream.write(`${human}\n`);
+  };
+
+  if (sub === "start") {
+    try {
+      const res = await ensureBrowserGatewayDaemon({ homeDir: resolvedHome, env });
+      const payload = {
+        ok: true,
+        running: true,
+        pid: res.pid ?? null,
+        protocolVersion: res.protocolVersion ?? null,
+        ports: Array.isArray(res.ports) ? res.ports : [],
+        managedPorts: Array.isArray(res.managedPorts) ? res.managedPorts : [],
+        socketPath
+      };
+      writeOut(
+        payload,
+        `ProfilePilot Gateway 运行中 · PID ${String(payload.pid ?? "?")} · Protocol v${String(payload.protocolVersion ?? "?")} · ${socketPath}`
+      );
+      return 0;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      writeOut({ ok: false, error: { code: "GATEWAY_START_FAILED", message } }, `[ProfilePilot] Gateway 启动失败：${message}`, true);
+      return 1;
+    }
+  }
+
+  if (sub === "ping") {
+    try {
+      const res: GatewayControlResponse = await requestBrowserGateway({ action: "ping" }, { homeDir: resolvedHome, timeoutMs: 2_000 });
+      const payload = {
+        ok: true,
+        running: res.shuttingDown !== true,
+        pid: res.pid ?? null,
+        protocolVersion: res.protocolVersion ?? null,
+        ports: Array.isArray(res.ports) ? res.ports : [],
+        managedPorts: Array.isArray(res.managedPorts) ? res.managedPorts : [],
+        socketPath
+      };
+      writeOut(
+        payload,
+        `ProfilePilot Gateway 在线 · PID ${String(payload.pid ?? "?")} · Protocol v${String(payload.protocolVersion ?? "?")}`
+      );
+      return 0;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      writeOut(
+        { ok: false, running: false, socketPath, error: { code: "GATEWAY_UNAVAILABLE", message } },
+        `[ProfilePilot] Gateway 未运行：${message}`,
+        true
+      );
+      return 69;
+    }
+  }
+
+  if (sub === "status") {
+    try {
+      const res = await requestBrowserGateway({ action: "status" }, { homeDir: resolvedHome, timeoutMs: 2_500 });
+      const payload = {
+        ok: true,
+        running: res.shuttingDown !== true,
+        pid: res.pid ?? null,
+        protocolVersion: res.protocolVersion ?? null,
+        ports: Array.isArray(res.ports) ? res.ports : [],
+        managedPorts: Array.isArray(res.managedPorts) ? res.managedPorts : [],
+        managedProfiles: Array.isArray(res.managedProfiles) ? res.managedProfiles : [],
+        state: res.state ?? null,
+        socketPath
+      };
+      writeOut(
+        payload,
+        `ProfilePilot Gateway 运行中 · PID ${String(payload.pid ?? "?")} · 活跃端口：${(payload.ports as number[]).join(", ") || "无"}`
+      );
+      return 0;
+    } catch {
+      writeOut(
+        { ok: true, running: false, pid: null, ports: [], managedPorts: [], socketPath },
+        `ProfilePilot Gateway 未运行 · ${socketPath}`
+      );
+      return 0;
+    }
+  }
+
+  if (sub === "stop") {
+    let targetPid: number | undefined;
+    try {
+      const ping = await requestBrowserGateway({ action: "ping" }, { homeDir: resolvedHome, timeoutMs: 1_500 });
+      if (typeof ping.pid === "number") targetPid = ping.pid;
+    } catch {
+      writeOut({ ok: true, stopped: true, alreadyStopped: true, socketPath }, "ProfilePilot Gateway 未运行。");
+      return 0;
+    }
+    try {
+      await requestBrowserGateway({ action: "shutdown", expectedPid: targetPid }, { homeDir: resolvedHome, timeoutMs: 3_000 });
+    } catch {
+      // Shutdown closes the socket quickly.
+    }
+    const deadline = Date.now() + 3_000;
+    while (Date.now() < deadline) {
+      try {
+        await requestBrowserGateway({ action: "ping" }, { homeDir: resolvedHome, timeoutMs: 250 });
+        await sleep(50);
+      } catch {
+        break;
+      }
+    }
+    writeOut({ ok: true, stopped: true, pid: targetPid ?? null, socketPath }, "ProfilePilot Gateway 已停止。");
+    return 0;
+  }
+
+  writeOut(
+    { ok: false, error: { code: "INVALID_ARGUMENTS", message: `未知 gateway 子命令：${sub}` } },
+    `[ProfilePilot] 未知 gateway 子命令：${sub}。用法：ppilot gateway <start|status|ping|stop> [--json]`,
+    true
+  );
+  return 2;
+}

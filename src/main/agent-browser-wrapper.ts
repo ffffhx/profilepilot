@@ -1593,10 +1593,11 @@ async function runProfilePilotInternalCommand(
       : null;
     const revealedTarget = controlResponse?.revealedTarget || null;
     const profileFocused = controlResponse?.profileFocused === true;
+    const focusSkipped = typeof controlResponse?.focusSkipped === "string" ? controlResponse.focusSkipped : null;
     const revealAttempted = typeof controlResponse?.revealAttempted === "boolean"
       ? controlResponse.revealAttempted
-      : Boolean(revealedTarget || profileFocused || typeof controlResponse?.revealError === "string");
-    const revealConfirmed = revealAttempted && Boolean(revealedTarget) && profileFocused;
+      : Boolean(revealedTarget || profileFocused || focusSkipped || typeof controlResponse?.revealError === "string");
+    const revealConfirmed = revealAttempted && Boolean(revealedTarget) && (profileFocused || Boolean(focusSkipped));
     const repeatedHandoff = handoffTransitioned === false;
     const controlFailureMessage = controlError instanceof Error
       ? controlError.message
@@ -1613,7 +1614,9 @@ async function runProfilePilotInternalCommand(
     const message = repeatedHandoff
       ? "浏览器控制权此前已交给用户；本次未重复切换标签页或聚焦 Profile 窗口"
       : revealConfirmed
-        ? "浏览器控制权已交给用户，Agent 标签页已带到台前；Agent Session 和 Profile 租约继续保留"
+        ? focusSkipped
+          ? "浏览器控制权已交给用户，Agent 标签页已通过 CDP 激活（当前无头 Linux 环境无需置前系统窗口）；Agent Session 和 Profile 租约继续保留"
+          : "浏览器控制权已交给用户，Agent 标签页已带到台前；Agent Session 和 Profile 租约继续保留"
         : `浏览器控制权已交给用户，但自动显示 Agent 标签页未获确认：${revealError}。请提示用户点击“显示 Agent 标签页”`;
     process.stdout.write(`${JSON.stringify({
       source: "ProfilePilot",
@@ -1632,6 +1635,7 @@ async function runProfilePilotInternalCommand(
       reveal_skipped: repeatedHandoff ? "already_user_owned" : null,
       revealed_target: revealedTarget,
       profile_focused: profileFocused,
+      ...(focusSkipped ? { focus_skipped: focusSkipped } : {}),
       reveal_error: revealError,
       message
     }, null, 2)}\n`);

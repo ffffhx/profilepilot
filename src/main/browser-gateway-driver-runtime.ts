@@ -12,7 +12,7 @@ import {
 import { directConnectionChromeArgs, ensureProfileBifrostProxy, ensureUpstreamProxy } from "./bifrost-proxy";
 import { waitForCdp } from "./cdp-client";
 import { loadUnpackedExtensionsOverCdp } from "./cdp-page";
-import { getDirectChromeCommand } from "./chrome-launch";
+import { buildLinuxChromeLaunchArgs, normalizeBrowserKind, resolveBrowserExecutable } from "./chrome-launch";
 import { getMigratedExtensionLaunchPlan } from "./migrated-extension-launch";
 
 export async function ensureConfiguredGatewayProfileRunning(
@@ -50,9 +50,10 @@ export async function ensureConfiguredGatewayProfileRunning(
     );
   }
 
-  const executable = getDirectChromeCommand(env);
+  const browserKind = normalizeBrowserKind(configured.profile.browserKind);
+  const executable = resolveBrowserExecutable(browserKind, env);
   if (!executable) {
-    throw gatewayDriverError("CHROME_NOT_FOUND", "找不到可供 Gateway 启动的 Chrome 二进制");
+    throw gatewayDriverError("CHROME_NOT_FOUND", "找不到可供 Gateway 启动的 Chrome / Chromium 二进制");
   }
   mkdirSync(configured.userDataDir, { recursive: true });
   const launchPlan = await getMigratedExtensionLaunchPlan(configured.profile);
@@ -61,6 +62,14 @@ export async function ensureConfiguredGatewayProfileRunning(
     : configured.profile.upstreamProxy
       ? await ensureUpstreamProxy(configured.profile.upstreamProxy)
       : directConnectionChromeArgs(configured.profile.directConnection);
+  const baseArgs = [
+    `--user-data-dir=${configured.userDataDir}`,
+    "--no-first-run",
+    ...(configured.profile.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : []),
+    ...proxyArgs,
+    ...launchPlan.launchArgs
+  ];
+  const { args } = buildLinuxChromeLaunchArgs(baseArgs, { env });
   await requestBrowserGateway({
     action: "launch-profile",
     profileId: configured.profileId,
@@ -68,13 +77,7 @@ export async function ensureConfiguredGatewayProfileRunning(
     publicPort,
     agentAccessDisabled: configured.profile.agentAccessDisabled === true,
     executable,
-    args: [
-      `--user-data-dir=${configured.userDataDir}`,
-      "--no-first-run",
-      ...(configured.profile.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : []),
-      ...proxyArgs,
-      ...launchPlan.launchArgs
-    ]
+    args
   }, { homeDir: resolvedHome, timeoutMs: 8_000 });
   await waitForCdp(publicPort, 6_000, resolvedHome);
   if (launchPlan.runtimeLoadPaths.length) {

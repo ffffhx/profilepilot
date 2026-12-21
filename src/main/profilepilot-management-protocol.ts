@@ -97,7 +97,7 @@ export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManag
   | { action: "profile.create"; name: string; browserKind?: import("../shared/types").BrowserKind }
   | { action: "profile.rename"; selector: string; name: string }
   | { action: "profile.configure"; selector: string; hideAutomation: boolean }
-  | { action: "profile.start"; selector: string; cdp?: boolean; cdpPort?: number }
+  | { action: "profile.start"; selector: string; cdp?: boolean; cdpPort?: number; background?: boolean; headless?: boolean; headed?: boolean; xvfb?: boolean; noSandbox?: boolean }
   | { action: "profile.stop"; selector: string }
   | { action: "profile.delete"; selector: string; confirmed: boolean };
 

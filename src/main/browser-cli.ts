@@ -19,7 +19,7 @@ import { runXianyuCli } from "./site-adapters/xianyu-cli";
 export const browserCliHelp = `ppilot browser CLI (model invocation only for captcha recognize)
 One CLI, two connections. Connection options go BEFORE the command.
 
-Profile management (desktop app required):
+Profile management (desktop app on macOS/Windows; standalone Node gateway on headless Linux):
   ppilot browser default [--json]          Read saved default without starting the App
   ppilot browser profile default [NAME|ID|--clear] [--json]
   ppilot browser profile list [--json]
@@ -27,9 +27,10 @@ Profile management (desktop app required):
   ppilot browser profile create --name NAME [--json]
   ppilot browser profile rename <NAME|ID> NEW_NAME [--json]
   ppilot browser profile configure <NAME|ID> --hide-automation <on|off> [--json]
-  ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--json]
+  ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <NAME|ID> [--json]
   ppilot browser profile delete <NAME|ID> --yes [--json]
+  ppilot gateway <start|status|ping|stop> [--json]
   Legacy ppilot profile commands remain supported.
 
 Electron applications have their own entry: ppilot electron --help.

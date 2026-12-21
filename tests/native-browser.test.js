@@ -42,7 +42,7 @@ function open(port, origin = `chrome-extension://${NATIVE_EXTENSION_ID}`) {
     const req = http.request({ host: '127.0.0.1', port, path: '/profilepilot', headers: { Origin: origin, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Key': randomBytes(16).toString('base64'), 'Sec-WebSocket-Version': '13' } });
     req.on('error', reject); req.on('response', () => reject(new Error('Upgrade denied')));
     req.on('upgrade', (_response, socket, head) => {
-      let buffer = head, messages = [], readers = [];
+      let buffer = head, messages = [], readers = [], closeCode;
       const closed = new Promise(resolve => socket.once('close', resolve));
       const parse = () => {
         while (buffer.length >= 2) {
@@ -51,14 +51,14 @@ function open(port, origin = `chrome-extension://${NATIVE_EXTENSION_ID}`) {
           if (length === 127) { if (buffer.length < 10) return; length = Number(buffer.readBigUInt64BE(2)); offset = 10; }
           if (buffer.length < offset + length) return;
           const opcode = buffer[0] & 15, payload = buffer.subarray(offset, offset + length); buffer = buffer.subarray(offset + length);
-          if (opcode === 8) { socket.end(); return; }
+          if (opcode === 8) { if (payload.length >= 2) closeCode = payload.readUInt16BE(0); socket.end(); return; }
           if (opcode !== 1) continue;
           const message = JSON.parse(payload.toString()); const reader = readers.shift(); reader ? reader(message) : messages.push(message);
         }
       };
       socket.on('data', chunk => { buffer = Buffer.concat([buffer, chunk]); parse(); });
       socket.on('error', () => {});
-      resolve({ closed, close: () => socket.destroy(), end: () => socket.end(Buffer.from([0x88, 0x80, 0, 0, 0, 0])), next: () => messages.length ? Promise.resolve(messages.shift()) : new Promise(resolve => readers.push(resolve)), send: value => {
+      resolve({ closed, closeCode: () => closeCode, close: () => socket.destroy(), end: () => socket.end(Buffer.from([0x88, 0x80, 0, 0, 0, 0])), next: () => messages.length ? Promise.resolve(messages.shift()) : new Promise(resolve => readers.push(resolve)), send: value => {
         const data = Buffer.from(JSON.stringify(value)); const mask = randomBytes(4), header = Buffer.alloc(data.length < 126 ? 2 : 4);
         header[0] = 0x81; header[1] = 0x80 | (data.length < 126 ? data.length : 126); if (data.length >= 126) header.writeUInt16BE(data.length, 2);
         for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4]; socket.write(Buffer.concat([header, mask, data]));
@@ -108,6 +108,31 @@ test('extension origin, short-lived pairing, persistence, duplicate connections 
     client = await open(config.port); client.send({ type: 'hello', ...config }); await client.closed;
     assert.deepEqual(bridge.states(), []);
   } finally { client?.close(); duplicate?.close(); bridge?.close(); assert.ok(root.startsWith(os.tmpdir() + path.sep)); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a credential-store failure is reported as 4004, not as an invalid pairing, and the same code recovers', { timeout: 10000 }, async t => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'pp-native-store-')); let secrets = {}, storeAvailable = false, client;
+  // Mirrors browser-service/main.ts: safeStorage throws when the Keychain/DPAPI is unusable.
+  const vault = { read: () => secrets, write: value => { if (!storeAvailable) throw new Error('系统安全存储不可用，无法读取或保存扩展配对。'); secrets = { ...value }; } };
+  const bridge = new NativeBrowserBridge(root, vault);
+  t.after(() => { client?.close(); bridge.close(); assert.ok(root.startsWith(os.tmpdir() + path.sep)); rmSync(root, { recursive: true, force: true }); });
+  const config = JSON.parse(Buffer.from((await bridge.pair('native:Default')).code.slice(4), 'base64url').toString());
+
+  client = await open(config.port); client.send({ type: 'hello', ...config }); await client.closed;
+  assert.equal(client.closeCode(), 4004, 'a valid token must not be reported as an expired pairing');
+  assert.deepEqual(secrets, {}); assert.deepEqual(bridge.states(), []);
+  const journal = JSON.parse(readFileSync(path.join(root, 'control-diagnostics', 'extension-connections.json'), 'utf8'));
+  assert.ok(journal.events.some(row => row.event === 'pairing-storage-failed'));
+
+  // A wrong token is still a real pairing failure.
+  client = await open(config.port); client.send({ type: 'hello', ...config, token: '0'.repeat(64) }); await client.closed;
+  assert.equal(client.closeCode(), 4001);
+
+  // The extension keeps retrying with the same code; once storage works it connects.
+  storeAvailable = true;
+  client = await open(config.port); client.send({ type: 'hello', ...config }); assert.equal((await client.next()).type, 'welcome');
+  assert.equal(secrets['native:Default'], config.token);
+  assert.equal(bridge.states()[0].connected, true);
 });
 
 test('requesting another connection after the extension consumed its invitation issues a usable link', async t => {
@@ -201,19 +226,19 @@ test('manifest identity matches bridge and cannot be loaded by remote pages', ()
 });
 
 async function extension(fetcher = fetch, timerScale = 1, storage = { local: {}, session: {} }) {
-  let receive, detached, calls = [];
+  let receive, detached, calls = [], socketCount = 0;
   const replies = new Map(); let transport;
   class WorkerSocket {
     static OPEN = 1;
     listeners = new Map(); readyState = 0;
     constructor() {
-      transport = this;
+      transport = this; socketCount++;
       queueMicrotask(() => { this.readyState = 1; this.onopen?.(); this.listeners.get('open')?.(); this.receive({ type: 'welcome' }); });
     }
     addEventListener(type, callback) { this.listeners.set(type, callback); }
     receive(message) { this.onmessage?.({ data: JSON.stringify(message) }); }
     send(json) { const message = JSON.parse(json); if (message.id) { replies.get(message.id)?.(message); replies.delete(message.id); } }
-    close() { this.readyState = 3; this.onclose?.({ code: 1000 }); }
+    close(code = 1000) { this.readyState = 3; this.onclose?.({ code }); }
   }
   const event = () => ({ listener: undefined, addListener(fn) { this.listener = fn; } });
   const area = name => ({ get: async key => ({ [key]: storage[name][key] }), set: async data => { Object.assign(storage[name], JSON.parse(JSON.stringify(data))); }, remove: async keys => { for (const key of Array.isArray(keys) ? keys : [keys]) delete storage[name][key]; } });
@@ -232,7 +257,7 @@ async function extension(fetcher = fetch, timerScale = 1, storage = { local: {},
   vm.runInContext(readFileSync('extensions/profilepilot/background.js', 'utf8') + '\nglobalThis.fixture = { handle, select: id => { taskTabs.set("one", {tabId:id,tabs:[id]}); }, state, connect: () => { config = {port: 12345, profileId: "native:Default", token: "fixture"}; return connect(); } };', context);
   await new Promise(resolve => setImmediate(resolve));
   return { ...context.fixture, calls, created, storage, detach: () => detached({ tabId: 7 }, 'canceled_by_user'), message: receive, chrome,
-    close: () => transport?.close(), command: message => new Promise(resolve => { replies.set(message.id, resolve); transport.receive(message); }) };
+    close: code => transport?.close(code), sockets: () => socketCount, command: message => new Promise(resolve => { replies.set(message.id, resolve); transport.receive(message); }) };
 }
 
 test('native connection never activates a sleeping tab in the background', async () => {
@@ -460,6 +485,27 @@ test('native pointer preparation stays in background, foreground is explicit, an
   await ext.handle('control', { sessionId: 'one', action: 'handoff' });
   await assert.rejects(ext.handle('preparePointer', { sessionId: 'one' }), /用户正在/);
   assert.deepEqual(activated, [7]);
+});
+
+test('the extension keeps its pairing and retries after 4004 but stops after 4001', { timeout: 3000 }, async () => {
+  const ext = await extension(fetch, 0.005); await ext.connect();
+  try {
+    assert.equal((await ext.state()).connected, true);
+    const before = ext.sockets();
+    ext.close(4004);
+    const failed = await ext.state();
+    assert.match(failed.connectionError, /安全存储/); assert.doesNotMatch(failed.connectionError, /失效/);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.ok(ext.sockets() > before, 'a storage failure must schedule an automatic reconnect');
+    const recovered = await ext.state();
+    assert.equal(recovered.connected, true); assert.equal(recovered.connectionError, '');
+
+    const stopped = ext.sockets();
+    ext.close(4001);
+    assert.match((await ext.state()).connectionError, /失效/);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(ext.sockets(), stopped, 'an invalid pairing is permanent and must not reconnect');
+  } finally { ext.close(); }
 });
 
 test('timed-out reads, navigation and input preserve the task, cancel queued input and allow fresh observation without resume', { timeout: 2000 }, async () => {

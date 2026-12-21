@@ -4,7 +4,7 @@ Use the requested device or the available saved default from `ppilot phone defau
 
 ## First connection
 
-Windows and macOS support automatic USB preparation for iOS 15–18+ (`17.4+`/`18+` userspace tunnel, `17.0–17.3` CoreDevice tunnel, `15–16` developer image + `runwda`). Windows requires Apple's device driver (Apple Devices). The user unlocks the phone, trusts the computer and enables Developer Mode (iOS 16+). Never request the user's passcode or Apple password in chat.
+Windows and macOS support automatic USB preparation for iOS 15–18+ (`17.4+`/`18+` userspace tunnel, `17.0–17.3` CoreDevice tunnel, `15–16` developer image + `runwda`). Windows requires Apple's device driver (Apple Devices). The user unlocks the phone, trusts the computer and enables Developer Mode (iOS 16+), and enables Settings → Developer → Enable UI Automation. Never request the user's passcode or Apple password in chat.
 
 ```text
 ppilot phone iphone setup
@@ -32,6 +32,8 @@ ppilot phone iphone usb-start --udid <UDID>
 ppilot phone iphone usb-status
 ```
 
+On macOS, `usb-start` attaches to an idle, ready WDA first, then prefers Xcode to launch the installed runner for the selected UDID. It honors DEVELOPER_DIR and xcode-select; if only Command Line Tools are selected, one Xcode in /Applications can be discovered automatically. Use `--launcher go-ios` for the portable launcher or `--launcher xcode` to require Xcode for a cold start. Windows uses go-ios. The `launcher` field in usb-status reports existing, xcode, or go-ios.
+
 The background job reports USB checks, tunnel, developer image, runner and readiness. It owns its processes and a loopback-only USB forward. It does not stop another go-ios agent or replace another WDA session. `usb-status` returns `deviceId` once ready. `iphone usb-stop --udid <UDID>` cancels preparation or closes the connection. No input is sent by connection setup.
 
 An already-running WDA can instead be added with `iphone add --endpoint http://127.0.0.1:8100 --name iPhone`. Only explicit loopback or private-LAN IP roots are accepted. WDA itself has no authentication; use USB by default. Saved USB records require explicit reconnection after restarting ProfilePilot.
@@ -40,6 +42,7 @@ An already-running WDA can instead be added with `iphone add --endpoint http://1
 
 ```text
 ppilot phone list
+ppilot phone doctor --device <iphone-ID>
 ppilot phone start --device <iphone-ID> --mode view --controller <name> --task <task>
 ppilot phone action --params-file <UTF-8-JSON-file>
 ppilot phone pause --device <iphone-ID>
@@ -53,7 +56,7 @@ Use `--mode control` only within the user's authorized scope. Actions use the re
 {"id":"iphone-…","sessionId":"…","generation":1,"requestId":"UUID","action":{"kind":"screenshot"}}
 ```
 
-Supported: `screenshot`, `snapshot` (pruned compact `@e1`/`@e2` elements + tree summary), `find`, `tap`, `swipe`, `text`, `click`, `fill`, `scroll`, and `key` (`home`, `enter`, `search`, `backspace`, `delete`, `tab`, `escape`). Screenshot coordinates are physical pixels; ProfilePilot converts to iOS logical points. Refresh the screenshot before coordinate input and after each input. A rotated/stale frame is rejected. Selector fields: `ref` (e.g. `"@e1"`), `resourceId` (maps to accessibility `name`), `description` / `text` (maps to `label` / `value`), `className` (maps to `type`), and `enabled`; input requires one exact visible match.
+Supported: `screenshot`, `snapshot` (pruned compact `@e1`/`@e2` elements + tree summary), `find`, `tap`, `swipe`, `text`, `click`, `fill`, `scroll`, and `key` (`home`, `enter`, `search`, `backspace`, `delete`, `tab`, `escape`). Screenshot coordinates are physical pixels; ProfilePilot converts to iOS logical points. Refresh the screenshot before coordinate input and after each input. A rotated/stale frame is rejected. References belong to the latest snapshot or post-action observation. Read a fresh snapshot after input without observation, or if the referenced control changed. Ref-based input requires a uniquely resolved native WDA element. Selector fields: `ref` (e.g. `"@e1"`), `resourceId` (maps to accessibility `name`), `description` / `text` (maps to `label` / `value`), `className` (maps to `type`), and `enabled`; input requires one exact visible match.
 
 Ordinary CLI input waits 500 ms and returns a fresh WDA JSON tree in `data.observation.tree`, with `actionOutcome: "completed"` and `observationStatus: "available"`. This tree supports selector reasoning; it does not refresh the screenshot needed for pixel coordinates. Use `--no-observe` or JSON `observeAfter: false` to skip. If observation fails, `observationStatus: "unavailable"` preserves confirmed input: check control/read again without repeating the action. The wait is a current sample, not a guarantee of asynchronous completion or transient-event capture.
 

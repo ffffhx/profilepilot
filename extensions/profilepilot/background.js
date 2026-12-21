@@ -102,9 +102,11 @@ let installationType;
 let installationMode;
 const allowedTabs = new Set();
 const peerSessions = new Map(), borrowedUserTabs = new Set(), pendingDialogs = new Map();
+let isolatedWindowId;
 const primarySession = {
   get sessionId() { return sessionId; }, set sessionId(v) { sessionId = v; },
   get currentTab() { return currentTab; }, set currentTab(v) { currentTab = v; },
+  get isolatedWindowId() { return isolatedWindowId; }, set isolatedWindowId(v) { isolatedWindowId = v; },
   get allowedTabs() { return allowedTabs; },
   get ownership() { return ownership; }, set ownership(v) { ownership = v; },
   get attached() { return attached; }, set attached(v) { attached = v; },
@@ -126,7 +128,7 @@ const primarySession = {
 };
 function createPeerSession(id) {
   const peer = {
-    sessionId: id, currentTab: undefined, allowedTabs: new Set(), ownership: 'user',
+    sessionId: id, currentTab: undefined, isolatedWindowId: undefined, allowedTabs: new Set(), ownership: 'user',
     attached: false, pausedByBrowser: false, controlEpoch: 0, controlInstance: crypto.randomUUID(),
     controlIssue: undefined, preview: false, extensionUi: undefined, childSessions: new Map(),
     debugFrameCapture: false, debuggerRecovery: undefined, debuggerRecoverySerial: 0,
@@ -157,6 +159,15 @@ const taskTabs = new Map();
 // Creation marks last for this Chrome session, including after a task finishes.
 const createdTabs = new Set(), logoTabs = new Set(), logoUpdates = new Map();
 const appliedLogos = new Map();
+// Windows created exclusively for isolated background sessions (`claim --new-window`).
+const isolatedWindows = new Set();
+// Lightweight FIFO mutex serializing brief foreground/focus-sensitive operations across concurrent sessions.
+let focusLockChain = Promise.resolve();
+function withFocusLock(operation) {
+  const run = focusLockChain.catch(() => {}).then(operation);
+  focusLockChain = run.catch(() => {});
+  return run;
+}
 // Tasks retain their own states but share one native group per window. Chrome
 // groups cannot span windows; never move or unpin a user's tab to show status.
 const taskGroups = new Map();
@@ -255,6 +266,24 @@ function syncTaskGroups() {
     }
     // Chrome has one color per group. Count tabs by their own task state and
     // prefer the current task's color only in windows containing its members.
+    for (const [id, record] of [...taskGroups]) {
+      if (findSession(id)) continue;
+      if (!record.enrolled.length && !Object.keys(record.groups).length) {
+        taskGroups.delete(id);
+        continue;
+      }
+      const alive = [];
+      for (const tabId of record.enrolled) {
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!currentConnection()) return;
+        if (tab) alive.push(tabId);
+      }
+      record.enrolled = alive;
+      if (!record.enrolled.length) {
+        for (const windowId of Object.keys(record.groups)) delete record.groups[windowId];
+        taskGroups.delete(id);
+      }
+    }
     const groupIds = new Set([...taskGroups.values()].flatMap(record => Object.values(record.groups)));
     for (const groupId of groupIds) {
       const group = await chrome.tabGroups.get(groupId).catch(() => null);
@@ -270,7 +299,14 @@ function syncTaskGroups() {
         if (id === sessionId || (!activePhase && findSession(id))) activePhase = record.phase;
       }
       const phase = activePhase || GROUP_PRIORITY.find(value => counts.has(value));
-      if (!phase) continue;
+      if (!phase) {
+        for (const record of taskGroups.values()) {
+          for (const [windowId, gid] of Object.entries(record.groups)) {
+            if (gid === groupId) delete record.groups[windowId];
+          }
+        }
+        continue;
+      }
       const order = [phase, ...GROUP_PRIORITY.filter(value => value !== phase && counts.has(value))];
       const title = `ProfilePilot · ${order.map(value => `${GROUP_STATES[value].label} ${counts.get(value)}`).join(' · ')}`;
       const color = GROUP_STATES[phase].color;
@@ -295,11 +331,17 @@ function staleFrameSession() {
 let debugFrameCapture = false;
 // Protocol follow-ups must run while a page command awaits a network response.
 // Never allow Runtime.evaluate/Input/DOM mutations to bypass the action queue.
-const debugFollowups = new Set(['Network.enable','Network.disable','Network.getResponseBody','Runtime.enable','Runtime.runIfWaitingForDebugger','Log.enable','Performance.enable','Target.setAutoAttach','Fetch.enable','Fetch.disable','Fetch.continueRequest','Fetch.fulfillRequest','Fetch.failRequest','Tracing.start','Tracing.end']);
+const debugFollowups = new Set(['Network.enable','Network.disable','Network.getResponseBody','Runtime.enable','Runtime.runIfWaitingForDebugger','Log.enable','Performance.enable','Target.setAutoAttach','Fetch.enable','Fetch.disable','Fetch.continueRequest','Fetch.fulfillRequest','Fetch.failRequest','Tracing.start','Tracing.end','Page.screencastFrameAck','Page.startScreencast','Page.stopScreencast']);
 let access = { blockedOrigins: [], confirmActions: false }, uiSequence = 0;
 const uiPending = new Map();
 let previewCapture;
 const inputFrames = new Map();
+// Track active Page.captureScreenshot IPC promises until Chrome settles them so
+// overlapping/stacked surface readbacks on background tabs never crash Chrome.
+const inFlightCaptures = new Map();
+const captureCooldownUntil = new Map();
+let captureQueue = Promise.resolve();
+const CAPTURE_COOLDOWN_MS = 2500;
 const downloadOwners = new Map(), downloadArms = new Map();
 const PREVIEW_METHODS = new Set(['Page.enable', 'Page.startScreencast', 'Page.stopScreencast', 'Page.screencastFrameAck', 'Emulation.setFocusEmulationEnabled']);
 const send = message => { if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message)); };
@@ -309,6 +351,31 @@ async function bounded(operation, timeout, message) {
   let timer;
   try { return await Promise.race([operation, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), timeout); })]); }
   finally { clearTimeout(timer); }
+}
+function renderUnavailable(message) {
+  return Object.assign(new Error(message), { code: 'NATIVE_RENDER_UNAVAILABLE' });
+}
+async function assertCaptureSafe(tabId, params = {}) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || tab.incognito) throw renderUnavailable('目标标签页不可用，已取消截图。');
+  if (tab.discarded || tab.frozen || tab.status === 'unloaded') {
+    throw renderUnavailable('标签页处于休眠/冻结状态，已阻止截图以防止 Chrome 渲染异常。');
+  }
+  if (tab.url && tab.url !== 'about:blank' && !/^https?:\/\//i.test(tab.url)) {
+    throw renderUnavailable('此页面类型不支持通过扩展安全截图。');
+  }
+  if ((typeof tab.width === 'number' && tab.width <= 0) || (typeof tab.height === 'number' && tab.height <= 0)) {
+    throw renderUnavailable('标签页视口尺寸为 0，已阻止截图以防止 Chrome 崩溃。');
+  }
+  let windowMinimized = false;
+  if (typeof chrome.windows?.get === 'function' && Number.isInteger(tab.windowId)) {
+    const win = await chrome.windows.get(tab.windowId).catch(() => null);
+    windowMinimized = win?.state === 'minimized';
+  }
+  if ((tab.active === false || windowMinimized) && params.captureBeyondViewport === true && params.safeActivate !== true) {
+    throw renderUnavailable('后台或最小化窗口标签页不支持全页长截图（captureBeyondViewport），易触发 Chrome GPU/Viz 崩溃；请使用视口截图、claim --new-window 独立窗口或显式传入 --allow-activate。');
+  }
+  return { tab, windowMinimized };
 }
 // Hidden headful Chrome can defer input ACKs and mousemove/rAF delivery for
 // five seconds until it draws another frame. Request that frame alongside the
@@ -323,16 +390,25 @@ function requestInputFrame(tabId, s = primarySession) {
   if (existing?.owner === owner && existing.epoch === epoch && existing.recovery === recovery) {
     existing.again = true; return;
   }
+  if (inFlightCaptures.has(tabId) || (captureCooldownUntil.get(tabId) || 0) > Date.now()) return;
   const frame = { owner, epoch, recovery, again: true };
   inputFrames.set(tabId, frame);
   void (async () => {
     try {
       while (frame.again && current() && inputFrames.get(tabId) === frame) {
+        if (inFlightCaptures.has(tabId) || (captureCooldownUntil.get(tabId) || 0) > Date.now()) break;
         frame.again = false;
         const started = Date.now();
-        await chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
+        const op = Promise.resolve().then(() => chrome.debugger.sendCommand({ tabId }, 'Page.captureScreenshot', {
           format: 'jpeg', quality: 1, fromSurface: true, captureBeyondViewport: false
-        });
+        }));
+        const entry = { kind: 'input', promise: op, startedAt: started };
+        inFlightCaptures.set(tabId, entry);
+        try {
+          await op;
+        } finally {
+          if (inFlightCaptures.get(tabId) === entry) inFlightCaptures.delete(tabId);
+        }
         if (Date.now() - started >= 1000) break;
       }
     } catch {
@@ -340,6 +416,67 @@ function requestInputFrame(tabId, s = primarySession) {
       if (inputFrames.get(tabId) === frame) inputFrames.delete(tabId);
     }
   })();
+}
+async function safeCaptureScreenshot(tabId, params = {}, previewOnly = false, cdpSessionId, s = primarySession) {
+  const safeActivate = params.safeActivate === true;
+  const { safeActivate: _ignored, ...rawParams } = params || {};
+  const { tab, windowMinimized } = await assertCaptureSafe(tabId, params);
+  const existing = inFlightCaptures.get(tabId);
+  if (existing) {
+    if (existing.kind === 'input') {
+      await Promise.race([existing.promise.catch(() => {}), delay(1000)]);
+    }
+    if (inFlightCaptures.has(tabId)) {
+      throw renderUnavailable('该标签页上一次截图仍在 Chrome 内部执行中，已阻止叠加截图请求以防止 Chrome 崩溃。');
+    }
+  }
+  if ((tab.active === false || windowMinimized) && !safeActivate && (captureCooldownUntil.get(tabId) || 0) > Date.now()) {
+    throw renderUnavailable('后台标签页渲染器刚刚截图超时，正在冷却保护期内；请稍后重试或使用 claim --new-window 独立窗口。');
+  }
+  const executeCapture = async () => {
+    if (inFlightCaptures.has(tabId)) {
+      throw renderUnavailable('该标签页上一次截图仍在 Chrome 内部执行中，已阻止叠加截图请求以防止 Chrome 崩溃。');
+    }
+    const cdpParams = { fromSurface: true, captureBeyondViewport: false, ...rawParams };
+    const op = Promise.resolve().then(() =>
+      chrome.debugger.sendCommand({ tabId, ...(cdpSessionId ? { sessionId: cdpSessionId } : {}) }, 'Page.captureScreenshot', cdpParams)
+    );
+    const entry = { kind: 'explicit', promise: op, startedAt: Date.now() };
+    inFlightCaptures.set(tabId, entry);
+    void op.finally(() => { if (inFlightCaptures.get(tabId) === entry) inFlightCaptures.delete(tabId); }).catch(() => {});
+    try {
+      return await bounded(op, 2500, `${previewOnly ? '实时画面' : '截图'}无响应，已停止等待。`);
+    } catch (error) {
+      if ((tab.active === false || windowMinimized) && String(error?.message || '').includes('无响应')) {
+        captureCooldownUntil.set(tabId, Date.now() + CAPTURE_COOLDOWN_MS);
+      }
+      throw error;
+    }
+  };
+  const runSerialized = () => {
+    const task = captureQueue.catch(() => {}).then(executeCapture);
+    captureQueue = task.catch(() => {});
+    return task;
+  };
+  if (safeActivate && tab.active === false && typeof chrome.tabs.update === 'function') {
+    return withFocusLock(async () => {
+      let previousActiveTabId;
+      if (chrome.tabs.query && Number.isInteger(tab.windowId)) {
+        const activeTabs = await chrome.tabs.query({ windowId: tab.windowId, active: true }).catch(() => []);
+        if (activeTabs[0]?.id && activeTabs[0].id !== tabId) previousActiveTabId = activeTabs[0].id;
+      }
+      await chrome.tabs.update(tabId, { active: true });
+      try {
+        await delay(50);
+        return await runSerialized();
+      } finally {
+        if (previousActiveTabId !== undefined) {
+          await chrome.tabs.update(previousActiveTabId, { active: true }).catch(() => {});
+        }
+      }
+    });
+  }
+  return runSerialized();
 }
 async function debuggerCommand(method, params = {}, previewOnly = false, cdpSessionId, s = primarySession) {
   // A background tab may have no compositor frame. Visual reads are optional
@@ -349,6 +486,9 @@ async function debuggerCommand(method, params = {}, previewOnly = false, cdpSess
   const owner = s.sessionId, epoch = s.controlEpoch, commandTab = s.currentTab;
   try {
     const tabId = s.currentTab;
+    if (method === 'Page.captureScreenshot') {
+      return await safeCaptureScreenshot(tabId, params, previewOnly, cdpSessionId, s);
+    }
     const operation = chrome.debugger.sendCommand({ tabId, ...(cdpSessionId ? { sessionId: cdpSessionId } : {}) }, method, params);
     if (!previewOnly && /^Input\.(dispatch(?:Mouse|Key|Touch)Event|insertText|imeSetComposition)$/.test(method)) requestInputFrame(tabId, s);
     return await bounded(operation, visualOnly ? 2500 : 10000,
@@ -404,7 +544,9 @@ async function state() {
       controlIssue: s.controlIssue,
       dialogPending: s.currentTab ? pendingDialogs.get(s.currentTab) : undefined,
       tabTitle: sTab?.title,
-      url: sTab?.url
+      url: sTab?.url,
+      ...(Number.isInteger(sTab?.windowId) ? { windowId: sTab.windowId } : {}),
+      ...(s.isolatedWindowId !== undefined ? { isolatedWindowId: s.isolatedWindowId } : {})
     };
   }));
   return {
@@ -416,7 +558,7 @@ async function state() {
     installationType,
     installationMode,
     installation: { type: installationType, mode: installationMode, temporary: installationMode === 'temporary' },
-    capabilities: ['debugCapture', 'extensionUi', 'liveView', 'tabs', 'cdp', 'cdpSessions', 'frameSessionSnapshot', 'history', 'downloads', 'sidePanel', 'taskGroups', 'cookies', 'dialogs', 'multiSession'],
+    capabilities: ['debugCapture', 'extensionUi', 'liveView', 'tabs', 'cdp', 'cdpSessions', 'frameSessionSnapshot', 'history', 'downloads', 'sidePanel', 'taskGroups', 'cookies', 'dialogs', 'multiSession', 'isolatedWindow', 'safeCapture'],
     profileId: config?.profileId,
     tabId: lead.currentTab,
     sessionId: lead.sessionId,
@@ -720,9 +862,11 @@ function createdTabFailure(error, tabId) {
   failure.createdTabId = tabId;
   return failure;
 }
-async function createReadyTab(url, check) {
+async function createReadyTab(url, check, options = {}) {
   check();
-  const tab = await chrome.tabs.create({ url, active: false });
+  const createOpts = { url, active: false };
+  if (Number.isInteger(options.windowId)) createOpts.windowId = options.windowId;
+  const tab = await chrome.tabs.create(createOpts);
   try {
     check();
     if (!Number.isSafeInteger(tab.id) || tab.incognito) throw new Error('无法创建普通任务标签页。');
@@ -741,8 +885,44 @@ async function createReadyTab(url, check) {
     throw createdTabFailure(error, tab.id);
   }
 }
+async function createIsolatedWindowTab(url, check, options = {}) {
+  check();
+  if (typeof chrome.windows?.create !== 'function') {
+    throw new Error('当前浏览器环境不支持创建独立窗口（chrome.windows.create 不可用）。');
+  }
+  const createOpts = { url, focused: false, type: 'normal' };
+  if (Number.isSafeInteger(options.windowWidth) && options.windowWidth >= 320 && options.windowWidth <= 4096) createOpts.width = options.windowWidth;
+  if (Number.isSafeInteger(options.windowHeight) && options.windowHeight >= 240 && options.windowHeight <= 4096) createOpts.height = options.windowHeight;
+  const win = await chrome.windows.create(createOpts);
+  check();
+  const initialTab = Array.isArray(win?.tabs) ? win.tabs[0] : undefined;
+  const tabId = initialTab?.id;
+  if (!Number.isSafeInteger(tabId) || initialTab?.incognito) {
+    if (Number.isInteger(win?.id) && typeof chrome.windows.remove === 'function') {
+      await chrome.windows.remove(win.id).catch(() => {});
+    }
+    throw new Error('无法创建独立任务窗口。');
+  }
+  if (Number.isInteger(win.id)) isolatedWindows.add(win.id);
+  createdTabs.add(tabId);
+  syncTabLogos(tabId);
+  try {
+    const deadline = Date.now() + 4000;
+    while (true) {
+      check();
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error('独立窗口标签页尚未完成加载。');
+      const ready = await bounded(chrome.tabs.get(tabId), remaining, '独立窗口标签页尚未完成加载。'); check();
+      if (ready.incognito) throw new Error('请选择普通网页标签页。');
+      if (ready.url && !ready.pendingUrl) { assertSite(ready.url); return { tab: ready, windowId: win.id }; }
+      await delay(Math.min(50, Math.max(1, deadline - Date.now()))); check();
+    }
+  } catch (error) {
+    throw createdTabFailure(error, tabId);
+  }
+}
 async function createAndSelectTab(url, check, s = primarySession) {
-  const tab = await createReadyTab(url, check);
+  const tab = await createReadyTab(url, check, Number.isInteger(s.isolatedWindowId) ? { windowId: s.isolatedWindowId } : {});
   try { await select(tab.id, check, s); check(); return { tabId: tab.id }; }
   catch (error) { throw createdTabFailure(error, tab.id); }
 }
@@ -757,7 +937,7 @@ async function prepareTask(id, check, options = {}, s = primarySession) {
   if (typeof id !== 'string' || !id || id.length > 200) throw new Error('无效的任务会话。');
   const saved = taskTabs.get(id);
   const idleSelection = !s.sessionId && s === primarySession && currentTab && allowedTabs.has(currentTab) ? currentTab : undefined;
-  if (!options.newTab && options.tabId === undefined && s.sessionId === id && s.currentTab && s.allowedTabs.has(s.currentTab)) {
+  if (!options.newTab && !options.newWindow && options.tabId === undefined && s.sessionId === id && s.currentTab && s.allowedTabs.has(s.currentTab)) {
     const tab = await chrome.tabs.get(s.currentTab).catch(() => undefined); check();
     if (tab && usable(tab.url) && !tab.incognito) return;
   }
@@ -771,8 +951,8 @@ async function prepareTask(id, check, options = {}, s = primarySession) {
       s.allowedTabs.add(tabId);
     }
   }
-  s.currentTab = options.newTab || options.preferNewTab ? undefined : s.allowedTabs.has(saved?.tabId) ? saved.tabId : [...s.allowedTabs][0];
-  const wantsExistingTab = !options.newTab && !options.preferNewTab;
+  s.currentTab = options.newTab || options.newWindow || options.preferNewTab ? undefined : s.allowedTabs.has(saved?.tabId) ? saved.tabId : [...s.allowedTabs][0];
+  const wantsExistingTab = !options.newTab && !options.newWindow && !options.preferNewTab;
   if (options.tabId !== undefined) {
     const requestedId = Number(options.tabId);
     const conflict = ownerSessionForTab(requestedId, id);
@@ -800,13 +980,21 @@ async function prepareTask(id, check, options = {}, s = primarySession) {
     }
   }
   if (!s.currentTab) {
-    if (typeof chrome.tabs.create !== 'function') {
-      throw Object.assign(new Error('当前没有空闲标签页，已有标签页已由另一个任务占用。'), { code: 'NATIVE_SESSION_CONFLICT' });
+    if (options.newWindow === true) {
+      const created = await createIsolatedWindowTab('about:blank', check, options); check();
+      s.isolatedWindowId = created.windowId;
+      s.currentTab = created.tab.id; s.allowedTabs.add(created.tab.id);
+      taskTabs.set(id, { tabId: s.currentTab, tabs: [...s.allowedTabs] });
+      await saveSelection(); check();
+    } else {
+      if (typeof chrome.tabs.create !== 'function') {
+        throw Object.assign(new Error('当前没有空闲标签页，已有标签页已由另一个任务占用。'), { code: 'NATIVE_SESSION_CONFLICT' });
+      }
+      const tab = await createReadyTab('about:blank', check); check();
+      s.currentTab = tab.id; s.allowedTabs.add(tab.id);
+      taskTabs.set(id, { tabId: s.currentTab, tabs: [...s.allowedTabs] });
+      await saveSelection(); check();
     }
-    const tab = await createReadyTab('about:blank', check); check();
-    s.currentTab = tab.id; s.allowedTabs.add(tab.id);
-    taskTabs.set(id, { tabId: s.currentTab, tabs: [...s.allowedTabs] });
-    await saveSelection(); check();
   }
   taskTabs.set(id, { tabId: s.currentTab, tabs: [...s.allowedTabs] });
 }
@@ -857,15 +1045,18 @@ async function handle(method, p, check = () => {}) {
     const candidateTabIds = new Set();
     for (const [id, record] of taskGroups) {
       if (findSession(id)) continue;
-      if (!['completed', 'cancelled', 'failed'].includes(record.phase)) continue;
+      if (!['completed', 'cancelled', 'failed', 'paused'].includes(record.phase)) continue;
       for (const tabId of record.enrolled) {
         if (!ownerSessionForTab(tabId)) candidateTabIds.add(tabId);
+      }
+      for (const gid of Object.values(record.groups)) {
+        if (Number.isInteger(gid)) cleanedGroups.push(gid);
       }
     }
     if (chrome.tabGroups?.query && chrome.tabs.query) {
       const allGroups = await chrome.tabGroups.query({}).catch(() => []);
       for (const group of allGroups) {
-        if (!group || group.shared || !/^ProfilePilot · (?:已完成|已取消)/.test(group.title || '')) continue;
+        if (!group || group.shared || !/^ProfilePilot · (?:已完成|已取消|执行异常|已暂停)/.test(group.title || '')) continue;
         const members = await chrome.tabs.query({ groupId: group.id }).catch(() => []);
         if (members.some(t => ownerSessionForTab(t.id))) continue;
         for (const t of members) candidateTabIds.add(t.id);
@@ -890,8 +1081,21 @@ async function handle(method, p, check = () => {}) {
     for (const [id, record] of [...taskGroups]) {
       if (findSession(id)) continue;
       record.enrolled = record.enrolled.filter(tabId => !closedTabIds.includes(tabId) && !ungroupedTabIds.includes(tabId));
+      const alive = [];
+      for (const tabId of record.enrolled) {
+        const exists = await chrome.tabs.get(tabId).catch(() => null);
+        if (exists) alive.push(tabId);
+      }
+      record.enrolled = alive;
       if (!record.enrolled.length) taskGroups.delete(id);
     }
+    for (const [id, saved] of [...taskTabs]) {
+      if (findSession(id)) continue;
+      saved.tabs = saved.tabs.filter(tabId => !closedTabIds.includes(tabId));
+      if (closedTabIds.includes(saved.tabId)) saved.tabId = undefined;
+      if (!saved.tabs.length) taskTabs.delete(id);
+    }
+    await saveSelection();
     await saveTaskGroups();
     await syncTaskGroups();
     await publish();
@@ -903,7 +1107,13 @@ async function handle(method, p, check = () => {}) {
     const tab = tabs.find(t => t.active && t.windowId === focused?.id) || tabs.filter(t => t.active).sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
     let screenshot = null, screenshotError = null;
     if (tab) {
+      let winState = focused && focused.id === tab.windowId ? focused.state : undefined;
+      if ((!focused || focused.id !== tab.windowId) && typeof chrome.windows?.get === 'function' && Number.isInteger(tab.windowId)) {
+        winState = (await chrome.windows.get(tab.windowId).catch(() => null))?.state;
+      }
       if (!/^https?:\/\//i.test(tab.url || '')) screenshotError = '此浏览器内部页面不支持预览。';
+      else if (winState === 'minimized') screenshotError = '浏览器窗口处于最小化状态，恢复窗口后会自动重试。';
+      else if (inFlightCaptures.size > 0) screenshotError = '后台任务正在安全截图，预览稍后自动更新。';
       else try {
         if (!previewCapture) {
           const capture = { tabId: tab.id, windowId: tab.windowId, url: tab.url,
@@ -996,14 +1206,20 @@ async function handle(method, p, check = () => {}) {
       groupState(p.groupPhase === 'paused' || prior === 'paused' ? 'paused' : prior === 'failed' ? 'failed' : 'waiting', s.sessionId);
       await detach(s);
     } else if (['complete', 'release'].includes(p.action)) {
-      const releaseTabs = s ? [...s.allowedTabs] : [...(taskTabs.get(p.sessionId)?.tabs || [])];
+      const record = taskGroups.get(p.sessionId);
+      const releaseTabs = [...new Set([
+        ...(s ? [...s.allowedTabs] : []),
+        ...(taskTabs.get(p.sessionId)?.tabs || []),
+        ...(record?.enrolled || [])
+      ])];
+      const sessionIsolatedWindow = s?.isolatedWindowId;
       if (s) s.ownership = 'user';
-      const phase = p.groupPhase === 'waiting' && taskGroups.get(p.sessionId)?.phase === 'paused' ? 'paused' : p.groupPhase;
+      const phase = p.groupPhase === 'waiting' && record?.phase === 'paused' ? 'paused' : p.groupPhase;
       if (s || taskGroups.has(p.sessionId)) groupState(p.action === 'release' ? 'cancelled' : ['failed', 'paused', 'waiting'].includes(phase) ? phase : 'completed', p.sessionId, p.taskTitle);
       await saveSelection();
       if (s) {
         if (s === primarySession) {
-          sessionId = undefined; await detach(primarySession); currentTab = undefined; allowedTabs.clear(); pausedByBrowser = false; controlIssue = undefined;
+          sessionId = undefined; await detach(primarySession); currentTab = undefined; allowedTabs.clear(); pausedByBrowser = false; controlIssue = undefined; primarySession.isolatedWindowId = undefined;
         } else {
           await detach(s); peerSessions.delete(p.sessionId);
         }
@@ -1011,35 +1227,55 @@ async function handle(method, p, check = () => {}) {
       const closedTabIds = [];
       const ungroupedTabIds = [];
       if (p.closeCreatedTabs === true && typeof chrome.tabs.remove === 'function') {
-        const record = taskGroups.get(p.sessionId);
+        const rec = taskGroups.get(p.sessionId);
         for (const tabId of releaseTabs) {
           if (!createdTabs.has(tabId) || ownerSessionForTab(tabId, p.sessionId)) continue;
           await chrome.tabs.remove(tabId).catch(() => {});
           createdTabs.delete(tabId);
           borrowedUserTabs.delete(tabId);
-          if (record) record.enrolled = record.enrolled.filter(id => id !== tabId);
+          if (rec) rec.enrolled = rec.enrolled.filter(id => id !== tabId);
           closedTabIds.push(tabId);
         }
         const saved = taskTabs.get(p.sessionId);
         if (saved) {
           saved.tabs = saved.tabs.filter(id => !closedTabIds.includes(id));
           if (closedTabIds.includes(saved.tabId)) saved.tabId = undefined;
+          if (!saved.tabs.length) taskTabs.delete(p.sessionId);
         }
       }
       const remainingTabs = releaseTabs.filter(id => !closedTabIds.includes(id));
       if (p.ungroup === true && typeof chrome.tabs.ungroup === 'function') {
-        const record = taskGroups.get(p.sessionId);
+        const rec = taskGroups.get(p.sessionId);
         for (const tabId of remainingTabs) {
           if (ownerSessionForTab(tabId, p.sessionId)) continue;
           borrowedUserTabs.delete(tabId);
-          if (record) record.enrolled = record.enrolled.filter(id => id !== tabId);
+          if (rec) rec.enrolled = rec.enrolled.filter(id => id !== tabId);
           await chrome.tabs.ungroup(tabId).catch(() => {});
           ungroupedTabIds.push(tabId);
         }
       } else {
         await ungroupBorrowedTabs(remainingTabs, p.sessionId);
       }
+      // Remove empty taskGroup records immediately when all session tabs were closed/ungrouped
+      // so stale "已完成 / 执行异常 / 已取消" empty records never accumulate or linger.
+      const finalRecord = taskGroups.get(p.sessionId);
+      if (finalRecord && (p.closeCreatedTabs === true || p.ungroup === true)) {
+        const stillGrouped = [];
+        for (const tabId of finalRecord.enrolled) {
+          const tab = await chrome.tabs.get(tabId).catch(() => null);
+          if (tab && Number.isInteger(tab.groupId) && tab.groupId >= 0) stillGrouped.push(tabId);
+        }
+        finalRecord.enrolled = stillGrouped;
+        if (!finalRecord.enrolled.length) {
+          taskGroups.delete(p.sessionId);
+        }
+      }
+      if (sessionIsolatedWindow !== undefined) {
+        const winTabs = chrome.tabs.query ? await chrome.tabs.query({ windowId: sessionIsolatedWindow }).catch(() => []) : [];
+        if (!winTabs.length) isolatedWindows.delete(sessionIsolatedWindow);
+      }
       await saveSelection();
+      await syncTaskGroups();
       await publish();
       return {
         ...(closedTabIds.length || p.closeCreatedTabs === true ? { closedTabIds } : {}),
@@ -1061,7 +1297,11 @@ async function handle(method, p, check = () => {}) {
     const s = p.sessionId ? findSession(p.sessionId) : leadSession();
     const targetTab = s?.currentTab;
     if (!targetTab) throw new Error('浏览器会话不匹配。');
-    const tab = await chrome.tabs.update(targetTab, { active: true }); await chrome.windows.update(tab.windowId, { focused: true }); return {};
+    return withFocusLock(async () => {
+      const tab = await chrome.tabs.update(targetTab, { active: true });
+      await chrome.windows.update(tab.windowId, { focused: true });
+      return {};
+    });
   }
   if (method === 'preview') {
     const s = findSession(p.sessionId);
@@ -1096,7 +1336,13 @@ async function handle(method, p, check = () => {}) {
   if (s.extensionUi && method !== 'tabs') throw Object.assign(new Error('扩展界面模式已启用，请先 extension-ui disconnect 再操作网页。'), { code: 'NATIVE_EXTENSION_UI_ACTIVE' });
   if (method === 'preparePointer') {
     const tab = await chrome.tabs.get(s.currentTab); check(); requireOwner(p.sessionId);
-    if (p.foreground === true && !tab.active) { await chrome.tabs.update(s.currentTab, { active: true }); check(); requireOwner(p.sessionId); }
+    if (p.foreground === true && !tab.active) {
+      await withFocusLock(async () => {
+        check(); requireOwner(p.sessionId);
+        await chrome.tabs.update(s.currentTab, { active: true });
+      });
+      check(); requireOwner(p.sessionId);
+    }
     await attach(check, false, s); check(); requireOwner(p.sessionId);
     return {};
   }
@@ -1293,9 +1539,10 @@ async function disconnect(forget = false) {
   await syncTaskGroups();
   const old = socket; socket = undefined; authenticated = false; reconnectAttempt = 0; clearInterval(heartbeat); old?.close();
   if (forget) {
-    config = undefined; sessionId = undefined; currentTab = undefined;
+    config = undefined; sessionId = undefined; currentTab = undefined; isolatedWindowId = undefined;
     peerSessions.clear(); allowedTabs.clear(); borrowedUserTabs.clear(); pendingDialogs.clear();
-    taskTabs.clear(); taskGroups.clear(); createdTabs.clear();
+    taskTabs.clear(); taskGroups.clear(); createdTabs.clear(); isolatedWindows.clear();
+    inFlightCaptures.clear(); captureCooldownUntil.clear();
     await chrome.storage.local.remove('connection');
     await chrome.storage.session.remove(['selection', 'taskTabs', 'taskGroups']);
   }
@@ -1613,6 +1860,7 @@ chrome.tabs.onCreated.addListener(tab => {
 chrome.tabs.onRemoved.addListener(id => {
   for (const record of taskGroups.values()) record.enrolled = record.enrolled.filter(tabId => tabId !== id);
   createdTabs.delete(id); borrowedUserTabs.delete(id); pendingDialogs.delete(id);
+  inFlightCaptures.delete(id); captureCooldownUntil.delete(id);
   logoTabs.delete(id); appliedLogos.delete(id);
   allowedTabs.delete(id);
   for (const saved of taskTabs.values()) { saved.tabs = saved.tabs.filter(other => other !== id); if (saved.tabId === id) saved.tabId = undefined; }

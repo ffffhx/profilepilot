@@ -1,13 +1,13 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { Body, RequestRecord, limits, invalid, integer, string, bytes, short, headerMap, preview, requestPredicate, requestSummary, harEntry, opaqueId } from './records';
+import { Body, RequestRecord, limits, invalid, integer, string, bytes, short, headerMap, preview, requestPredicate, requestSummary, harEntry, opaqueId, globToRegExp } from './records';
 
 export interface DebugEvent { method: string; params?: any; sessionId?: string }
 export interface DebugTransport {
   send(method: string, params: Record<string, unknown>, sessionId?: string): Promise<any>;
   check(): void;
 }
-type Route = { id: string; url: string; match: RegExp; types: string[]; action: 'abort' | 'fulfill'; status: number; body: string; headers: Array<{name:string;value:string}> };
+type Route = { id: string; url: string; match: RegExp; types: string[]; action: 'abort' | 'fulfill' | 'delay'; delayMs: number; status: number; body: string; headers: Array<{name:string;value:string}> };
 type LogRecord = { id: string; sequence: number; type: string; text: string; at: string; target: string; session: string; args?: any[]; stack?: any; url?: string; line?: number; column?: number };
 /** One owned task's debug data. No global browser history, page injections or model calls. */
 export class BrowserDebugSession {
@@ -31,6 +31,7 @@ export class BrowserDebugSession {
   private bodyBytes = 0;
   private routes: Route[] = [];
   private issues: string[] = [];
+  private captureBodies = false;
   private har?: { active: boolean; content: 'text'|'all'|'none'; entries: RequestRecord[]; omitted: number; reasons: string[]; startedAt:string };
   private trace?: { active: boolean; complete: boolean; events: any[]; bytes: number; dropped: number; reason?: string; done?: () => void };
   constructor(private transport: DebugTransport, private outputDir: string) {}
@@ -59,7 +60,8 @@ export class BrowserDebugSession {
     check(); if(this.routes.length)await this.applyRoutes(session);
     } finally { if(waiting){check();await this.send('Runtime.runIfWaitingForDebugger',{},session);} }
   }
-  async start(domains?: unknown):Promise<any> {
+  async start(domains?: unknown, options: { captureBodies?: boolean } = {}):Promise<any> {
+    if(options.captureBodies !== undefined) this.captureBodies = Boolean(options.captureBodies);
     if(domains!==undefined){
       if(!Array.isArray(domains)||!domains.length||domains.some(d=>!['Network','Runtime','Log','Performance'].includes(d)))invalid('debug domains: Network, Runtime, Log, Performance');
       this.domains=[...new Set([...(this.active?this.domains:[]),...domains])] as string[];
@@ -76,9 +78,47 @@ export class BrowserDebugSession {
     return this.status();
   }
   status() { return {active:this.active,target:this.target,domains:this.domains,targets:this.targets.size,requests:this.records.length,
-    dropped:this.dropped,logDropped:this.logDropped,bodyBytes:this.bodyBytes,limits,issues:[...this.issues],
+    dropped:this.dropped,logDropped:this.logDropped,bodyBytes:this.bodyBytes,captureBodies:this.captureBodies,limits,issues:[...this.issues],
+    routes:this.routes.length,
     recording:this.har?{active:this.har.active,entries:this.har.entries.length,omitted:this.har.omitted,reasons:[...this.har.reasons]}:undefined,
     tracing:this.trace?{active:this.trace.active,events:this.trace.events.length,dropped:this.trace.dropped,complete:this.trace.complete,reason:this.trace.reason}:undefined}; }
+  summary(options: { sinceCursor?: number } = {}) {
+    const since = options.sinceCursor ?? 0;
+    const logs = this.logs.filter(r => r.sequence > since);
+    const errors = this.exceptions.filter(r => r.sequence > since);
+    const requests = this.records.filter(r => r.sequence > since);
+    const consoleErrors = logs.filter(r => r.type.toLowerCase() === 'error');
+    const consoleWarnings = logs.filter(r => r.type.toLowerCase() === 'warning' || r.type.toLowerCase() === 'warn');
+    const failedRequests = requests.filter(r => r.state === 'failed' || (r.status !== undefined && r.status >= 400));
+    const statusCounts: Record<string, number> = {};
+    for (const r of requests) {
+      if (r.status !== undefined) {
+        const bucket = `${Math.floor(r.status / 100)}xx`;
+        statusCounts[bucket] = (statusCounts[bucket] || 0) + 1;
+      }
+    }
+    return {
+      tracking: this.active,
+      cursor: this.sequence,
+      console: {
+        total: logs.length,
+        errors: consoleErrors.length,
+        warnings: consoleWarnings.length,
+        recentErrors: consoleErrors.slice(-10).map(r => ({ text: r.text, url: r.url, line: r.line, at: r.at }))
+      },
+      pageErrors: {
+        total: errors.length,
+        items: errors.slice(-10).map(r => ({ text: r.text, url: r.url, line: r.line, column: r.column, at: r.at }))
+      },
+      network: {
+        total: requests.length,
+        failed: failedRequests.length,
+        statusCounts,
+        failedRequests: failedRequests.slice(-20).map(r => requestSummary(r, { includeHeaders: true }))
+      }
+    };
+  }
+  currentSequence(): number { return this.sequence; }
   suspend(reason:string):void {
     const wasActive=this.active;
     const previousTargets=[...this.targets];
@@ -172,10 +212,14 @@ export class BrowserDebugSession {
       else if(method==='Network.loadingFailed'){record.state='failed';record.failure=short(p.errorText||p.blockedReason||'network-failure');record.durationMs=Math.max(0,((p.timestamp||record.timestamp)-record.timestamp)*1000);record.body={status:'unavailable',reason:record.failure};this.current.delete(key);}
       else if(method==='Network.loadingFinished'){
         record.state='complete';record.finishedAt=p.timestamp;record.durationMs=Math.max(0,(p.timestamp-record.timestamp)*1000);record.size=p.encodedDataLength;
-        if(this.har?.active&&this.har.entries.includes(record)&&this.har.content!=='none'){
-          if(this.har.content==='all'||/json|text|javascript|xml|svg|form-urlencoded/i.test(record.mimeType||'')){
+        const shouldCaptureForHar = this.har?.active && this.har.entries.includes(record) && this.har.content !== 'none';
+        const isTextLike = /json|text|javascript|xml|svg|form-urlencoded/i.test(record.mimeType||'');
+        if(shouldCaptureForHar){
+          if(this.har!.content==='all'||isTextLike){
             const generation=this.generation;const saved=record;this.background(()=>this.captureBody(saved,generation));
           }else record.body={status:'omitted',reason:'non-text-content'};
+        }else if(this.captureBodies && isTextLike && ['fetch','xhr'].includes(record.type.toLowerCase())){
+          const generation=this.generation;const saved=record;this.background(()=>this.captureBody(saved,generation));
         }
         this.current.delete(key);
       }
@@ -233,9 +277,13 @@ export class BrowserDebugSession {
   async command(method:string,p:Record<string,any>={}):Promise<any>{
     this.transport.check();
     if(p.clear!==undefined&&typeof p.clear!=='boolean')invalid('clear must be boolean');
-    const required=method==='network'?['Network']:['console','errors'].includes(method)?['Runtime','Log']:[];
+    const normalizedMethod = method === 'route' ? 'network' : method;
+    if (method === 'route') {
+      p = { ...p, action: p.action === 'clear' ? 'unroute' : p.action === 'list' ? 'routes' : (p.action || 'route') };
+    }
+    const required=normalizedMethod==='network'?['Network']:['console','errors'].includes(normalizedMethod)?['Runtime','Log']:[];
     if(required.some(domain=>!this.domains.includes(domain)))await this.start([...this.domains,...required]);
-    if(method==='debug'){
+    if(normalizedMethod==='debug'){
       if(p.action==='status')return this.status();
       if(p.action==='stop'){
         if(this.trace?.active)invalid('Stop trace/profiler before debug stop');
@@ -244,40 +292,63 @@ export class BrowserDebugSession {
         this.suspend('debug-stopped');return this.status();
       }
       if(p.action!==undefined&&p.action!=='start')invalid('debug supports start, stop, status');
-      return this.start(p.domains);
+      return this.start(p.domains, { captureBodies: p.captureBodies === true ? true : undefined });
     }
-    if(method==='console'||method==='errors'){
+    if(normalizedMethod==='console'||normalizedMethod==='errors'){
       if(!this.active)await this.start();
-      const list=method==='console'?this.logs:this.exceptions;
+      const list=normalizedMethod==='console'?this.logs:this.exceptions;
       if(p.clear){if(typeof p.clear!=='boolean')invalid('clear must be boolean');list.length=0;return{cleared:true};}
       const filter=p.filter===undefined?'':string(p.filter,'filter'),level=p.level===undefined?'':string(p.level,'level',64).toLowerCase();
       const page=this.page(list.filter(r=>(!filter||r.text.includes(filter))&&(!level||r.type.toLowerCase()===level)),p);
-      return{[method==='console'?'messages':'errors']:page.items.map(r=>({...r,args:p.details?r.args:undefined})),cursor:page.cursor,hasMore:page.hasMore,dropped:this.logDropped};
+      return{[normalizedMethod==='console'?'messages':'errors']:page.items.map(r=>({...r,args:p.details?r.args:undefined})),cursor:page.cursor,hasMore:page.hasMore,dropped:this.logDropped};
     }
-    if(method==='trace'||method==='profiler')return this.traceCommand(p);
-    if(method!=='network')invalid('Unsupported debug command');
-    const action=p.action||'requests';
+    if(normalizedMethod==='trace'||normalizedMethod==='profiler')return this.traceCommand(p);
+    if(normalizedMethod!=='network')invalid('Unsupported debug command');
+    const action=p.action==='clear-routes' ? 'unroute' : (p.action||'requests');
     if(action==='har')return this.harCommand(p);
-    if(action==='routes')return{routes:this.routes.map(({match,...r})=>({...r,body:undefined}))};
+    if(action==='routes'||action==='list')return{routes:this.routes.map(({match,...r})=>({...r,body:undefined}))};
     if(action==='route'||action==='unroute'){
       if(!this.active)await this.start();
       const previous=[...this.routes];
       if(action==='route'){
-        const url=string(p.url,'url');if(!url)invalid('route URL is required');
-        if(p.abort!==true&&typeof p.body!=='string')invalid('route needs abort:true or body:string');
-        if(p.abort===true&&p.body!==undefined)invalid('abort and body cannot be combined');
-        const body=p.body===undefined?'':string(p.body,'body',limits.bodyBytes),status=integer(p.status,200,599,'status');if(status<200)invalid('mock status must be 200..599');
-        const escaped=url.replace(/[.+^${}()|[\]\\]/g,'\\$&').replace(/\*/g,'.*').replace(/\?/g,'.');
+        const rawUrl = p.url ?? p.match;
+        const url=string(rawUrl,'url');if(!url)invalid('route URL/--match is required');
+        const delayMs = p.delayMs !== undefined || p.delay !== undefined ? integer(p.delayMs ?? p.delay, 0, 120000, 'delay') : 0;
+        const hasBody = p.body !== undefined;
+        const hasStatus = p.status !== undefined;
+        if(p.abort!==true && !hasBody && !hasStatus && delayMs <= 0)invalid('route needs --abort, --body, --status, or --delay');
+        if(p.abort===true && (hasBody || hasStatus))invalid('abort cannot be combined with body or status');
+        const body=p.body===undefined?'':typeof p.body==='string'?string(p.body,'body',limits.bodyBytes):string(JSON.stringify(p.body),'body',limits.bodyBytes);
+        const status=hasStatus ? integer(p.status,200,599,'status') : 200;
+        if(status<200)invalid('mock status must be 200..599');
+        const routeAction: Route['action'] = p.abort === true ? 'abort' : (hasBody || hasStatus) ? 'fulfill' : 'delay';
+        let parsedHeaders: Record<string, string> = {'Content-Type': p.contentType || 'application/json'};
+        if (p.headers !== undefined) {
+          if (typeof p.headers === 'string') {
+            try { const h = JSON.parse(p.headers); if (!h || typeof h !== 'object' || Array.isArray(h)) throw 0; parsedHeaders = { ...parsedHeaders, ...headerMap(h) }; }
+            catch { invalid('headers must be a JSON object'); }
+          } else if (p.headers && typeof p.headers === 'object' && !Array.isArray(p.headers)) {
+            parsedHeaders = { ...parsedHeaders, ...headerMap(p.headers) };
+          } else {
+            invalid('headers must be a JSON object');
+          }
+        }
         if(this.routes.length>=50)invalid('Too many routes');
-        this.routes.push({id:opaqueId('route'),url,match:new RegExp(`^${escaped}$`),types:p.type?string(p.type,'type',256).toLowerCase().split(',').map(v=>v.trim()):[],
-          action:p.abort?'abort':'fulfill',status,body,headers:Object.entries(headerMap(p.headers||{'Content-Type':p.contentType||'application/json'})).map(([name,value])=>({name,value}))});
-      }else{if(p.id!==undefined)string(p.id,'id');if(p.url!==undefined)string(p.url,'url');this.routes=this.routes.filter(r=>p.id?r.id!==p.id:p.url?r.url!==p.url:false);}
+        this.routes.push({id:opaqueId('route'),url,match:globToRegExp(url),types:p.type?string(p.type,'type',256).toLowerCase().split(',').map(v=>v.trim()):[],
+          action:routeAction,delayMs,status,body,headers:Object.entries(headerMap(parsedHeaders)).map(([name,value])=>({name,value}))});
+      }else{
+        const targetUrl = p.url ?? p.match;
+        if(p.id!==undefined)string(p.id,'id');
+        if(targetUrl!==undefined)string(targetUrl,'url');
+        this.routes=this.routes.filter(r=>p.id?r.id!==p.id:targetUrl?r.url!==targetUrl:false);
+      }
       try{for(const session of this.targets)await this.applyRoutes(session);}
       catch(error){this.routes=previous;for(const session of this.targets)try{await this.applyRoutes(session);}catch(rollback){this.issue(rollback);}throw error;}
       return{routes:this.routes.map(({match,body,...r})=>r)};
     }
     if(!['requests','request','clear'].includes(action))invalid('network supports requests, request, clear, route, unroute, routes, har');
-    if(!this.active)await this.start();
+    if(!this.active)await this.start(undefined, { captureBodies: p.captureBodies === true ? true : undefined });
+    else if(p.captureBodies === true) this.captureBodies = true;
     if(action==='clear'||p.clear===true){this.records=[];for(const [key,r] of this.current)if(!(this.har?.active&&this.har.entries.includes(r)))this.current.delete(key);this.recountBodies();this.dropped=0;return{cleared:true,harPreserved:Boolean(this.har?.active)};}
     if(action==='request'){
       const id=string(p.id,'id'),record=this.records.find(r=>r.id===id);if(!record)invalid('Unknown request ID; use the id returned by network requests');
@@ -288,7 +359,17 @@ export class BrowserDebugSession {
         offset,totalCharacters:value.length,hasMore:!record.body.base64Encoded&&offset+length<value.length}};
     }
     const result=this.page(this.records.filter(requestPredicate(p)),p);
-    return{requests:result.items.map(requestSummary),cursor:result.cursor,hasMore:result.hasMore,dropped:this.dropped,tracking:this.active};
+    const includeBody = p.includeBody === true || p.full === true;
+    const includeHeaders = p.includeHeaders === true || p.headers === true || includeBody;
+    const textLimit = integer(p.textLimit, 16000, 100000, 'textLimit');
+    if (includeBody) {
+      for (const item of result.items) {
+        if (item.state === 'complete' && item.body.status === 'not-captured') {
+          await this.captureBody(item);
+        }
+      }
+    }
+    return{requests:result.items.map(r => requestSummary(r, { includeHeaders, includeBody, textLimit })),cursor:result.cursor,hasMore:result.hasMore,dropped:this.dropped,tracking:this.active};
   }
   private async applyRoutes(session:string):Promise<void>{
     if(this.routes.length)await this.send('Fetch.enable',{patterns:this.routes.map(r=>({urlPattern:r.url,requestStage:'Request'}))},session);
@@ -301,7 +382,15 @@ export class BrowserDebugSession {
     }
     const route=[...this.routes].reverse().find(r=>r.match.test(p.request?.url||'')&&(!r.types.length||r.types.includes(String(p.resourceType).toLowerCase())));
     if(!route){await this.send('Fetch.continueRequest',{requestId:p.requestId},session);return;}
-    if(route.action==='abort')await this.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'},session);
+    if(route.delayMs > 0){
+      await new Promise<void>(resolve => { const t = setTimeout(resolve, route.delayMs); t.unref?.(); });
+      if(!this.active||generation!==this.generation){
+        if(p?.requestId){try{this.transport.check();await this.send('Fetch.continueRequest',{requestId:p.requestId},session);}catch{}}
+        return;
+      }
+    }
+    if(route.action==='delay')await this.send('Fetch.continueRequest',{requestId:p.requestId},session);
+    else if(route.action==='abort')await this.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'},session);
     else await this.send('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:route.status,responseHeaders:route.headers,body:Buffer.from(route.body).toString('base64')},session);
   }
   private async harCommand(p:any):Promise<any>{

@@ -60,6 +60,14 @@ export function controlRecovery(code: string, context: Partial<Pick<ControlRecov
     stage: "installation", actionOutcome: "not-executed", requiresUser: false, nextStep: "repair-installation",
     instruction: "检查实际运行的 CLI、服务、扩展或原生驱动版本，按 doctor 的缺项修复，再验证目标连接。"
   };
+  else if (code === "NATIVE_ASSERTION_FAILED") result = {
+    stage: "observation", actionOutcome: "completed", requiresUser: false, nextStep: "inspect-result",
+    instruction: "页面断言未通过；请查看 failures 中的具体断言原因与实际值。"
+  };
+  else if (code === "NATIVE_FOCUS_LOCK_TIMEOUT") result = {
+    stage: "ownership", actionOutcome: "not-executed", requiresUser: false, nextStep: "wait-for-owner",
+    instruction: "等待同 Profile 焦点互斥锁超时；另一并发会话正在执行短暂切焦操作，请稍后重试或改用 claim --new-window 隔离窗口。"
+  };
   else if (/RENDER_UNAVAILABLE/.test(code)) result = {
     stage: "observation", actionOutcome: "unknown", requiresUser: false, nextStep: "reobserve",
     instruction: "检查 observation 中 DOM、截图和坐标各自的可用性；可继续读取文字，不使用旧截图，也不重放先前输入。"

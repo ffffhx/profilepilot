@@ -117,7 +117,7 @@ export class NativeBrowser implements BrowserAdapter {
     return { ...capture.result, capturedAt: capture.capturedAt, stable: capture.stable,
       coordinateObservation: false };
   }
-  async observe(task: BrowserTask, screenshot = false, retainScreenshot = true): Promise<BrowserObservation> {
+  async observe(task: BrowserTask, screenshot = false, retainScreenshot = true, options: { allowActivate?: boolean } = {}): Promise<BrowserObservation> {
     let observation = await this.fast.reobserve(task);
     const availability = (): NonNullable<BrowserObservation["availability"]> => ({
       dom: { status: "available", observedAt: observation.at || new Date().toISOString() },
@@ -136,7 +136,7 @@ export class NativeBrowser implements BrowserAdapter {
     if (screenshot) {
       let result, visual, capturedAt, stable, captureState;
       try {
-        ({ result, visual, capturedAt, stable, captureState } = await this.fast.captureScreenshot(task, {}, true));
+        ({ result, visual, capturedAt, stable, captureState } = await this.fast.captureScreenshot(task, options.allowActivate ? { allowActivate: true } : {}, true));
         // Capturing can wake a hidden renderer and replace its virtualized DOM.
         // Bind refs/version to that final page, never to the pre-capture list.
         observation = await this.fast.reobserve(task);

@@ -15,7 +15,12 @@ import { NativeExtensionUi } from './extension-ui';
 import { NativeBrowserCdpRouter, isPrivilegedBrowserUrl, parseAllowedBrowserUrl, type BrowserCdpRouterOptions } from './browser-cdp';
 import { listSiteAdapters } from '../site-adapters/catalog';
 import { BrowserDebugSession, type DebugEvent } from '../browser-debug/session';
+import { globToRegExp } from '../browser-debug/records';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
+import { writeScreenshotOutput } from '../screenshot-output';
+import { runBrowserAssertions } from './assert';
+import { normalizeBatchPlan, type BatchStep } from './batch';
+import { BrowserTabRecorder, type RecordFormat } from './recorder';
 
 interface Session {
   debug?: BrowserDebugSession;
@@ -23,6 +28,8 @@ interface Session {
   debugEpoch?: number;
   debugFrames?: Map<string,DebugEvent>;
   frameTab?: number;
+  recorder?: BrowserTabRecorder;
+  recorderTab?: number;
   task: BrowserTask;
   queue: Promise<unknown>;
   epoch: number;
@@ -40,6 +47,11 @@ interface Session {
   pendingRequests: number;
   lastMethod?: string;
   lastRequestId?: string;
+}
+interface FocusLockState {
+  chain: Promise<unknown>;
+  holderSessionId?: string;
+  queueLength: number;
 }
 interface Receipt { signature: string; result: Promise<unknown>; settled: boolean; settledAt?: number; }
 export const ACTION_RECEIPT_LIMIT = 10000;
@@ -105,6 +117,9 @@ export class NativeControlService {
   private readonly now: () => number;
   private readonly activeSessionStorage = new AsyncLocalStorage<string>();
   private readonly expiring = new Set<Promise<void>>();
+  private readonly pendingExtensionReleases = new Map<string, Set<string>>();
+  private readonly focusLocks = new Map<string, FocusLockState>();
+  private readonly reaperInterval?: NodeJS.Timeout;
   private readonly events: Array<NativeEvent & { cursor: number; at: string }> = [];
   private cursor = 0;
   private eventBytes = 0;
@@ -180,6 +195,9 @@ export class NativeControlService {
       while (this.events.length > 1000 || this.eventBytes > 8 * 1024 * 1024) { this.events.shift(); this.eventBytes -= this.eventSizes.shift()!; }
       if (event.type === "disconnected" || event.type === "state") {
         for (const session of this.sessions.values()) if (session.task.profileId === event.profileId) this.updateControlState(session, event.type === "state" ? event.state : undefined);
+        if (event.type === "state" && event.state?.connected) {
+          void this.flushPendingExtensionReleases(event.profileId);
+        }
       }
       if (event.type === 'cdp' && event.method && event.sessionId) {
         const session = this.sessions.get(event.sessionId);
@@ -194,16 +212,81 @@ export class NativeControlService {
             for(const id of removed)session.debugFrames?.delete(id);
           }
           if(event.tabId === session.debugTab)session.debug?.event(frameEvent);
+          if(event.method === 'Page.screencastFrame' && event.tabId === session.recorderTab) {
+            session.recorder?.onCdpEvent(event.method, event.params);
+          }
         }
       }
     });
+    this.reaperInterval = setInterval(() => {
+      if (this.hasExpiredSessions()) void this.reapExpiredSessions();
+    }, 30_000);
+    this.reaperInterval.unref?.();
   }
   close(): void {
+    if (this.reaperInterval) clearInterval(this.reaperInterval);
     for (const session of this.sessions.values()) {
       this.clearSessionTtl(session);
       session.debug?.suspend('service-closed');
+      session.recorder?.suspend('service-closed');
     }
     this.unsubscribe(); this.extensionUi.close(); this.browserCdp.close(); this.browser.dispose?.();
+  }
+  private async flushPendingExtensionReleases(profileId: string): Promise<void> {
+    const queued = this.pendingExtensionReleases.get(profileId);
+    if (!queued?.size) return;
+    const sessionIds = [...queued];
+    for (const sid of sessionIds) {
+      if (this.sessions.has(sid)) {
+        queued.delete(sid);
+        continue;
+      }
+      try {
+        await this.bridge.request(profileId, "control", {
+          sessionId: sid,
+          action: "release",
+          closeCreatedTabs: true,
+          ungroup: true
+        }, 10_000);
+        queued.delete(sid);
+      } catch {
+        // Keep queued for next reconnect if transport drops again.
+      }
+    }
+    if (!queued.size) this.pendingExtensionReleases.delete(profileId);
+  }
+  private async withFocusLock<T>(profileId: string, sessionId: string, fn: () => Promise<T>, timeoutMs = 15_000): Promise<T> {
+    let lock = this.focusLocks.get(profileId);
+    if (!lock) {
+      lock = { chain: Promise.resolve(), queueLength: 0 };
+      this.focusLocks.set(profileId, lock);
+    }
+    lock.queueLength++;
+    const previous = lock.chain;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    lock.chain = previous.catch(() => {}).then(() => gate);
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          previous.catch(() => {}),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new NativeControlError("NATIVE_FOCUS_LOCK_TIMEOUT", "等待同 Profile 焦点互斥锁超时；另一并发会话正在执行短暂切焦操作，请稍后重试或改用 claim --new-window 隔离窗口。")), timeoutMs);
+            timer.unref?.();
+          })
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      lock.holderSessionId = sessionId;
+      return await fn();
+    } finally {
+      if (lock.holderSessionId === sessionId) lock.holderSessionId = undefined;
+      lock.queueLength = Math.max(0, lock.queueLength - 1);
+      release();
+      if (lock.queueLength === 0 && !lock.holderSessionId) this.focusLocks.delete(profileId);
+    }
   }
   private clearSessionTtl(session: Session): void {
     if (session.ttlTimer) {
@@ -239,6 +322,7 @@ export class NativeControlService {
     session.task.observation = undefined;
     this.clearSessionTtl(session);
     session.debug?.suspend('ttl-expired');
+    session.recorder?.suspend('ttl-expired');
     this.extensionUi.cancel(sessionId);
     void this.browserCdp.detach(sessionId);
     const cleanup = (async () => {
@@ -249,10 +333,23 @@ export class NativeControlService {
               closeCreatedTabs: true,
               ungroup: true
             });
+          } else {
+            let queued = this.pendingExtensionReleases.get(session.task.profileId);
+            if (!queued) {
+              queued = new Set();
+              this.pendingExtensionReleases.set(session.task.profileId, queued);
+            }
+            queued.add(sessionId);
           }
         });
       } catch {
-        // Best-effort extension release & orphan tab/group cleanup on TTL expiry; still reap local lock.
+        // Queue extension release for reconnect if live release failed; still reap local lock.
+        let queued = this.pendingExtensionReleases.get(session.task.profileId);
+        if (!queued) {
+          queued = new Set();
+          this.pendingExtensionReleases.set(session.task.profileId, queued);
+        }
+        queued.add(sessionId);
       } finally {
         if (this.sessions.get(sessionId) === session) this.sessions.delete(sessionId);
       }
@@ -270,23 +367,28 @@ export class NativeControlService {
     if (this.expiring.size > 0) return true;
     const now = this.now();
     for (const session of this.sessions.values()) {
-      if (!session.ending && session.ttlMs !== undefined && session.pendingRequests === 0 && now - session.lastActivityMs >= session.ttlMs) {
+      if (session.ending || session.ttlMs === undefined) continue;
+      const idleMs = now - session.lastActivityMs;
+      if ((session.pendingRequests === 0 && idleMs >= session.ttlMs) || idleMs >= session.ttlMs + 60_000) {
         return true;
       }
     }
     return false;
   }
-  private async reapExpiredSessions(): Promise<void> {
+  private async reapExpiredSessions(): Promise<string[]> {
     const now = this.now();
     const expired: Array<[string, Session]> = [];
     for (const [id, session] of this.sessions) {
-      if (!session.ending && session.ttlMs !== undefined && session.pendingRequests === 0 && now - session.lastActivityMs >= session.ttlMs) {
+      if (session.ending || session.ttlMs === undefined) continue;
+      const idleMs = now - session.lastActivityMs;
+      if ((session.pendingRequests === 0 && idleMs >= session.ttlMs) || idleMs >= session.ttlMs + 60_000) {
         expired.push([id, session]);
       }
     }
     const pending = [...this.expiring];
-    if (!expired.length && !pending.length) return;
+    if (!expired.length && !pending.length) return [];
     await Promise.all([...pending, ...expired.map(([id, session]) => this.expireSession(id, session))]);
+    return expired.map(([id]) => id);
   }
   hasSessions(): boolean { return this.sessions.size > 0; }
   ownsSession(profileId: string, sessionId: string): boolean { return this.sessions.get(sessionId)?.task.profileId === profileId; }
@@ -356,6 +458,9 @@ export class NativeControlService {
         (previous.generation !== undefined && previous.generation !== next.generation)) session.epoch++;
     session.control = next;
     if (session.debug && (session.debugEpoch !== session.epoch || session.debugTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {session.debug.suspend('control-or-tab-changed');session.debugFrames?.clear();}
+    if (session.recorder?.isActive() && (session.recorderTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {
+      session.recorder.suspend('control-or-tab-changed');
+    }
     if(!next.connected||!next.owned||!next.agent||next.paused)session.debugFrames?.clear();
     if (previous.generation !== undefined && previous.generation !== next.generation) {
       this.extensionUi.cancel(session.task.sessionId);
@@ -370,6 +475,8 @@ export class NativeControlService {
     if (!command || typeof command !== "object" || !isNativeControlMethod(command.method)) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "需要有效的浏览器操作 method。"));
     if (command.params !== undefined && (!command.params || typeof command.params !== "object" || Array.isArray(command.params))) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "params 必须是 JSON 对象。"));
     if (command.method === "claim" && command.params?.newTab !== undefined && typeof command.params.newTab !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 newTab 必须是 JSON 布尔值。"));
+    if (command.method === "claim" && command.params?.newWindow !== undefined && typeof command.params.newWindow !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 newWindow 必须是 JSON 布尔值。"));
+    if (command.method === "claim" && command.params?.newWindow === true && command.params?.tabId !== undefined) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 不能同时指定 --new-window 和 --tab。"));
     if (command.method === "claim" && command.params?.activeTab !== undefined && typeof command.params.activeTab !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 activeTab 必须是 JSON 布尔值。"));
     if (command.method === "claim" && command.params?.useCurrentTab !== undefined && typeof command.params.useCurrentTab !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 useCurrentTab 必须是 JSON 布尔值。"));
     if (typeof command.requestId !== "string" || !/^[\w.-]{1,128}$/.test(command.requestId)) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "需要唯一 requestId。"));
@@ -421,7 +528,7 @@ export class NativeControlService {
     catch (error) {
       const failure = nativeControlError(error);
       failureCode = failure.code;
-      const readOnly = ["status", "observe", "read", "screenshot", "tabs", "history", "events"].includes(command.method);
+      const readOnly = ["status", "observe", "read", "screenshot", "tabs", "history", "events", "assert"].includes(command.method);
       const result = new NativeControlError(failure.code, failure.message,
         readOnly ? controlRecovery(failure.code, { stage: failure.recovery.stage, actionOutcome: "not-applicable" }) : failure.recovery);
       result.requestId = command.requestId; result.sessionId = command.sessionId;
@@ -474,7 +581,20 @@ export class NativeControlService {
     const { method, params = {} } = command;
     if (method === "sites") return listSiteAdapters(params.site);
     if (this.hasExpiredSessions()) await this.reapExpiredSessions();
-    if (method === "status") return { protocolVersion: 1, profiles: this.bridge.states(), sessions: [...this.sessions].map(([id, s]) => this.sessionSnapshot(id, s)), cursor: this.cursor };
+    if (method === "status") {
+      const focusLocks = Object.fromEntries(
+        [...this.focusLocks.entries()]
+          .filter(([, l]) => l.holderSessionId || l.queueLength > 0)
+          .map(([pid, l]) => [pid, { holderSessionId: l.holderSessionId, queueLength: l.queueLength }])
+      );
+      return {
+        protocolVersion: 1,
+        profiles: this.bridge.states(),
+        sessions: [...this.sessions].map(([id, s]) => this.sessionSnapshot(id, s)),
+        ...(Object.keys(focusLocks).length ? { focusLocks } : {}),
+        cursor: this.cursor
+      };
+    }
     if (method === "tabs") {
       // Read-only tab listing is always lock-free and never blocked by another session.
       const existing = command.sessionId ? this.sessions.get(command.sessionId) : undefined;
@@ -494,10 +614,13 @@ export class NativeControlService {
       const profileId = command.profileId
         ? this.profile(command.profileId)
         : existing ? this.profile(existing.task.profileId) : this.profile(undefined);
-      return this.bridge.request(profileId, "tabs.cleanup", {
+      const reapedSessions = await this.reapExpiredSessions();
+      await this.flushPendingExtensionReleases(profileId);
+      const cleaned = await this.bridge.request(profileId, "tabs.cleanup", {
         ...(params.closeCreatedTabs === true ? { closeCreatedTabs: true } : {}),
         ...(params.ungroup !== undefined ? { ungroup: params.ungroup } : {})
       });
+      return reapedSessions.length ? { ...cleaned, reapedSessions } : cleaned;
     }
     if (method === "claim") {
       const profileId = this.profile(command.profileId), sessionId = command.sessionId || `direct-${randomUUID()}`;
@@ -511,6 +634,14 @@ export class NativeControlService {
       if (previous) throw new Error("此直接会话已经存在，请继续使用或显式结束。");
       for (const key of ["controller", "task", "source"]) if (params[key] !== undefined && (typeof params[key] !== "string" || params[key].length > 256)) {
         throw new NativeControlError("NATIVE_INVALID_REQUEST", `claim 的 ${key} 必须是不超过 256 字的字符串。`);
+      }
+      for (const dim of ["windowWidth", "windowHeight"] as const) {
+        if (params[dim] !== undefined) {
+          const n = Number(params[dim]);
+          if (!Number.isSafeInteger(n) || n < 240 || n > 4096) {
+            throw new NativeControlError("NATIVE_INVALID_REQUEST", `claim 的 ${dim} 必须是 240 到 4096 之间的整数。`);
+          }
+        }
       }
       const ttlMs = resolveServiceTtlMs(params) ?? this.defaultClaimTtlMs;
       const supportsMultiSession = Boolean(profileState.capabilities?.includes("multiSession") || Array.isArray(profileState.sessions));
@@ -564,6 +695,9 @@ export class NativeControlService {
           taskTitle: task.title,
           ...(params.tabId !== undefined ? { tabId: params.tabId } : {}),
           ...(params.newTab !== undefined ? { newTab: params.newTab } : {}),
+          ...(params.newWindow === true ? { newWindow: true } : {}),
+          ...(params.windowWidth !== undefined ? { windowWidth: Number(params.windowWidth) } : {}),
+          ...(params.windowHeight !== undefined ? { windowHeight: Number(params.windowHeight) } : {}),
           ...(params.activeTab !== undefined ? { activeTab: params.activeTab } : {}),
           ...(params.useCurrentTab !== undefined ? { useCurrentTab: params.useCurrentTab } : {})
         });
@@ -614,7 +748,7 @@ export class NativeControlService {
         // Invalidate queued resume/actions before awaiting the extension. Keep
         // the reservation until termination succeeds, and allow explicit retry
         // after failure without ever reopening this generation for new work.
-        session.ending = true; session.epoch++; task.observation = undefined; this.clearSessionTtl(session); session.debug?.suspend('session-ended');
+        session.ending = true; session.epoch++; task.observation = undefined; this.clearSessionTtl(session); session.debug?.suspend('session-ended'); session.recorder?.suspend('session-ended');
         this.extensionUi.cancel(task.sessionId);
         void this.browserCdp.detach(task.sessionId);
         const result = this.activeSessionStorage.run(task.sessionId, async () => {
@@ -633,7 +767,7 @@ export class NativeControlService {
         try { return await result; }
         finally { if (session.termination === result) session.termination = undefined; }
       }
-      if (params.action === "handoff") { session.epoch++; session.control.agent = false; session.debug?.suspend('user-control'); this.extensionUi.cancel(task.sessionId); void this.browserCdp.detach(task.sessionId); }
+      if (params.action === "handoff") { session.epoch++; session.control.agent = false; session.debug?.suspend('user-control'); session.recorder?.suspend('user-control'); this.extensionUi.cancel(task.sessionId); void this.browserCdp.detach(task.sessionId); }
     }
     // Bind permission before joining the service queue. The extension also
     // checks this original token, including if its newer state arrives late.
@@ -679,7 +813,13 @@ export class NativeControlService {
         return { events, cursor: events.at(-1)?.cursor ?? this.cursor, hasMore: selected.length > events.length, dropped: since < (this.events[0]?.cursor || this.cursor + 1) - 1 };
       }
       if (method === "observe" || method === "read") {
-        const observation = method === "read" ? await this.browser.readPage(task, params) : await this.browser.observe(task, params.screenshot === true, false);
+        const allowActivate = params.allowActivate === true && method === "observe" && params.screenshot === true;
+        const runObserve = () => method === "read"
+          ? this.browser.readPage(task, params)
+          : this.browser.observe(task, params.screenshot === true, false, { allowActivate });
+        const observation = allowActivate
+          ? await this.withFocusLock(task.profileId, task.sessionId, runObserve)
+          : await runObserve();
         task.observation = observation;
         return publicNativeObservation(observation);
       }
@@ -722,7 +862,18 @@ export class NativeControlService {
         return finishAction(dialogResult);
       }
       if (method === "action" || method === "pointer") {
-        if (!task.observation || params.version !== task.observation.version) throw new NativeControlError("NATIVE_OBSERVATION_STALE", "动作必须携带最近 observe/read 或动作返回的 observation.version；观察不可用或交还控制后请重新观察。");
+        const resolvedVersion =
+          method === "action" && params.useLatestVersion === true && params.version === undefined
+            ? task.observation?.version
+            : params.version;
+        if (!task.observation || resolvedVersion !== task.observation.version) {
+          throw new NativeControlError(
+            "NATIVE_OBSERVATION_STALE",
+            params.useLatestVersion === true
+              ? "请先运行 observe 获取当前页面元素引用（ref），再执行 click/fill。"
+              : "动作必须携带最近 observe/read 或动作返回的 observation.version；观察不可用或交还控制后请重新观察。"
+          );
+        }
         const observation = task.observation;
         let result: unknown;
         try {
@@ -730,34 +881,337 @@ export class NativeControlService {
             const pointer = (this.browser as any).pointer;
             if (!pointer) throw new Error("当前执行器尚不支持坐标操作。");
             result = await pointer.call(this.browser, task, params);
-          } else if (params.kind === "upload" && params.files !== undefined) {
-            const action = parseCommonBrowserAction(params);
-            result = await this.browser.uploadFiles(task, action.ref!, action.files!);
-          } else result = await this.browser.execute(task, { effect: "edit", summary: "外部 Agent 直接操作", ...params, version: observation.version });
+          } else {
+            const { useLatestVersion: _u, ...cleanParams } = params;
+            if (cleanParams.kind === "upload" && cleanParams.files !== undefined) {
+              const action = parseCommonBrowserAction({ ...cleanParams, version: observation.version });
+              result = await this.browser.uploadFiles(task, action.ref!, action.files!);
+            } else {
+              result = await this.browser.execute(task, { effect: "edit", summary: "外部 Agent 直接操作", ...cleanParams, version: observation.version });
+            }
+          }
         } finally { task.observation = undefined; }
         return finishAction(result);
       }
-      if (method === "screenshot") return this.browser.screenshot(task, params);
-      if (['debug','network','console','errors','trace','profiler'].includes(method)) {
-        if(!state.capabilities?.includes('debugCapture'))throw new NativeControlError('NATIVE_EXTENSION_UPDATE_REQUIRED','Network 调试需要扩展 0.2.14+；请更新/重新加载 ProfilePilot 扩展后再试。');
+      if (method === "screenshot") {
+        if (params.allowActivate === true) {
+          return this.withFocusLock(task.profileId, task.sessionId, () => this.browser.screenshot(task, params));
+        }
+        return this.browser.screenshot(task, params);
+      }
+      const ensureDebugSession = () => {
+        if (!state.capabilities?.includes('debugCapture')) {
+          throw new NativeControlError('NATIVE_EXTENSION_UPDATE_REQUIRED', 'Network 调试需要扩展 0.2.14+；请更新/重新加载 ProfilePilot 扩展后再试。');
+        }
         if (!session.debug) {
           const check = () => {
-            const now = this.viewStateForSession(this.bridge.states().find(s=>s.profileId===task.profileId), task.sessionId);
-            if (session.ending || this.sessions.get(task.sessionId)!==session || session.debugEpoch!==session.epoch || !now?.connected || now.ownerSessionId!==task.sessionId || now.ownership!=='agent' || now.pausedByBrowser || now.tabId!==session.debugTab)
-              throw new NativeControlError('NATIVE_USER_IN_CONTROL','调试采集已停止；请检查控制状态。');
+            const now = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId);
+            if (session.ending || this.sessions.get(task.sessionId) !== session || session.debugEpoch !== session.epoch || !now?.connected || now.ownerSessionId !== task.sessionId || now.ownership !== 'agent' || now.pausedByBrowser || now.tabId !== session.debugTab)
+              throw new NativeControlError('NATIVE_USER_IN_CONTROL', '调试采集已停止；请检查控制状态。');
           };
-          session.debug = new BrowserDebugSession({check,send:(cdpMethod,cdpParams,cdpSessionId)=>{
-            check();
-            if (this.browserCdp.has(task.sessionId)) {
-              return this.browserCdp.sendCdp(task.sessionId, cdpMethod, (cdpParams as Record<string, unknown>) || {}, cdpSessionId);
+          session.debug = new BrowserDebugSession({
+            check,
+            send: (cdpMethod, cdpParams, cdpSessionId) => {
+              check();
+              if (this.browserCdp.has(task.sessionId)) {
+                return this.browserCdp.sendCdp(task.sessionId, cdpMethod, (cdpParams as Record<string, unknown>) || {}, cdpSessionId);
+              }
+              return this.bridge.request(task.profileId, 'cdp', { sessionId: task.sessionId, method: cdpMethod, params: cdpParams, cdpSessionId, debugCapture: true });
             }
-            return this.bridge.request(task.profileId,'cdp',{sessionId:task.sessionId,method:cdpMethod,params:cdpParams,cdpSessionId,debugCapture:true});
-          }},path.join(this.root,'native-control-artifacts',task.sessionId));
+          }, path.join(this.root, 'native-control-artifacts', task.sessionId));
         }
-        session.debugEpoch=epoch;session.debugTab=state.tabId;
+        session.debugEpoch = epoch;
+        session.debugTab = state.tabId;
         session.debug.bindTarget(String(state.tabId));
-        session.debug.setFrameSessions([...(session.debugFrames?.values()||[])]);
-        return session.debug.command(method,params);
+        session.debug.setFrameSessions([...(session.debugFrames?.values() || [])]);
+        return session.debug;
+      };
+      if (['debug','network','route','console','errors','trace','profiler'].includes(method)) {
+        return ensureDebugSession().command(method, params);
+      }
+      const evalInTab = async (expression: string) => {
+        const res = this.browserCdp.has(task.sessionId)
+          ? await this.browserCdp.sendCdp(task.sessionId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, undefined, 15000)
+          : await this.bridge.request(task.profileId, "cdp", { sessionId: task.sessionId, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }, 15000);
+        if (res?.exceptionDetails) {
+          throw new NativeControlError("NATIVE_BROWSER_ERROR", `页面脚本执行失败：${res.exceptionDetails.exception?.description || res.exceptionDetails.text || "unknown error"}`);
+        }
+        return res?.result?.value;
+      };
+      if (method === "assert") {
+        return runBrowserAssertions(params, {
+          evaluate: evalInTab,
+          getDebugSummary: (sinceCursor) => session.debug?.summary({ sinceCursor })
+        });
+      }
+      if (method === "record") {
+        const recAction = typeof params.action === "string" ? params.action : "status";
+        if (!["start", "stop", "status"].includes(recAction)) {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", "record 支持 start、stop 或 status。");
+        }
+        const checkRecorder = () => {
+          const now = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId);
+          if (session.ending || this.sessions.get(task.sessionId) !== session || !now?.connected || now.ownerSessionId !== task.sessionId || now.ownership !== "agent" || now.pausedByBrowser) {
+            throw new NativeControlError("NATIVE_USER_IN_CONTROL", "录制已停止；请检查控制状态。");
+          }
+        };
+        if (!session.recorder) {
+          session.recorder = new BrowserTabRecorder({
+            check: checkRecorder,
+            send: (cdpMethod, cdpParams = {}) => {
+              checkRecorder();
+              if (this.browserCdp.has(task.sessionId)) {
+                return this.browserCdp.sendCdp(task.sessionId, cdpMethod, cdpParams);
+              }
+              return this.bridge.request(task.profileId, "cdp", {
+                sessionId: task.sessionId,
+                method: cdpMethod,
+                params: cdpParams,
+                debugCapture: true
+              });
+            }
+          }, path.join(this.root, "native-control-artifacts", task.sessionId));
+        }
+        if (recAction === "status") return session.recorder.status();
+        if (recAction === "start") {
+          session.recorderTab = state.tabId;
+          return session.recorder.start({
+            format: params.format as RecordFormat | undefined,
+            outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
+            fps: params.fps !== undefined ? Number(params.fps) : undefined,
+            quality: params.quality !== undefined ? Number(params.quality) : undefined,
+            maxWidth: params.maxWidth !== undefined ? Number(params.maxWidth) : undefined,
+            maxHeight: params.maxHeight !== undefined ? Number(params.maxHeight) : undefined,
+            maxDurationSec: params.maxDurationSec !== undefined ? Number(params.maxDurationSec) : undefined,
+            tabId: state.tabId
+          });
+        }
+        return session.recorder.stop({
+          outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
+          format: params.format as RecordFormat | undefined,
+          fallbackFrame: async () => {
+            try {
+              const cap = await this.browser.screenshot(task, { format: "jpeg", quality: 75 });
+              return typeof cap?.data === "string" ? cap.data : undefined;
+            } catch {
+              return undefined;
+            }
+          }
+        });
+      }
+      if (method === "batch") {
+        const plan = normalizeBatchPlan(params, typeof params.bail === "boolean" ? params.bail : undefined);
+        const batchStarted = Date.now();
+        let debugSession: BrowserDebugSession | undefined;
+        let startCursor = 0;
+        if (state.capabilities?.includes("debugCapture")) {
+          try {
+            debugSession = ensureDebugSession();
+            if (!debugSession.status().active) {
+              await debugSession.start(["Network", "Runtime", "Log"]);
+            }
+            startCursor = debugSession.currentSequence();
+          } catch {
+            // Best-effort debug capture; batch steps still run even if debug start is unavailable.
+          }
+        }
+        const stepResults: Array<{ index: number; op: string; ok: boolean; durationMs: number; result?: unknown; error?: string; code?: string }> = [];
+        const artifactsDir = path.join(this.root, "artifacts");
+        const normalizeRef = (value: unknown) => {
+          if (typeof value !== "string" || !value.trim()) {
+            throw new NativeControlError("NATIVE_INVALID_REQUEST", "ref 必须是非空字符串（例如 e1 或 @e1）。");
+          }
+          return value.trim().replace(/^@/, "");
+        };
+        const runStep = async (step: BatchStep): Promise<{ ok: boolean; result: unknown; error?: string; code?: string }> => {
+          if (step.op === "open") {
+            const parsedUrl = parseAllowedBrowserUrl(step.url, "open");
+            let navResult: any;
+            try {
+              if (isPrivilegedBrowserUrl(parsedUrl.href)) {
+                navResult = await this.browserCdp.open(task.profileId, task.sessionId, parsedUrl.href, state.tabId ?? 1, { newTab: false });
+              } else {
+                if (this.browserCdp.has(task.sessionId)) await this.browserCdp.detach(task.sessionId);
+                navResult = await this.bridge.request(task.profileId, "open", { url: parsedUrl.href, sessionId: task.sessionId });
+                if (navResult?.errorText) throw new NativeControlError("NATIVE_BROWSER_ERROR", `导航失败：${navResult.errorText}`);
+              }
+            } finally {
+              this.browser.resetObservation(task);
+            }
+            const fb = await finishAction(navResult);
+            return { ok: true, result: { url: parsedUrl.href, version: (fb.observation as any)?.version, title: (fb.observation as any)?.title } };
+          }
+          if (step.op === "wait") {
+            const ms = step.ms !== undefined ? Number(step.ms) : undefined;
+            if (ms !== undefined) {
+              if (!Number.isFinite(ms) || ms < 0 || ms > 30000) throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait ms 必须在 0–30000 之间。");
+              await new Promise((r) => setTimeout(r, ms));
+              return { ok: true, result: { waitedMs: ms } };
+            }
+            const timeoutMs = Math.min(30000, Math.max(100, Number(step.timeoutMs ?? step.timeout ?? 10000)));
+            const deadline = Date.now() + timeoutMs;
+            while (true) {
+              if (typeof step.text === "string") {
+                const matched = await evalInTab(`String(document.body?.innerText || "").includes(${JSON.stringify(step.text)})`);
+                if (matched) return { ok: true, result: { matched: "text", text: step.text } };
+              } else if (typeof step.selector === "string") {
+                const matched = await evalInTab(`Boolean(document.querySelector(${JSON.stringify(step.selector)}))`);
+                if (matched) return { ok: true, result: { matched: "selector", selector: step.selector } };
+              } else if (typeof step.url === "string") {
+                const actualUrl = String(await evalInTab("location.href") || "");
+                const matched = /[*?]/.test(step.url) ? globToRegExp(step.url).test(actualUrl) : actualUrl.includes(step.url);
+                if (matched) return { ok: true, result: { matched: "url", url: actualUrl } };
+              } else {
+                throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait 步骤需要 ms、text、selector 或 url。");
+              }
+              if (Date.now() >= deadline) {
+                throw new NativeControlError("NATIVE_BROWSER_ERROR", `wait 超时（${timeoutMs}ms）。`);
+              }
+              await new Promise((r) => setTimeout(r, 150));
+            }
+          }
+          if (step.op === "observe") {
+            const wantShot = step.screenshot === true || typeof step.output === "string" || typeof step.path === "string" || typeof step.out === "string";
+            const obs = await this.browser.observe(task, wantShot, false, { allowActivate: step.allowActivate === true });
+            task.observation = obs;
+            const pub: any = publicNativeObservation(obs);
+            const targetOut = (step.output ?? step.out ?? step.path) as string | undefined;
+            if (wantShot && typeof pub?.screenshotDataUrl === "string" && pub.screenshotDataUrl.startsWith("data:image/png;base64,")) {
+              const written = await writeScreenshotOutput({
+                data: pub.screenshotDataUrl,
+                outputPath: targetOut,
+                artifactsDir,
+                mimeType: "image/png",
+                defaultExtension: "png",
+                allowOverwriteExplicit: true
+              });
+              pub.screenshotDataUrl = undefined;
+              pub.screenshotPath = written.path;
+            }
+            return { ok: true, result: pub };
+          }
+          if (step.op === "click" || step.op === "fill" || step.op === "press" || step.op === "scroll") {
+            if (!task.observation) {
+              task.observation = await this.browser.observe(task, false, false);
+            }
+            const observation = task.observation;
+            const actionPayload: Record<string, unknown> = {
+              effect: "edit",
+              summary: `batch:${step.op}`,
+              kind: step.op,
+              version: observation.version
+            };
+            if (step.op === "click") {
+              actionPayload.ref = normalizeRef(step.ref);
+            } else if (step.op === "fill") {
+              actionPayload.ref = normalizeRef(step.ref);
+              actionPayload.value = String(step.value ?? step.text ?? "");
+            } else if (step.op === "press") {
+              if (step.ref !== undefined) actionPayload.ref = normalizeRef(step.ref);
+              actionPayload.value = String(step.key ?? step.value ?? "");
+            } else if (step.op === "scroll") {
+              actionPayload.value = String(step.direction ?? step.value ?? "down");
+            }
+            let execResult: unknown;
+            try {
+              execResult = await this.browser.execute(task, actionPayload as any);
+            } finally {
+              task.observation = undefined;
+            }
+            const fb = await finishAction(execResult);
+            return { ok: true, result: { message: execResult, version: (fb.observation as any)?.version } };
+          }
+          if (step.op === "screenshot") {
+            const shot = step.allowActivate === true
+              ? await this.withFocusLock(task.profileId, task.sessionId, () => this.browser.screenshot(task, { allowActivate: true }))
+              : await this.browser.screenshot(task, {});
+            const targetOut = (step.path ?? step.out ?? step.output) as string | undefined;
+            const written = await writeScreenshotOutput({
+              data: shot.data,
+              outputPath: targetOut,
+              artifactsDir,
+              mimeType: "image/png",
+              defaultExtension: "png",
+              allowOverwriteExplicit: true
+            });
+            return { ok: true, result: { path: written.path, capturedAt: shot.capturedAt, stable: shot.stable } };
+          }
+          if (step.op === "assert") {
+            const { op: _op, ...assertCfg } = step;
+            const evalRes = await runBrowserAssertions({ sinceCursor: startCursor, ...assertCfg }, {
+              evaluate: evalInTab,
+              getDebugSummary: (since) => debugSession?.summary({ sinceCursor: since })
+            });
+            return {
+              ok: evalRes.passed,
+              result: evalRes,
+              ...(evalRes.passed ? {} : { code: "NATIVE_ASSERTION_FAILED", error: evalRes.failures.map((f) => f.reason || f.name).join("; ") })
+            };
+          }
+          if (step.op === "route") {
+            const { op: _op, ...routeParams } = step;
+            const action = routeParams.clear === true ? "unroute" : (routeParams.action || "route");
+            const res = await ensureDebugSession().command("route", { ...routeParams, action });
+            return { ok: true, result: res };
+          }
+          if (step.op === "network") {
+            const { op: _op, ...netParams } = step;
+            const res = await ensureDebugSession().command("network", netParams);
+            return { ok: true, result: res };
+          }
+          if (step.op === "eval") {
+            if (typeof step.expression !== "string" || !step.expression.trim()) {
+              throw new NativeControlError("NATIVE_INVALID_REQUEST", "eval 步骤需要非空 expression。");
+            }
+            const value = await evalInTab(step.expression);
+            return { ok: true, result: { value } };
+          }
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", `不支持的 batch 步骤：${step.op}`);
+        };
+
+        for (let i = 0; i < plan.steps.length; i++) {
+          const step = plan.steps[i];
+          const t0 = Date.now();
+          try {
+            const outcome = await runStep(step);
+            stepResults.push({
+              index: i,
+              op: step.op,
+              ok: outcome.ok,
+              durationMs: Date.now() - t0,
+              result: outcome.result,
+              ...(outcome.error ? { error: outcome.error } : {}),
+              ...(outcome.code ? { code: outcome.code } : {})
+            });
+            if (!outcome.ok && plan.bail) break;
+          } catch (error) {
+            const mapped = nativeControlError(error);
+            stepResults.push({
+              index: i,
+              op: step.op,
+              ok: false,
+              durationMs: Date.now() - t0,
+              code: mapped.code,
+              error: mapped.message
+            });
+            if (plan.bail) break;
+          }
+        }
+        const passed = stepResults.filter((s) => s.ok).length;
+        const failed = stepResults.filter((s) => !s.ok).length;
+        return {
+          ok: failed === 0,
+          steps: stepResults,
+          passed,
+          failed,
+          totalDurationMs: Date.now() - batchStarted,
+          summary: debugSession?.summary({ sinceCursor: startCursor }) ?? {
+            tracking: false,
+            console: { total: 0, errors: 0, warnings: 0, recentErrors: [] },
+            pageErrors: { total: 0, items: [] },
+            network: { total: 0, failed: 0, statusCounts: {}, failedRequests: [] }
+          }
+        };
       }
       if (method === "download") {
         const download = (this.browser as any).download;
@@ -839,6 +1293,7 @@ export class NativeControlService {
         task.observation = undefined;
         this.clearSessionTtl(session);
         session.debug?.suspend("extension-reload");
+        session.recorder?.suspend("extension-reload");
         this.extensionUi.cancel(task.sessionId);
         void this.browserCdp.detach(task.sessionId);
         await this.browser.controlWithResult(task, "release", undefined, {

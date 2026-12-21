@@ -10,7 +10,7 @@ const common: Record<string, CommandContract> = {
   ...lifecycle,
   schema: { usage: "schema [COMMAND]", description: "本地输出当前连接的命令契约；不会连接或操作浏览器。" },
   capabilities: { usage: "capabilities [COMMAND]", description: "本地输出当前连接的能力契约；实际准备状态请运行 doctor。" },
-  observe: { usage: "observe [--output PNG_PATH]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图失败时检查 partialResult / availability；不得使用旧图片。" },
+  observe: { usage: "observe [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
   action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
@@ -20,16 +20,23 @@ const common: Record<string, CommandContract> = {
 const extension: Record<string, CommandContract> = {
   ...common,
   install: { usage: "install [--json]", description: "macOS：为本机 Chrome Default 准备并打开持久安装，等待 Chrome 记录安装且扩展在线。首次加载及配对由用户确认。" },
-  tabs: { usage: "tabs | tabs cleanup [--close-created-tabs] [--ungroup]", description: "只读列出当前 Profile 已有标签页（不受其他 session 占锁阻塞）；tabs cleanup 清理孤儿已完成/已取消任务标签组。" },
-  "tabs.cleanup": { usage: "tabs cleanup [--close-created-tabs] [--ungroup]", description: "回收不再属于任何活跃会话的已完成/已取消任务标签组；默认解散标签组，--close-created-tabs 同时关闭由 ProfilePilot 创建的孤儿标签页。", input: { closeCreatedTabs: "可选布尔值，关闭孤儿自建标签页", ungroup: "可选布尔值，解散剩余孤儿任务标签组（默认 true）" } },
-  claim: { usage: "claim [--tab ID | --new-tab] [--ttl DURATION] [--controller NAME] [--task TEXT]", description: "为本次任务取得所选 Profile 指定或新建标签页的控制权；--ttl 支持秒数或 30s/5m/1h，闲置超时后自动回收会话锁。", note: "支持多会话在同一 Profile 并发使用不同标签页；同一标签页已被占用或 Profile 处于用户接管状态时停止，不得换 Profile 绕过。" },
+  tabs: { usage: "tabs | tabs cleanup [--close-created-tabs] [--ungroup]", description: "只读列出当前 Profile 已有标签页（不受其他 session 占锁阻塞）；tabs cleanup 清理孤儿已完成/已取消/执行异常/已暂停任务标签组。" },
+  "tabs.cleanup": { usage: "tabs cleanup [--close-created-tabs] [--ungroup]", description: "回收不再属于任何活跃会话的已完成/已取消/执行异常/已暂停任务标签组，并触发过期僵尸会话回收；默认解散标签组，--close-created-tabs 同时关闭由 ProfilePilot 创建的孤儿标签页。", input: { closeCreatedTabs: "可选布尔值，关闭孤儿自建标签页", ungroup: "可选布尔值，解散剩余孤儿任务标签组（默认 true）" } },
+  claim: { usage: "claim [--tab ID | --new-tab | --new-window [--window-width W --window-height H]] [--ttl DURATION] [--controller NAME] [--task TEXT]", description: "为本次任务取得所选 Profile 指定标签页、新建标签页或后台独立窗口的控制权；--ttl 支持秒数或 30s/5m/1h，闲置超时后自动回收会话锁。", note: "支持多会话在同一 Profile 并发使用不同标签页或独立窗口（--new-window 后台创建不抢焦点）；同一标签页已被占用或 Profile 处于用户接管状态时停止，不得换 Profile 绕过。" },
   newTab: { usage: "newTab [URL]", description: "在当前任务中创建标签页，可指定 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   closeTab: { usage: "closeTab --tab TAB_ID | closeTab TAB_ID", description: "关闭当前任务已授权的标签页；若关闭当前页且还有其他授权页，自动切回上一授权页。", input: { tabId: "正整数标签页编号" } },
-  complete: { usage: "complete [--close-created-tabs] [--ungroup]", description: "完成并释放当前任务会话；--close-created-tabs 关闭本任务新建的临时标签页，--ungroup 解散本任务标签组。", input: { closeCreatedTabs: "可选布尔值", ungroup: "可选布尔值" } },
+  complete: { usage: "complete [--close-created-tabs] [--ungroup]", description: "完成并释放当前任务会话；--close-created-tabs 关闭本任务新建的临时标签页并清理空组，--ungroup 解散本任务标签组。", input: { closeCreatedTabs: "可选布尔值", ungroup: "可选布尔值" } },
   release: { usage: "release [--close-created-tabs] [--ungroup]", description: "取消并释放当前任务会话；可选 --close-created-tabs 或 --ungroup 清理临时标签页与标签组。", input: { closeCreatedTabs: "可选布尔值", ungroup: "可选布尔值" } },
   switch: { usage: "switch TAB_ID", description: "切换到实际 tabs 返回的标签页编号。" },
   read: { usage: "read --params-file READ.json", description: "按 frame、文本查询和分页读取页面。", input: { frameId: "可选，使用观察返回的 frame id", query: "可选文本", cursor: "可选当前分页游标", limit: "可选控件条数", textLimit: "可选文本长度" } },
-  screenshot: { usage: "screenshot [--output PNG_PATH]", description: "保存当前截图；独立截图不授权坐标操作。" },
+  click: { usage: "click REF [--version VER]", description: "快捷点击当前观察到的元素引用（复用 action {kind:'click'} 协议，自动使用最近 observe 的 version）。", example: "click e1" },
+  fill: { usage: "fill REF TEXT [--version VER]", description: "快捷向当前观察到的输入框元素填充文本（复用 action {kind:'fill'} 协议，允许空字符串）。", example: "fill e2 'hello'" },
+  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--allow-activate]", description: "保存当前标签页安全截图（支持位置路径、--out/--output 或自动保存）；独立截图不授权坐标操作。", note: "内置并发抓图互斥、后台冷却保护与休眠/零尺寸/后台长图防崩校验；--allow-activate 仅在明确授权时经焦点互斥锁短暂切焦并立即恢复。" },
+  network: { usage: "network [requests] [--filter URL] [--match GLOB] [--type fetch,xhr] [--method POST] [--status 4xx] [--failed] [--include-headers] [--include-body] [--full] [--capture-bodies] | network request ID | network clear | network har start|stop [PATH]", description: "按 URL/glob 过滤抓取当前标签页网络请求，--include-headers/--include-body/--full 输出状态码、请求/响应体与 x-tt-logid 等响应头。" },
+  route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
+  batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），返回每步结果与 console/network 摘要。" },
+  assert: { usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--overflow-tolerance PX] [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]", description: "一键执行 E2E 页面与调试硬断言；任一断言失败返回非零退出码与结构化失败原因。" },
+  record: { usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC]", description: "基于目标标签页 CDP Screencast 的隔离录屏（绝不录到用户其他桌面窗口）；缺少 ffmpeg 时保留帧序列与 manifest.json 并给出清晰安装提示。" },
   pointer: { usage: "pointer --params-file POINTER.json", description: "使用带稳定截图的最近 observe version 执行坐标操作。", input: { kind: "click | hover", version: "FROM_OBSERVE", x: "number", y: "number" } },
   "wait-control": { usage: "wait-control [--timeout MILLISECONDS]", description: "等待原任务的控制状态变化；不会自动 resume。" }
 };
@@ -37,7 +44,7 @@ const gateway: Record<string, CommandContract> = {
   ...common,
   cdp: { usage: "cdp call METHOD [--target TARGET_ID] [--params JSON | --params-stdin]", description: "在当前授权 Gateway 目标内执行受限 CDP。", note: "运行 cdp capabilities 查看允许的协议域；不确定写操作结果时检查状态，不重放。" },
   snapshot: { usage: "snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta 返回与上一次快照的紧凑差异。" },
-  screenshot: { usage: "screenshot [PNG_PATH] [--full] [--annotate]", description: "保存当前页面截图；--annotate 使用 CSP 安全的 Shadow DOM + adoptedStyleSheets 标注引用。" },
+  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate]", description: "保存当前页面截图；--annotate 使用 CSP 安全的 Shadow DOM + adoptedStyleSheets 标注引用。" },
   read: {
     usage: "read [--query TEXT] [--cursor N] [--limit N] [--text-limit N] | read --params-file READ.json",
     description: "按查询条件、控件分页与文本上限读取当前授权页面或 frame。",
@@ -54,9 +61,18 @@ const gateway: Record<string, CommandContract> = {
     input: { action: "status | accept | dismiss", promptText: "可选 prompt 输入文本" }
   },
   network: {
-    usage: "network requests [--filter URL --type fetch,xhr --method POST --status 4xx --failed --since N --limit N] | network request ID [--offset N --text-limit N --no-body] | network clear | network route URL [--abort|--body TEXT] | network unroute [URL] | network routes | network har start|stop [PATH]",
+    usage: "network requests [--filter URL --match GLOB --type fetch,xhr --method POST --status 4xx --failed --include-headers --include-body --full --since N --limit N] | network request ID [--offset N --text-limit N --no-body] | network clear | network route URL [--delay MS --abort|--body TEXT --status CODE] | network unroute [URL] | network routes | network har start|stop [PATH]",
     description: "在当前授权目标内查询网络请求、录制 HAR 或设置请求拦截规则。",
     input: { action: "requests | request | clear | route | unroute | routes | har" }
+  },
+  route: {
+    usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]",
+    description: "在当前授权目标内注入慢网延迟、错态 mock 或断网规则。",
+    input: { match: "URL glob 模式", delayMs: "可选延迟毫秒数", status: "可选 HTTP 状态码", body: "可选响应体文本/JSON", abort: "可选布尔值" }
+  },
+  assert: {
+    usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--not-text STR] [--selector CSS] [--url PAT] [--title STR]",
+    description: "在当前授权目标执行一键 E2E 断言；失败时返回非零退出码与结构化原因。"
   },
   debug: {
     usage: "debug [start|status|stop] [--domains Network,Runtime,Log,Performance]",
@@ -106,5 +122,5 @@ export function browserCommandHelp(connection: BrowserConnection, command: strin
   return `${prefix} ${spec.usage}\n${spec.description}\n${spec.example ? `示例：${spec.example}\n` : ""}${spec.input ? `参数：${JSON.stringify(spec.input)}\n` : ""}${spec.note ? `${spec.note}\n` : ""}连接：${connection}。--json 可选。PowerShell 元素引用必须加引号，如 '@e1'。\n`;
 }
 export function extensionCommandHint(command: string): string | undefined {
-  if (["get", "click", "fill", "hover", "snapshot", "tab"].includes(command)) return `当前使用 extension 连接，${command} 是 Gateway 命令。保持当前连接，使用 observe/read 读取 fast.candidates（含 href），使用 action --params-file ACTION.json 操作；运行 ppilot browser schema action 查看参数。`;
+  if (["get", "hover", "snapshot", "tab"].includes(command)) return `当前使用 extension 连接，${command} 是 Gateway 命令。保持当前连接，使用 observe/read 读取 fast.candidates（含 href），使用 action --params-file ACTION.json（或 click/fill 快捷命令）操作；运行 ppilot browser schema action 查看参数。`;
 }

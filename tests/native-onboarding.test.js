@@ -93,3 +93,40 @@ test('reusing an existing installation does not promise persistence or relabel i
   assert.match(state.message, /保留原有安装方式/);
   assert.doesNotMatch(state.message, /本次为临时|Chrome 会自动重连/);
 });
+
+test('the page render and the status poll report one state, so a reload never moves the layout', async t => {
+  const onboarding = new NativeOnboarding(id);
+  const extensionPath = '/Users/me/Library/Application Support/ProfilePilot/browser-tasks/native-extension/current';
+  let maintenance = [];
+  onboarding.configure({ install: async () => {}, openSettings: async () => {}, prepare: async () => ({ extensionPath, version: '0.2.21' }), maintenanceStates: () => maintenance }, () => {});
+  let port;
+  const server = http.createServer((req, res) => onboarding.handle(req, res, port));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); port = server.address().port;
+  t.after(() => { onboarding.close(); server.closeAllConnections(); server.close(); });
+  const url = onboarding.create(port, 'PP1.secret', 'Profile 1', new Date(Date.now() + 300000).toISOString(), 'native:Profile 1');
+
+  // Before the extension files are prepared: placeholders are expected, and the copy button is disabled.
+  let html = await (await fetch(url)).text();
+  assert.match(html, /正在准备扩展目录…/);
+  assert.match(html, /<button id="copy"[^>]*disabled>/);
+
+  // After preparation the very first paint already shows the real directory, as the poll will.
+  onboarding.start(url);
+  await new Promise(resolve => setImmediate(resolve));
+  html = await (await fetch(url)).text();
+  const polled = await (await fetch(url + '/status')).json();
+  assert.equal(polled.extensionPath, extensionPath);
+  assert.match(html, new RegExp(`<code id="path" data-path="${extensionPath}">${extensionPath}</code>`));
+  assert.doesNotMatch(html, /正在准备扩展目录…/);
+  assert.doesNotMatch(html, /<button id="copy"[^>]*disabled>/);
+  assert.ok(html.includes(`>${polled.message}</p>`), 'the rendered message must equal the polled message');
+
+  // A maintenance state wins for /status; the render must follow it instead of the stale ticket message.
+  maintenance = [{ profileId: 'native:Profile 1', stage: 'connected', message: '扩展已更新并重新连接。', extensionPath }];
+  html = await (await fetch(url)).text();
+  assert.equal((await (await fetch(url + '/status')).json()).message, '扩展已更新并重新连接。');
+  assert.ok(html.includes('>扩展已更新并重新连接。</p>'));
+  assert.match(html, /<section id="install" hidden>/);
+  assert.match(html, /<button id="cancel"[^>]*hidden>/);
+  assert.match(html, /<button id="retry" data-action="retry" hidden>/, 'a connected page offers no retry');
+});

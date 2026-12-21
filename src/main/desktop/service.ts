@@ -78,6 +78,14 @@ export interface DesktopServiceOptions {
   admission?: (window: DesktopWindow) => Promise<DesktopAdmissionDecision>;
   inputObserver?: (onPause: (event: InputObserverPause) => void) => DesktopServiceInputObserver;
   prepareControlNotice?: (signal: AbortSignal) => Promise<void>;
+  onPointerActivity?: (event: {
+    kind: string;
+    x?: number;
+    y?: number;
+    toX?: number;
+    toY?: number;
+    windowBounds?: { x: number; y: number; width: number; height: number };
+  }) => void;
   // Explicit test seam only. Also requires an injected driver factory and is
   // deliberately absent from registerDesktop's production options.
   allowUnobservedTestDriver?: boolean;
@@ -673,6 +681,12 @@ export class DesktopService {
           if (owner.freshReadRequired) throw desktopError('DESKTOP_FRESH_OBSERVATION_REQUIRED');
           if (pointerKinds.includes(params.kind) && (!params.ref || params.kind === 'drag') && owner.coordinateVersion !== params.version) throw desktopError('DESKTOP_SCREENSHOT_REQUIRED', '这次观察没有可用于坐标输入的窗口画面，请使用控件引用或重新截图。');
           const resolvedParams = pointerKinds.includes(params.kind) ? mapDesktopActionCoordinates(params, owner.coordinateGeometry) : params;
+          if (pointerKinds.includes(params.kind) && this.options.onPointerActivity) {
+            try {
+              const p = resolvedParams as { kind: string; x?: number; y?: number; toX?: number; toY?: number };
+              this.options.onPointerActivity({ kind: p.kind, x: p.x, y: p.y, toX: p.toX, toY: p.toY, windowBounds: owner.window.bounds });
+            } catch { /* Visual cursor hooks must never interrupt desktop input. */ }
+          }
           owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined;
           result = await driver.request('window.action', resolvedParams);
           if (command.observeAfter !== false) {

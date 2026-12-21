@@ -15,6 +15,8 @@ import { registerMobile } from "./mobile/ipc";
 import type { MobileService } from "./mobile/service";
 import { registerLocalApps } from "./local-apps/ipc";
 import { registerDesktop } from "./desktop/ipc";
+import { registerSkydive } from "./skydive/ipc";
+import type { SkydiveService } from "./skydive/service";
 import { registerGpui } from "./gpui/ipc";
 import { registerFlows } from "./flow/ipc";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "./profilepilot-management-protocol";
@@ -129,6 +131,7 @@ let taskService: TaskService | undefined;
 let browserConnection: BrowserServiceClient | undefined;
 let phonesService: PhonesService | undefined;
 let desktopService: DesktopService | undefined;
+let skydiveService: SkydiveService | undefined;
 let localAppsService: ReturnType<typeof registerLocalApps> | undefined;
 let gpuiService: ReturnType<typeof registerGpui> | undefined;
 let flowsService: ReturnType<typeof registerFlows> | undefined;
@@ -1261,7 +1264,10 @@ function updateAppTray(status?: DesktopStatus): void {
   const title = !owner ? "" : phase === "arming" ? "准备控制" : owner.state === "active" ? "桌面控制中" : "控制已暂停";
   const generation = status?.inputObservation.generation;
   const target = owner && (owner.window.title || owner.window.process);
-  const key = JSON.stringify([title, target, owner?.name, owner?.mode, owner?.revision, generation, phase]);
+  const skydiveSnap = skydiveService?.snapshot();
+  const skydiveInkCount = skydiveSnap?.drawings.length || 0;
+  const skydiveShortcut = skydiveSnap?.shortcut || "Alt+Space";
+  const key = JSON.stringify([title, target, owner?.name, owner?.mode, owner?.revision, generation, phase, skydiveInkCount, skydiveShortcut]);
   if (key === desktopTrayKey) return;
   const controls: MenuItemConstructorOptions[] = [];
   if (owner && status) {
@@ -1287,6 +1293,18 @@ function updateAppTray(status?: DesktopStatus): void {
           void showMainWindow();
         }
       },
+      {
+        label: `呼出 Skydive 浮窗 (${skydiveShortcut})`,
+        click: () => {
+          skydiveService?.toggleLauncher();
+        }
+      },
+      ...(skydiveInkCount > 0 ? [{
+        label: `清除 Skydive 屏幕标注 (${skydiveInkCount})`,
+        click: () => {
+          skydiveService?.clearDrawings();
+        }
+      }] : []),
       { label: "重新加载界面", click: () => {
         // A macOS user may have closed every window while keeping the app open.
         if (mainWindow && !mainWindow.isDestroyed()) reloadMainWorkspace();
@@ -2304,6 +2322,7 @@ if (!app.requestSingleInstanceLock()) {
         getTaskService: () => taskService,
         getPhoneService: () => phonesService,
         getDesktopService: () => desktopService,
+        getSkydiveService: () => skydiveService,
         getLocalAppsService: () => localAppsService,
         getGpuiService: () => gpuiService,
         appVersion: app.getVersion(),
@@ -2349,11 +2368,77 @@ if (!app.requestSingleInstanceLock()) {
           'Windows 桌面发现整轮重采记录；发现结果发布不表示已授予控制权。', evidence) }) }
       : { catalog: getDesktopCatalog, apps: () => localApps.list() };
     const desktopAdmission = createRuntimeDesktopAdmission(desktopDiscovery);
-    desktopService = registerDesktop({ inputObserver: windowsInputRuntime?.observeDesktop, admission: async target => {
+    desktopService = registerDesktop({ inputObserver: windowsInputRuntime?.observeDesktop, onPointerActivity: event => {
+      skydiveService?.noteDesktopPointerActivity(event);
+    }, admission: async target => {
       const decision = await desktopAdmission(target);
       if (gpuiService?.reserved(target.pid)) return { status: 'occupied', reason: '目标由 GPUI 调试会话保留，请从 GPUI 页面接管或停止。', code: 'DESKTOP_TARGET_OCCUPIED', matches: [], gaps: [] };
       return decision;
-    } }, process.platform === "darwin" && !IS_ELECTRON_SMOKE_TEST && !IS_E2E_DRIVER_TEST ? updateAppTray : undefined);
+    } }, process.platform === "darwin" && !IS_ELECTRON_SMOKE_TEST && !IS_E2E_DRIVER_TEST ? status => {
+      updateAppTray(status);
+      skydiveService?.notifyExternalStateChanged();
+    } : undefined);
+    skydiveService = registerSkydive({
+      dataDir: process.env.CPM_DATA_DIR || defaultDataDir(),
+      headless: IS_ELECTRON_SMOKE_TEST || IS_E2E_DRIVER_TEST || IS_BACKGROUND_E2E,
+      getActiveTask: () => {
+        const tasks = taskService?.store.data.tasks || [];
+        const active = tasks.find(t => t.status === "running" || t.status === "queued")
+          || tasks.find(t => t.status === "waiting_user" || t.status === "paused");
+        if (!active) return null;
+        return {
+          id: active.id,
+          title: active.title,
+          status: active.status,
+          profileId: active.profileId,
+          profileName: active.profileName,
+          activity: active.execution?.activity,
+          running: active.status === "running" || active.status === "queued"
+        };
+      },
+      getDesktopSummary: () => {
+        const st = desktopService?.status();
+        const session = st?.session;
+        if (!session) return { summary: null, windowBounds: null };
+        return {
+          summary: {
+            sessionName: session.name,
+            windowTitle: session.window.title || session.window.process,
+            mode: session.mode || "interactive",
+            state: session.state
+          },
+          windowBounds: session.window.bounds || null
+        };
+      },
+      listProfiles: async () => {
+        const state = await profileManager.getState();
+        const defaultId = state.defaultProfile?.id;
+        return state.profiles.map(p => ({ id: p.id, name: p.name, isDefault: p.id === defaultId }));
+      },
+      submitTaskPrompt: async ({ prompt, profileId, steer }) => {
+        if (!taskService) throw new Error("Agent 任务服务尚未就绪。");
+        const active = taskService.store.data.tasks.find(t => t.status === "running" || t.status === "queued");
+        if (steer && active) {
+          await taskService.control(active.id, "steer", prompt);
+          return { taskId: active.id, steered: true };
+        }
+        const created = await taskService.create({ prompt, profileId });
+        return { taskId: created.id, steered: false };
+      },
+      controlTask: async (taskId, action) => {
+        if (!taskService) throw new Error("Agent 任务服务尚未就绪。");
+        await taskService.control(taskId, action);
+      },
+      controlDesktop: action => {
+        desktopService?.control(action);
+      },
+      openMainWindow: async () => {
+        await showMainWindow();
+      },
+      onStateChanged: () => {
+        if (appTray && !appTray.isDestroyed()) updateAppTray(desktopService?.status());
+      }
+    });
     gpuiService = registerGpui({ directory: path.join(process.env.CPM_DATA_DIR || defaultDataDir(), 'gpui'), guardFactory: windowsInputRuntime?.browserGuard,
       occupied: pid => desktopService?.status().session?.window.pid === pid,
       openPanel: async () => {
@@ -2376,6 +2461,7 @@ if (!app.requestSingleInstanceLock()) {
             getTaskService: () => taskService,
             getPhoneService: () => phonesService,
             getDesktopService: () => desktopService,
+            getSkydiveService: () => skydiveService,
             getLocalAppsService: () => localAppsService,
             getGpuiService: () => gpuiService,
             appVersion: app.getVersion(),
@@ -2454,6 +2540,7 @@ app.on("window-all-closed", () => {
 
 const shutdown = new ShutdownCoordinator({
   stages: [
+    { name: "skydive-overlay", run: () => skydiveService?.close() },
     { name: "gpui-sessions", run: () => gpuiService?.close() },
     { name: "flows-service", run: () => flowsService?.close() },
     { name: "phone-sessions", run: () => phonesService?.close() },

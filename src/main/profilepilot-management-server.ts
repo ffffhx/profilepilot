@@ -18,6 +18,7 @@ import type { PhonesService } from "./phones/service";
 import type { DesktopService } from "./desktop/service";
 import type { GpuiService } from "./gpui/service";
 import type { LocalAppsService } from "./local-apps/service";
+import type { SkydiveService } from "./skydive/service";
 import { executeLocalAppManagementCommand } from "./local-apps/management";
 import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS,
@@ -50,6 +51,7 @@ export interface ProfilePilotManagementServerOptions {
   getDesktopService?: () => DesktopService | undefined;
   getGpuiService?: () => GpuiService | undefined;
   getLocalAppsService?: () => LocalAppsService | undefined;
+  getSkydiveService?: () => SkydiveService | undefined;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   requestTimeoutMs?: number;
@@ -173,7 +175,7 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
@@ -199,6 +201,11 @@ export async function executeProfilePilotManagementCommand(
   if (command.action === "desktop") {
     const service = options.getDesktopService?.();
     if (!service) throw new ProfileManagerError("桌面控制服务尚未就绪。", "DESKTOP_SERVICE_UNAVAILABLE");
+    return service.execute(command);
+  }
+  if (command.action === "skydive") {
+    const service = options.getSkydiveService?.();
+    if (!service) throw new ProfileManagerError("Skydive 浮窗与屏幕标注服务尚未就绪。", "SKYDIVE_SERVICE_UNAVAILABLE");
     return service.execute(command);
   }
   if (command.action === "phone") {
@@ -406,7 +413,7 @@ async function handleRequestLine(
 }
 
 function managementCommandMetadata(command: ProfilePilotManagementCommand): Record<string, unknown> {
-  if (command.action === "phone") return { action: command.action, method: command.method };
+  if (command.action === "phone" || command.action === "skydive") return { action: command.action, method: command.method };
   if (command.action.startsWith("task.")) return { action: command.action };
   if (command.action === "ping" || command.action === "profile.list") return { action: command.action };
   if (command.action === "profile.create") return { action: command.action, profile_name: command.name };

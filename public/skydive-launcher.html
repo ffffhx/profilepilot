@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>ProfilePilot · Skydive</title>
+  <link rel="stylesheet" href="./skydive.css">
+</head>
+<body class="skydive-launcher-body">
+  <div class="skydive-shell" id="skydive-shell" data-mode="idle">
+    <div class="skydive-glass-card">
+      <div class="skydive-header drag-region">
+        <div class="skydive-orb-wrap" title="Skydive Blossom">
+          <canvas id="blossom-canvas" width="96" height="96"></canvas>
+        </div>
+        <div class="skydive-title-block">
+          <div class="skydive-title-row">
+            <span class="skydive-brand">Skydive</span>
+            <span class="skydive-mode-pill" id="skydive-mode-pill">就绪</span>
+            <span class="skydive-shortcut-badge" id="skydive-shortcut">Alt+Space</span>
+          </div>
+          <div class="skydive-subtitle" id="skydive-subtitle">输入指令直接驱动桌面 / 浏览器 Agent，或语音控制</div>
+        </div>
+        <div class="skydive-header-actions no-drag">
+          <button id="skydive-clear-ink" class="skydive-chip-btn" hidden title="清除全部屏幕标注">清除标注 <span id="skydive-ink-count">0</span></button>
+          <button id="skydive-open-main" class="skydive-icon-btn" title="打开 ProfilePilot 主窗口">↗</button>
+          <button id="skydive-close" class="skydive-icon-btn" title="隐藏浮窗 (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="skydive-working-pill" id="skydive-working-pill" hidden>
+        <div class="skydive-working-info">
+          <span class="skydive-working-dot"></span>
+          <span id="skydive-working-text"></span>
+        </div>
+        <div class="skydive-working-actions no-drag">
+          <button id="skydive-pause-btn" class="skydive-mini-btn">暂停</button>
+          <button id="skydive-resume-btn" class="skydive-mini-btn" hidden>继续</button>
+          <button id="skydive-stop-btn" class="skydive-mini-btn danger">停止</button>
+        </div>
+      </div>
+
+      <div class="skydive-composer-row no-drag">
+        <textarea id="skydive-input" rows="2" placeholder="让 ProfilePilot 做什么？按 Enter 发送，Shift+Enter 换行…" autofocus></textarea>
+      </div>
+
+      <div class="skydive-footer no-drag">
+        <div class="skydive-controls-left">
+          <select id="skydive-profile" class="skydive-select" title="目标工作环境"></select>
+          <select id="skydive-effort" class="skydive-select" title="推理强度">
+            <option value="instant">Instant</option>
+            <option value="low">Low</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High</option>
+            <option value="extra-high">Extra High</option>
+          </select>
+          <label class="skydive-toggle-chip" title="运行中的任务直接转向">
+            <input type="checkbox" id="skydive-steer-toggle" checked>
+            <span>转向</span>
+          </label>
+        </div>
+        <div class="skydive-controls-right">
+          <button id="skydive-voice-btn" class="skydive-voice-btn" title="切换语音输入">
+            <span class="mic-dot"></span>
+            <span id="skydive-voice-label">语音</span>
+          </button>
+          <button id="skydive-send-btn" class="skydive-send-btn">发送 ↵</button>
+        </div>
+      </div>
+
+      <div class="skydive-error" id="skydive-error" hidden></div>
+    </div>
+  </div>
+  <script src="../dist/browser/skydive-launcher.js"></script>
+</body>
+</html>

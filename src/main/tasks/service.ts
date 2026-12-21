@@ -736,7 +736,7 @@ export class TaskService {
       this.store.data.memoryPolicies?.[task.profileId]?.enabled !== false && this.memory.authorize(task.profileId, args.path, "Read", false)) };
     if (name === "authorize_memory") return { allowed: typeof args.path === "string" && this.store.data.memoryPolicies?.[task.profileId]?.enabled !== false &&
       this.memory.authorize(task.profileId, args.path, args.tool, !["plan", "manual"].includes(task.mode || ""), args.input) };
-    if (name === "phone_control" || name === "desktop_control" || name === "electron_control") {
+    if (name === "phone_control" || name === "desktop_control" || name === "electron_control" || name === "skydive_overlay") {
       const mutating = isMutatingDeviceTool(name, args);
       if (task.mode === "plan" && mutating) {
         return textResult("当前为 plan 模式，仅可查询与观察设备状态，禁止执行设备控制动作。请请求用户切换模式后再执行变更。", true);

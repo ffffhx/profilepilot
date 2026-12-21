@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('appUpdate', {
 import { IPC_CHANNELS } from "./shared/ipc";
 import { LOCAL_APPS_CHANNEL, type LocalAppsApi } from "./shared/local-apps";
 import { DESKTOP_CHANNEL, DESKTOP_CHANGED, type DesktopApi, type DesktopStatus, type DesktopReturnExpectation } from "./shared/desktop";
+import { SKYDIVE_CHANNEL, SKYDIVE_CHANGED, type SkydiveApi, type SkydiveSnapshot } from "./shared/skydive";
 import { PHONE_CHANNEL, PHONE_CHANGED, type PhonesApi, type PhonesSnapshot } from "./shared/phones";
 import { MOBILE_CHANNEL, MOBILE_CHANGED, type MobileApi, type MobileSnapshot } from "./shared/mobile";
 import { TASK_CHANNEL, TASK_CHANGED, TASK_STREAM, TASK_PREVIEW, type TaskApi, type TaskListUpdate, type TaskPreviewUpdate, type TaskStreamUpdate } from "./shared/tasks";
@@ -453,6 +454,30 @@ const desktopApi: DesktopApi = {
   }
 };
 contextBridge.exposeInMainWorld('desktopControl', desktopApi);
+
+const skydiveApi: SkydiveApi = {
+  status: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'status'),
+  show: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'show'),
+  hide: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'hide'),
+  toggle: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'toggle'),
+  draw: input => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'draw', input),
+  erase: id => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'erase', { id }),
+  clear: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'clear'),
+  cursor: input => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'cursor', input),
+  configure: patch => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'config', patch),
+  submitPrompt: input => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'submit', input),
+  taskControl: action => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'task-control', { action }),
+  desktopControl: action => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'desktop-control', { action }),
+  setVoiceState: (active, level) => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'voice-state', { active, level }),
+  setOverlayInteractive: interactive => ipcRenderer.send('skydive:overlay-interactive', Boolean(interactive)),
+  openMainWindow: () => ipcRenderer.invoke(SKYDIVE_CHANNEL, 'open-main'),
+  onChanged: listener => {
+    const handler = (_event: IpcRendererEvent, snapshot: SkydiveSnapshot) => listener(snapshot);
+    ipcRenderer.on(SKYDIVE_CHANGED, handler);
+    return () => ipcRenderer.removeListener(SKYDIVE_CHANGED, handler);
+  }
+};
+contextBridge.exposeInMainWorld('skydive', skydiveApi);
 
 const gpuiApi: import('./shared/gpui').GpuiApi = {
   ready: () => ipcRenderer.invoke('profilepilot:gpui', 'ready'),

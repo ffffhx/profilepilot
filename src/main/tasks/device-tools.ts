@@ -52,19 +52,34 @@ export const electronControlSchema = z.object({
   includeImage: z.boolean().default(false)
 }).strict();
 
+export const skydiveOverlaySchema = z.object({
+  operation: z.enum(["status", "draw", "erase", "clear", "cursor"]),
+  dsl: z.string().trim().min(1).max(1000).optional(),
+  id: z.string().trim().min(1).max(120).optional(),
+  space: z.enum(["screen", "normalized", "window"]).default("screen"),
+  ttlMs: z.number().int().min(500).max(300000).optional(),
+  x: z.number().finite().optional(),
+  y: z.number().finite().optional(),
+  click: z.boolean().optional(),
+  label: z.string().max(60).optional(),
+  pace: z.enum(["balanced", "deliberate", "fast"]).optional(),
+  hide: z.boolean().optional()
+}).strict();
+
 export function isMutatingDeviceTool(toolName: string, rawArgs: unknown): boolean {
   const op = (rawArgs as { operation?: string } | undefined)?.operation || "";
+  if (toolName === "skydive_overlay") return false;
   if (toolName === "phone_control") return !["list", "readiness", "snapshot", "screenshot"].includes(op);
   if (toolName === "desktop_control") return !["status", "windows", "observe", "screenshot"].includes(op);
   if (toolName === "electron_control") return !["list", "inspect", "logs", "snapshot", "screenshot"].includes(op);
   return true;
 }
 
-export function devicePermissionScope(toolName: "phone_control" | "desktop_control" | "electron_control", rawArgs: unknown): { kind: "device"; scope: string; label: string } {
+export function devicePermissionScope(toolName: "phone_control" | "desktop_control" | "electron_control" | "skydive_overlay", rawArgs: unknown): { kind: "device"; scope: string; label: string } {
   const args = (rawArgs && typeof rawArgs === "object" ? rawArgs : {}) as Record<string, unknown>;
   const operation = String(args.operation || "action");
-  const target = String(args.deviceId || args.windowId || args.target || args.port || "default").slice(0, 120);
-  const labelPrefix = toolName === "phone_control" ? "手机控制" : toolName === "desktop_control" ? "桌面控制" : "本机应用控制";
+  const target = String(args.deviceId || args.windowId || args.target || args.port || args.id || "default").slice(0, 120);
+  const labelPrefix = toolName === "phone_control" ? "手机控制" : toolName === "desktop_control" ? "桌面控制" : toolName === "skydive_overlay" ? "Skydive 屏幕标注" : "本机应用控制";
   return {
     kind: "device",
     scope: JSON.stringify([toolName, target, operation]),
@@ -120,7 +135,7 @@ export interface DeviceToolOptions {
 
 export async function executeDeviceTool(
   task: BrowserTask,
-  toolName: "phone_control" | "desktop_control" | "electron_control",
+  toolName: "phone_control" | "desktop_control" | "electron_control" | "skydive_overlay",
   rawArgs: unknown,
   options: DeviceToolOptions
 ): Promise<{ isError: boolean; content: any[]; snapshotText?: string; summary: string }> {
@@ -252,6 +267,41 @@ export async function executeDeviceTool(
     }
     const res = parseCliJson(await invoke(["desktop", op, "--session", taskSession, "--json"]));
     return { isError: !res.ok, content: [{ type: "text", text: res.text }], summary: `桌面会话 ${op}` };
+  }
+
+  if (toolName === "skydive_overlay") {
+    const input = skydiveOverlaySchema.parse(rawArgs);
+    const op = input.operation;
+    if (op === "status") {
+      const res = parseCliJson(await invoke(["skydive", "status", "--json"]));
+      return { isError: !res.ok, content: [{ type: "text", text: res.text }], snapshotText: res.ok ? res.text : undefined, summary: "查询 Skydive 屏幕标注状态" };
+    }
+    if (op === "clear") {
+      const res = parseCliJson(await invoke(["skydive", "clear", "--json"]));
+      return { isError: !res.ok, content: [{ type: "text", text: res.text }], summary: "清除全部 Skydive 屏幕标注" };
+    }
+    if (op === "erase") {
+      if (!input.id) throw new Error("skydive_overlay(erase) 需要标注 id。");
+      const res = parseCliJson(await invoke(["skydive", "erase", input.id, "--json"]));
+      return { isError: !res.ok, content: [{ type: "text", text: res.text }], summary: `移除 Skydive 标注 ${input.id}` };
+    }
+    if (op === "draw") {
+      if (!input.dsl) throw new Error("skydive_overlay(draw) 需要 dsl 命令（例如 'circle 500,500,80 #3566F0 id focus'）。");
+      const args = ["skydive", "draw", input.dsl, "--space", input.space, ...(input.ttlMs ? ["--ttl-ms", String(input.ttlMs)] : []), "--json"];
+      const res = parseCliJson(await invoke(args));
+      return { isError: !res.ok, content: [{ type: "text", text: res.text }], summary: `绘制 Skydive 屏幕标注` };
+    }
+    const cursorArgs = ["skydive", "cursor", "--space", input.space, "--json"];
+    if (input.hide) cursorArgs.push("--hide");
+    else {
+      if (input.x === undefined || input.y === undefined) throw new Error("skydive_overlay(cursor) 需要 x 和 y 坐标（或 hide=true）。");
+      cursorArgs.push("--x", String(input.x), "--y", String(input.y));
+    }
+    if (input.click) cursorArgs.push("--click");
+    if (input.label) cursorArgs.push("--label", input.label);
+    if (input.pace) cursorArgs.push("--pace", input.pace);
+    const res = parseCliJson(await invoke(cursorArgs));
+    return { isError: !res.ok, content: [{ type: "text", text: res.text }], summary: input.hide ? "隐藏 Skydive 光标" : "更新 Skydive 光标位置" };
   }
 
   const input = electronControlSchema.parse(rawArgs);

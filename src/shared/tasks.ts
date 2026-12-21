@@ -60,7 +60,7 @@ export interface TaskDecision {
   id: string; kind: "question" | "confirmation" | "handoff"; title: string;
   details: string; action?: BrowserAction; observationVersion?: string; createdAt: string;
   terminal?: { command: string; summary: string; runtime: "shell" | "node"; cwd: string; background: boolean; timeout_ms: number; yield_ms: number };
-  deviceTool?: { name: "phone_control" | "desktop_control" | "electron_control"; args: Record<string, unknown>; summary: string };
+  deviceTool?: { name: "phone_control" | "desktop_control" | "electron_control" | "skydive_overlay"; args: Record<string, unknown>; summary: string };
   exportResult?: { name: string; format: "csv" | "json" | "markdown" | "html"; columns: string[]; rows: Array<Array<string | number | boolean | null>>; text: string };
   permissionScope?: { kind: "browser" | "terminal" | "device"; scope: string; label: string };
 }

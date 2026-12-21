@@ -9,7 +9,7 @@ import { DesktopService, type DesktopServiceOptions } from './service';
 import { captureDesktopWindow } from './capture';
 import { DesktopControlNotice, computeNoticePosition, type NoticeRect } from './notice';
 
-export function registerDesktop(options: Pick<DesktopServiceOptions, 'admission' | 'inputObserver'> = {},
+export function registerDesktop(options: Pick<DesktopServiceOptions, 'admission' | 'inputObserver' | 'onPointerActivity'> = {},
   menuNotice?: (status: DesktopStatus) => void): DesktopService {
   let notice: DesktopControlNotice | undefined;
   let closing = false;

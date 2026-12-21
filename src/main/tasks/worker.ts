@@ -8,7 +8,7 @@ import { browserActionSchema } from "./browser";
 import { providerEnvironment } from "./provider";
 import { sdkExecutable } from "./runtime";
 import { terminalRunSchema, terminalReadSchema, terminalStopSchema } from "./terminal";
-import { phoneControlSchema, desktopControlSchema, electronControlSchema } from "./device-tools";
+import { phoneControlSchema, desktopControlSchema, electronControlSchema, skydiveOverlaySchema } from "./device-tools";
 import { HOST_PRICING_ENV, managedPriceVersion, providerPricing } from "./pricing";
 import { taskModelContext } from "./model-context";
 import { SdkTaskHistory } from "./sdk-history";
@@ -81,7 +81,7 @@ plan 更新用户可读步骤；有批量项目时逐项 update_item，独立失
 历史 assistant 回复和“上次执行结果”的概括可能有错，不能视为原始证据；继续对话时不要把以前的推断升级为事实。特别是发布时间：若既有上下文没有逐条对应的计算记录，只能保留页面原先显示的时间并说明无法统一核实，不能概括成“X 的结果都经过 ID 推算且在 24 小时内”。纠正历史概括时不需要违反用户禁止浏览器的要求。
 纯问答、改写、解释或比较已有结果且用户没有要求外部操作时直接回答，调用 finish(status="completed",responseOnly=true,evidence=[],remaining=[]) 标为已回答。本轮访问过浏览器（包括观察、读页面、列标签）、执行终端或写文件时不能使用纯回答完成。历史有待核查外部操作也允许本轮回答，后端会保留 needsReconciliation、回执、批量项目，并在 result.remaining 列出历史待核查事项；回答完成不代表外部任务核实成功。严格遵守本轮禁止浏览器、终端或文件的约束，即使历史目标要求浏览器也不能擅自补做。不要为纯问答制造证据，不要调用 echo、浏览器、reconcile 或写文件来满足旧状态。遇到归档错误时报告错误，不要违背用户的禁止操作要求。
 外部任务没有证据时报告 partial 和 remaining；操作结果不明要标记 uncertain。你的解释不能代替外部任务的验证证据。
-你还可以按任务需要使用多端设备工具：phone_control（已连接的 Android/iPhone 手机或模拟器，先 list/readiness 与 start 建立会话再 snapshot/click/fill/scroll）、desktop_control（本机桌面窗口，默认 mode="background" 后台观察与控件调用，不抢用户焦点）、electron_control（已接入的本机 Electron 应用，优先 snapshot 获取语义引用）。任何设备由用户或其他控制者占用时禁止强抢控制权；完成证据可逐字引用设备快照、页面快照或终端验证输出。`;
+你还可以按任务需要使用多端设备工具：phone_control（已连接的 Android/iPhone 手机或模拟器，先 list/readiness 与 start 建立会话再 snapshot/click/fill/scroll）、desktop_control（本机桌面窗口，默认 mode="background" 后台观察与控件调用，不抢用户焦点）、electron_control（已接入的本机 Electron 应用，优先 snapshot 获取语义引用）、skydive_overlay（在桌面上绘制非侵入的点击穿透圈选/箭头/玻璃卡片/标签提示或展示 Agent 光标，仅作视觉引导不注入系统输入）。任何设备由用户或其他控制者占用时禁止强抢控制权；完成证据可逐字引用设备快照、页面快照或终端验证输出。`;
 
 export function taskSystemPrompt(task: BrowserTask): string {
   let prompt = TASK_SYSTEM_PROMPT + "\n" + COLLABORATION_PROMPT;
@@ -121,6 +121,7 @@ async function run(input: WorkerStart): Promise<void> {
       sdk.tool("phone_control", "发现并控制已连接的 Android/iPhone 手机或模拟器（list/readiness/start/snapshot/screenshot/click/fill/scroll/tap/swipe/text/key/pause/resume/stop）。操作前先 list 并 start 建立当前任务会话；其他控制者占用时禁止抢夺。", phoneControlSchema.shape, args => rpc("phone_control", args)),
       sdk.tool("desktop_control", "观察并控制本机桌面原生窗口（status/windows/claim/select/observe/screenshot/action/handoff/resume/complete/release）。默认使用 background 模式后台观察与操作，避免抢占用户前台窗口焦点。", desktopControlSchema.shape, args => rpc("desktop_control", args)),
       sdk.tool("electron_control", "发现并控制已接入的本机 Electron 应用（list/inspect/connect/logs/snapshot/screenshot/click/fill/press/scroll/handoff/complete）。优先使用 snapshot 获取语义引用，后台执行不抢前台。", electronControlSchema.shape, args => rpc("electron_control", args)),
+      sdk.tool("skydive_overlay", "在桌面上绘制点击穿透的 Skydive 屏幕标注（circle/rect/line/arrow/platter/polyline/label/erase/clear）或移动 Agent 视觉光标，用于向用户高亮引导目标位置，不会干扰鼠标键盘操作。", skydiveOverlaySchema.shape, args => rpc("skydive_overlay", args)),
       sdk.tool("tabs", "列出浏览器标签页。", {}, (args) => rpc("tabs", args)),
       sdk.tool("verify_account", "记录页面中可见的当前登录账号。", { account: z.string(), evidence: z.string() }, (args) => rpc("verify_account", args)),
       sdk.tool("reconcile", "中断恢复后，用已观察的记录页或回执核查此前操作。", { receiptId: z.string(), outcome: z.enum(["completed", "not_completed", "uncertain"]), evidence: z.string() }, (args) => rpc("reconcile", args)),

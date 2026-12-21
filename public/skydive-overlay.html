@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>ProfilePilot · Skydive Overlay</title>
+  <link rel="stylesheet" href="./skydive.css">
+</head>
+<body class="skydive-overlay-body">
+  <canvas id="skydive-ink-canvas"></canvas>
+  <div id="skydive-platters"></div>
+  <div id="skydive-labels"></div>
+  <div id="skydive-agent-cursor" class="skydive-agent-cursor" hidden>
+    <svg class="skydive-cursor-svg" width="28" height="28" viewBox="0 0 28 28" fill="none">
+      <defs>
+        <linearGradient id="skydiveCursorGrad" x1="3" y1="3" x2="23" y2="23" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#60A5FA"/>
+          <stop offset="55%" stop-color="#3566F0"/>
+          <stop offset="100%" stop-color="#1D4ED8"/>
+        </linearGradient>
+      </defs>
+      <path d="M4.5 3.5L23 12.2L14.8 14.9L11.8 23.2L4.5 3.5Z" fill="url(#skydiveCursorGrad)" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/>
+    </svg>
+    <span id="skydive-cursor-badge" class="skydive-cursor-badge" hidden></span>
+  </div>
+  <div id="skydive-overlay-dismiss" class="skydive-overlay-dismiss" hidden>
+    <span class="skydive-dismiss-dot"></span>
+    <span id="skydive-dismiss-text">Skydive 标注 (0)</span>
+    <button id="skydive-dismiss-btn" type="button">清除</button>
+  </div>
+  <script src="../dist/browser/skydive-overlay.js"></script>
+</body>
+</html>

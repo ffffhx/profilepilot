@@ -1,4 +1,5 @@
 import type { DesktopStatus, DesktopWindow, DesktopReturnExpectation } from '../shared/desktop';
+import type { SkydivePointerPace, SkydiveSnapshot } from '../shared/skydive';
 import { workspaceIdentityBar, workspaceSwitcher, refreshWorkspaceSwitcher } from './workspace-switcher';
 import { pcControlTabs } from './pc-control';
 import { onWorkspaceVisibilityChanged } from './workspace-lifecycle';
@@ -12,6 +13,26 @@ root.innerHTML = `${workspaceSwitcher('desktop')}${workspaceIdentityBar()}
   <div class="desktop-shell">
     <header class="desktop-header pc-control-header"><div class="pc-control-brand"><h1>控制台</h1><p>查看桌面窗口，让 Agent 操作本机桌面</p></div><div class="pc-control-actions"><button id="desktop-refresh">${renderButtonLabel(false, '刷新窗口', '刷新中…')}</button></div></header>
     ${pcControlTabs('desktop')}
+    <section class="skydive-bar" id="skydive-bar" hidden>
+      <div class="skydive-bar-info">
+        <span class="skydive-bar-dot" aria-hidden="true"></span>
+        <div>
+          <strong>Skydive 浮窗与屏幕标注</strong>
+          <small id="skydive-bar-meta">快捷呼出 Blossom 浮窗、屏幕 Ink 标注与 Agent 共享光标</small>
+        </div>
+      </div>
+      <div class="skydive-bar-actions">
+        <button id="skydive-summon-btn" type="button">呼出浮窗 <span id="skydive-shortcut-tag">Alt+Space</span></button>
+        <button id="skydive-demo-ink-btn" type="button">标注示例</button>
+        <button id="skydive-clear-ink-btn" type="button" hidden>清除标注 (<span id="skydive-bar-ink-count">0</span>)</button>
+        <label class="skydive-bar-toggle"><input id="skydive-cursor-toggle" type="checkbox" checked> Agent 光标</label>
+        <select id="skydive-pace-select" title="Agent 光标移动节奏">
+          <option value="balanced">Balanced</option>
+          <option value="deliberate">Deliberate</option>
+          <option value="fast">Fast</option>
+        </select>
+      </div>
+    </section>
     <div id="desktop-session" hidden><div class="desktop-session-summary"><span></span><p id="desktop-pause-reason" hidden></p></div><button data-control="takeover">接管</button><button data-control="return">交还控制</button><button data-control="stop">停止</button></div>
     <p id="desktop-error" role="alert" hidden></p>
     <main class="desktop-layout">
@@ -158,3 +179,45 @@ const statusTimer = setInterval(refreshStatus, 1500);
 window.addEventListener('pagehide', () => { clearInterval(statusTimer); statusFeed.dispose(); }, { once: true });
 onWorkspaceVisibilityChanged(refreshStatus);
 void refresh();
+
+// ===== Skydive Bar Integration =====
+const skydiveApi = window.skydive;
+if (skydiveApi) {
+  const bar = element('skydive-bar');
+  const meta = element('skydive-bar-meta');
+  const shortcutTag = element('skydive-shortcut-tag');
+  const summonBtn = element('skydive-summon-btn') as HTMLButtonElement;
+  const demoInkBtn = element('skydive-demo-ink-btn') as HTMLButtonElement;
+  const clearInkBtn = element('skydive-clear-ink-btn') as HTMLButtonElement;
+  const inkCount = element('skydive-bar-ink-count');
+  const cursorToggle = element('skydive-cursor-toggle') as HTMLInputElement;
+  const paceSelect = element('skydive-pace-select') as HTMLSelectElement;
+  bar.hidden = false;
+
+  const renderSkydiveBar = (snap: SkydiveSnapshot) => {
+    shortcutTag.textContent = snap.shortcut;
+    const count = snap.drawings.length;
+    clearInkBtn.hidden = count === 0;
+    inkCount.textContent = String(count);
+    cursorToggle.checked = snap.cursorEnabled;
+    if (paceSelect.value !== snap.pace) paceSelect.value = snap.pace;
+    meta.textContent = `状态：${snap.mode} · 快捷键 ${snap.shortcut}${snap.shortcutRegistered ? '（已注册）' : ''} · 屏幕标注 ${count} 条`;
+  };
+
+  summonBtn.onclick = () => void skydiveApi.toggle().then(renderSkydiveBar).catch(error);
+  demoInkBtn.onclick = async () => {
+    try {
+      await skydiveApi.draw({ dsl: 'platter 320,160,680,310 tint #3566F0 radius 20 id demo-card', space: 'normalized', ttlMs: 12000 });
+      await skydiveApi.draw({ dsl: 'circle 500,235,44 #3566F0 width 4 id demo-ring', space: 'normalized', ttlMs: 12000 });
+      const snap = await skydiveApi.draw({ dsl: 'label 500,150 #3566F0 emphasized id demo-label : Skydive 屏幕标注已就绪（点击穿透）', space: 'normalized', ttlMs: 12000 });
+      renderSkydiveBar(snap);
+    } catch (cause) { error(cause); }
+  };
+  clearInkBtn.onclick = () => void skydiveApi.clear().then(renderSkydiveBar).catch(error);
+  cursorToggle.onchange = () => void skydiveApi.configure({ cursorEnabled: cursorToggle.checked }).then(renderSkydiveBar).catch(error);
+  paceSelect.onchange = () => void skydiveApi.configure({ pace: paceSelect.value as SkydivePointerPace }).then(renderSkydiveBar).catch(error);
+
+  const unsubscribeSkydive = skydiveApi.onChanged(renderSkydiveBar);
+  window.addEventListener('pagehide', () => unsubscribeSkydive(), { once: true });
+  void skydiveApi.status().then(renderSkydiveBar).catch(() => undefined);
+}

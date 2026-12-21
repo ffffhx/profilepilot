@@ -11,6 +11,7 @@ import { runBrowserCli } from "./browser-cli";
 import { runElectronCli } from "./electron-cli";
 import { runRemoteCli } from "./remote-control-cli";
 import { runDesktopCli } from "./desktop/cli";
+import { runSkydiveCli } from "./skydive/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
 import path from "node:path";
@@ -131,6 +132,7 @@ async function runProfilePilotCommand(args: string[], io: Pick<NodeJS.Process, "
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
   if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io, runtime.stdin, effectiveHomeDir);
   if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin, effectiveHomeDir);
+  if (args[0] === "skydive") return runSkydiveCli(args.slice(1), runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin);
   const phoneAdb = args[0] === "phone" && args[1] === "adb";
   if (args[0] === "adb" || phoneAdb || args[0] === "phone" && args[1] === "wrap") {
     const request = runtime.request || (command => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, phoneWrapperRequestTimeout(command)));
@@ -880,6 +882,7 @@ function helpText(): string {
   ppilot browser profile <操作>               Profile 查询、创建、重命名、配置、启动、停止、删除
   ppilot electron --help                      Electron 应用窗口控制与会话说明
   ppilot desktop --help                       本机 Windows / macOS 桌面、原生窗口与控件
+  ppilot skydive --help                       Skydive 浮窗（Blossom）、屏幕标注（Ink）与 Agent 光标
   ppilot gpui --help                          GPUI 应用元素树、交互、截图与性能调试
   ppilot remote --help                        远程电脑、浏览器、Electron 与 Windows 控件
   ppilot phone --help                         ppilot phone CLI：Android / iPhone 设备、会话与手机控制

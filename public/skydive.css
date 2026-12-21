@@ -1,0 +1,522 @@
+* {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ===== Blossom Floating Glass Launcher ===== */
+.skydive-launcher-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px;
+}
+
+.skydive-shell {
+  width: 100%;
+  height: 100%;
+}
+
+.skydive-glass-card {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 22px;
+  background: linear-gradient(155deg, rgba(247, 250, 255, 0.88), rgba(232, 240, 254, 0.80));
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.78);
+  box-shadow:
+    0 16px 42px rgba(15, 23, 42, 0.20),
+    0 2px 8px rgba(53, 102, 240, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  color: #0f172a;
+}
+
+@media (prefers-color-scheme: dark) {
+  .skydive-glass-card {
+    background: linear-gradient(155deg, rgba(22, 28, 42, 0.86), rgba(15, 21, 34, 0.82));
+    border-color: rgba(148, 163, 184, 0.28);
+    box-shadow:
+      0 18px 46px rgba(0, 0, 0, 0.45),
+      0 0 24px rgba(53, 102, 240, 0.18),
+      inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    color: #f8fafc;
+  }
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.skydive-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.skydive-orb-wrap {
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 14px rgba(53, 102, 240, 0.28);
+}
+
+#blossom-canvas {
+  width: 44px;
+  height: 44px;
+  display: block;
+}
+
+.skydive-title-block {
+  flex: 1;
+  min-width: 0;
+}
+
+.skydive-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skydive-brand {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.skydive-mode-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(53, 102, 240, 0.14);
+  color: #2554d6;
+}
+
+.skydive-shell[data-mode="working"] .skydive-mode-pill {
+  background: rgba(16, 185, 129, 0.16);
+  color: #059669;
+}
+
+.skydive-shell[data-mode="listening"] .skydive-mode-pill {
+  background: rgba(53, 102, 240, 0.24);
+  color: #1d4ed8;
+}
+
+.skydive-shell[data-mode="paused"] .skydive-mode-pill {
+  background: rgba(245, 158, 11, 0.20);
+  color: #b45309;
+}
+
+.skydive-shortcut-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(100, 116, 139, 0.28);
+  color: #64748b;
+}
+
+.skydive-subtitle {
+  font-size: 11px;
+  color: #64748b;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .skydive-mode-pill { color: #93c5fd; background: rgba(59, 130, 246, 0.22); }
+  .skydive-subtitle, .skydive-shortcut-badge { color: #94a3b8; }
+}
+
+.skydive-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.skydive-icon-btn,
+.skydive-chip-btn {
+  border: 1px solid rgba(100, 116, 139, 0.22);
+  background: rgba(255, 255, 255, 0.56);
+  color: inherit;
+  border-radius: 999px;
+  cursor: pointer;
+  font-size: 12px;
+  height: 26px;
+  padding: 0 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.skydive-icon-btn {
+  width: 26px;
+  padding: 0;
+}
+
+.skydive-icon-btn:hover,
+.skydive-chip-btn:hover {
+  background: rgba(53, 102, 240, 0.16);
+}
+
+@media (prefers-color-scheme: dark) {
+  .skydive-icon-btn, .skydive-chip-btn {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(148, 163, 184, 0.24);
+  }
+}
+
+.skydive-working-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 12px;
+  background: rgba(53, 102, 240, 0.10);
+  border: 1px solid rgba(53, 102, 240, 0.22);
+  font-size: 12px;
+}
+
+.skydive-working-pill[hidden] {
+  display: none;
+}
+
+.skydive-working-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+#skydive-working-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.skydive-working-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #3566F0;
+  flex-shrink: 0;
+  animation: skydivePulse 1.4s ease-in-out infinite;
+}
+
+@keyframes skydivePulse {
+  0%, 100% { transform: scale(1); opacity: 0.9; }
+  50% { transform: scale(1.35); opacity: 0.45; }
+}
+
+.skydive-working-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.skydive-mini-btn {
+  border: none;
+  border-radius: 8px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  background: rgba(255, 255, 255, 0.72);
+  color: #1e293b;
+}
+
+.skydive-mini-btn.danger {
+  background: rgba(239, 68, 68, 0.16);
+  color: #dc2626;
+}
+
+.skydive-composer-row {
+  flex: 1;
+  display: flex;
+}
+
+#skydive-input {
+  width: 100%;
+  resize: none;
+  border: 1px solid rgba(53, 102, 240, 0.20);
+  border-radius: 14px;
+  padding: 9px 12px;
+  font-size: 13.5px;
+  line-height: 1.42;
+  background: rgba(255, 255, 255, 0.68);
+  color: inherit;
+  outline: none;
+  font-family: inherit;
+}
+
+#skydive-input:focus {
+  border-color: #3566F0;
+  box-shadow: 0 0 0 3px rgba(53, 102, 240, 0.16);
+}
+
+@media (prefers-color-scheme: dark) {
+  #skydive-input {
+    background: rgba(15, 23, 42, 0.56);
+    border-color: rgba(148, 163, 184, 0.25);
+  }
+}
+
+.skydive-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.skydive-controls-left,
+.skydive-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.skydive-select {
+  height: 28px;
+  border-radius: 9px;
+  border: 1px solid rgba(100, 116, 139, 0.24);
+  background: rgba(255, 255, 255, 0.62);
+  color: inherit;
+  font-size: 11.5px;
+  padding: 0 8px;
+  max-width: 150px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .skydive-select {
+    background: rgba(30, 41, 59, 0.72);
+  }
+}
+
+.skydive-toggle-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  padding: 0 8px;
+  height: 28px;
+  border-radius: 9px;
+  border: 1px solid rgba(100, 116, 139, 0.22);
+  cursor: pointer;
+  user-select: none;
+}
+
+.skydive-voice-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(53, 102, 240, 0.30);
+  background: rgba(53, 102, 240, 0.10);
+  color: #2554d6;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.skydive-voice-btn.active {
+  background: #3566F0;
+  color: #ffffff;
+  border-color: #3566F0;
+}
+
+.skydive-voice-btn .mic-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.skydive-send-btn {
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(135deg, #3566F0, #2563EB);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 3px 10px rgba(53, 102, 240, 0.32);
+}
+
+.skydive-send-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.skydive-error {
+  font-size: 11.5px;
+  color: #dc2626;
+  padding: 2px 4px;
+}
+
+/* ===== Full-Screen Ink & Shared-Control Overlay ===== */
+.skydive-overlay-body {
+  position: relative;
+  pointer-events: none;
+}
+
+#skydive-ink-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+}
+
+#skydive-platters,
+#skydive-labels {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.skydive-platter {
+  position: fixed;
+  backdrop-filter: blur(14px) saturate(140%);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  border: 1.5px solid rgba(255, 255, 255, 0.55);
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+  pointer-events: none;
+  animation: skydivePlatterIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes skydivePlatterIn {
+  from { opacity: 0; transform: scale(0.96); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+.skydive-ink-label {
+  position: fixed;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.84);
+  color: #ffffff;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: pre-wrap;
+  max-width: 360px;
+  border: 1.5px solid rgba(255, 255, 255, 0.25);
+  box-shadow: 0 8px 22px rgba(15, 23, 42, 0.28);
+  transform: translate(-50%, -100%);
+  pointer-events: none;
+  animation: skydiveLabelIn 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.skydive-ink-label.emphasized {
+  box-shadow: 0 10px 26px rgba(53, 102, 240, 0.42);
+}
+
+@keyframes skydiveLabelIn {
+  from { opacity: 0; transform: translate(-50%, -86%) scale(0.92); }
+  to { opacity: 1; transform: translate(-50%, -100%) scale(1); }
+}
+
+.skydive-agent-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 40;
+  pointer-events: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  filter: drop-shadow(0 4px 10px rgba(15, 23, 42, 0.32));
+  will-change: transform;
+}
+
+.skydive-agent-cursor[hidden] {
+  display: none;
+}
+
+.skydive-cursor-badge {
+  margin-top: 14px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(53, 102, 240, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 4px 12px rgba(53, 102, 240, 0.35);
+}
+
+.skydive-overlay-dismiss {
+  position: fixed;
+  top: 18px;
+  right: 22px;
+  z-index: 60;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px 12px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #f8fafc;
+  font-size: 12px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.28);
+}
+
+.skydive-overlay-dismiss[hidden] {
+  display: none;
+}
+
+.skydive-dismiss-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #60a5fa;
+}
+
+#skydive-dismiss-btn {
+  border: none;
+  border-radius: 999px;
+  padding: 3px 10px;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+#skydive-dismiss-btn:hover {
+  background: rgba(239, 68, 68, 0.78);
+}

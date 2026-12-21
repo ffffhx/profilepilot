@@ -43,3 +43,15 @@ button:focus-visible { outline: 2px solid #2676ee; outline-offset: 2px; }
 .desktop-notice-actions { display: flex; align-items: center; gap: 8px; }
 .desktop-notice-actions button { padding: 4px 12px; } .desktop-notice-actions small { color: var(--desktop-muted); margin-left: auto; }
 @media (max-width: 850px) { .desktop-layout { grid-template-columns: 1fr; } #desktop-windows { max-height: 260px; } }
+.skydive-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 12px 16px; margin-bottom: 16px; border: 1px solid rgba(53, 102, 240, 0.24); border-radius: 10px; background: linear-gradient(135deg, rgba(53, 102, 240, 0.07), rgba(56, 189, 248, 0.05)); }
+.skydive-bar-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.skydive-bar-info strong { display: block; font-size: 14px; font-weight: 600; }
+.skydive-bar-info small { display: block; font-size: 12px; color: var(--desktop-muted); }
+.skydive-bar-dot { width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0; background: radial-gradient(circle at 35% 35%, #93c5fd, #3566f0 70%); box-shadow: 0 0 10px rgba(53, 102, 240, 0.45); }
+.skydive-bar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.skydive-bar-actions button { padding: 6px 11px; font-size: 12.5px; }
+#skydive-summon-btn { background: #3566f0; color: #fff; border-color: #3566f0; }
+#skydive-summon-btn:hover { background: #2554d6; }
+#skydive-shortcut-tag { opacity: 0.85; font-size: 11px; margin-left: 4px; }
+.skydive-bar-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--desktop-text); user-select: none; }
+#skydive-pace-select { font: inherit; font-size: 12.5px; padding: 5px 8px; border: 1px solid var(--desktop-line); border-radius: 7px; background: var(--desktop-bg); color: var(--desktop-text); }

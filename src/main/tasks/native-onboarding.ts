@@ -18,6 +18,11 @@ export class NativeOnboarding {
     for (const state of this.driver?.maintenanceStates?.() || []) states.set(state.profileId, state);
     return [...states.values()];
   }
+  // The page render and the /status poll must report the same state: the first poll after a
+  // (re)load would otherwise swap the message and move the layout under the user's pointer.
+  private snapshot(ticket: { profileId: string; progress: InstallProgress }): InstallProgress {
+    return this.driver?.maintenanceStates?.().find(s => s.profileId === ticket.profileId) || ticket.progress;
+  }
   create(port: number, code: string, profileName: string, expiresAt: string, profileId = ""): string {
     for (const [id, item] of this.tickets) if (item.expiresAt <= Date.now() || (profileId && item.profileId === profileId)) {
       item.controller?.abort(); clearTimeout(item.timer); this.tickets.delete(id);
@@ -95,7 +100,7 @@ export class NativeOnboarding {
       return;
     }
     if (req.method !== "GET" && !(action === "/pair" && req.method === "POST")) { res.writeHead(403); res.end(); return; }
-    if (action === "/status") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(this.driver?.maintenanceStates?.().find(s => s.profileId === ticket.profileId) || ticket.progress)); return; }
+    if (action === "/status") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(this.snapshot(ticket))); return; }
     if (action === "/pair") {
       if (req.headers.origin !== `chrome-extension://${this.extensionId}` || ticket.delivered || ticket.progress.stage === "connected") { res.writeHead(403); res.end(); return; }
       if (ticket.progress.stage === "cancelled") { res.writeHead(410); res.end(); return; }
@@ -109,6 +114,7 @@ export class NativeOnboarding {
     const storeUrl = nativeExtensionStoreUrl(this.extensionId);
     const nonce = randomBytes(16).toString("base64");
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'` });
-    res.end(nativeOnboardingPage(ticket.profileName, ticket.progress.message, storeUrl, nonce));
+    const current = this.snapshot(ticket);
+    res.end(nativeOnboardingPage(ticket.profileName, current.message, storeUrl, nonce, { stage: current.stage, extensionPath: current.extensionPath }));
   }
 }

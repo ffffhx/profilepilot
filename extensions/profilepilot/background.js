@@ -1654,6 +1654,9 @@ async function connect() {
       connectionLog('socket-close', { port: config?.port, closeCode: event?.code, wasClean: event?.wasClean, authenticated });
       authenticated = false;
       if (event?.code === 4001) connectionError = '配对码已失效或连接已撤销，请断开配对后生成新码。';
+      // 4004: the token is valid but the service could not save it. Keep the pairing
+      // and keep retrying; re-pairing cannot help until the service can use the store.
+      if (event?.code === 4004) connectionError = '配对码有效，但 ProfilePilot 浏览器服务无法写入系统安全存储（macOS 钥匙串）。请重启浏览器服务（ppilot browser service stop 后再 start），系统询问钥匙串权限时选择“始终允许”；扩展会自动重连，无需重新配对。';
       if (event?.code === 4009) connectionError = '这个 Profile 已有扩展连接，请检查是否选错了 Chrome Profile。';
       socket = undefined; clearInterval(heartbeat); settleHandshake();
       for (const pending of uiPending.values()) { clearTimeout(pending.timer); pending.reject(new Error('浏览器服务连接中断，请检查任务是否已提交。')); }

@@ -11,7 +11,17 @@ import { BrowserDebugSession } from '../browser-debug/session';
 import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
 import { runBrowserAssertions } from '../native-control/assert';
+import { BrowserTabRecorder, isFfmpegAvailable, type RecordFormat } from '../native-control/recorder';
 import { splitLongFlag } from '../cli-flag-parser';
+import {
+  buildElementCropRectScript,
+  buildRedlineCleanupScript,
+  buildRedlineInjectScript,
+  loadRedlineSpecFromInputs,
+  parseContextPadding,
+  type RedlineInjectResult,
+  type RedlineRect
+} from '../browser-media/redline';
 
 const OBSERVE_AFTER_COMMAND = new Set(['action', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
@@ -78,14 +88,18 @@ export class BrowserEngine {
   private debugSessionId?: string;
   private debugTarget?: string;
   private debugAllowed = true;
+  private recorder?: BrowserTabRecorder;
+  private recordSessionId?: string;
+  private recordTarget?: string;
   private viewportSessions = new Map<Page, string>();
   private controlEpoch = 0;
-  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed'); }
+  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed'); }
 
   async disconnect(): Promise<void> {
     this.controlEpoch++;
     this.connectionStage = "disconnected";
     this.debug?.suspend('disconnected');this.debug=undefined;this.debugSessionId=undefined;this.debugTarget=undefined;this.debugAllowed=false;
+    this.recorder?.suspend('disconnected');this.recorder=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
     this.viewportSessions.clear();
     const browser = this.browser;
     this.browser = undefined; this.context = undefined; this.page = undefined; this.frame = undefined;
@@ -105,14 +119,19 @@ export class BrowserEngine {
     this.connectionStage = "opening Gateway transport";
     const transport = await EngineTransport.connect(endpoint);
     this.transport = transport;
-    transport.onEvent(event=>this.debug?.event(event));
+    transport.onEvent(event => {
+      this.debug?.event(event);
+      if (this.recordSessionId && event.sessionId === this.recordSessionId) {
+        this.recorder?.onCdpEvent(event.method, event.params);
+      }
+    });
     this.artifactsDir = await mkdtemp(path.join(os.tmpdir(), "profilepilot-browser-"));
     let browser: Browser;
     this.connectionStage = "initializing browser";
     try { browser = await chromium.connectOverCDP(transport, { timeout: 20000, noDefaults: true, artifactsDir: this.artifactsDir }); }
     catch (error) { transport.close(); this.transport = undefined; throw error; }
     this.browser = browser; this.endpoint = endpoint;
-    browser.on("disconnected", () => { if (this.browser === browser) { this.page = undefined; this.references.clear();this.debugAllowed=false;this.debug?.suspend('disconnected'); } });
+    browser.on("disconnected", () => { if (this.browser === browser) { this.page = undefined; this.references.clear();this.debugAllowed=false;this.debug?.suspend('disconnected');this.recorder?.suspend('disconnected'); } });
     const context = browser.contexts()[0];
     if (!context) { await this.disconnect(); throw new EngineError("Browser did not expose its default context"); }
     this.context = context;
@@ -177,7 +196,10 @@ export class BrowserEngine {
     return this.transport!.identifyTarget(marker, () => page.evaluate(`/* ${marker} */ 0`));
   }
   private async select(page: Page): Promise<void> {
-    if(this.page && this.page!==page)await this.detachDebug();
+    if(this.page && this.page!==page) {
+      await this.detachDebug();
+      await this.detachRecorder('target-changed');
+    }
     this.register(page); this.page = page; this.frame = page.mainFrame(); this.references.clear();
     this.selectedTargetId = await this.identifyPage(page);
     this.tabs.get(page)!.targetId = this.selectedTargetId;
@@ -186,6 +208,13 @@ export class BrowserEngine {
     this.debug?.suspend('target-changed');
     const id=this.debugSessionId;this.debugSessionId=undefined;this.debugTarget=undefined;
     if(id)await this.transport?.request('Target.detachFromTarget',{sessionId:id});
+  }
+  private async detachRecorder(reason?: string): Promise<void> {
+    if (reason) this.recorder?.suspend(reason);
+    const id = this.recordSessionId;
+    this.recordSessionId = undefined;
+    this.recordTarget = undefined;
+    if (id) await this.transport?.request("Target.detachFromTarget", { sessionId: id }).catch(() => {});
   }
   private async debugCommand(method:string,args:string[]):Promise<any>{
     const params=parseDebugArgs(method,args);
@@ -396,6 +425,7 @@ export class BrowserEngine {
           this.frame = selected; this.references.clear(); return { frame: selected.name(), url: selected.url() };
         }
       case "screenshot": return this.screenshot(args);
+      case "record": return this.record(args);
       case "pdf": {
         const destination = path.resolve(arg(0, "PDF path")); await mkdir(path.dirname(destination), { recursive: true });
         await page.pdf({ path: destination, printBackground: true }); return { path: destination };
@@ -656,29 +686,43 @@ export class BrowserEngine {
 
     switch (kind) {
       case "click":
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animateClickAt(x!, y!);
         await page.mouse.click(x!, y!, { button });
+        if (this.recorder?.hasPointerOverlay()) await page.waitForTimeout(140);
         return { pointer: "click", x: x!, y: y!, button };
       case "dblclick":
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animateClickAt(x!, y!);
         await page.mouse.dblclick(x!, y!, { button });
+        if (this.recorder?.hasPointerOverlay()) await page.waitForTimeout(140);
         return { pointer: "dblclick", x: x!, y: y!, button };
       case "move":
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(x!, y!);
         await page.mouse.move(x!, y!, { steps });
         return { pointer: "move", x: x!, y: y! };
       case "down":
-        if (x !== undefined && y !== undefined) await page.mouse.move(x, y);
+        if (x !== undefined && y !== undefined) {
+          if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(x, y);
+          await page.mouse.move(x, y);
+        }
         await page.mouse.down({ button });
         return { pointer: "down", ...(x !== undefined ? { x, y } : {}), button };
       case "up":
-        if (x !== undefined && y !== undefined) await page.mouse.move(x, y);
+        if (x !== undefined && y !== undefined) {
+          if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(x, y);
+          await page.mouse.move(x, y);
+        }
         await page.mouse.up({ button });
         return { pointer: "up", ...(x !== undefined ? { x, y } : {}), button };
       case "wheel":
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(x!, y!);
         await page.mouse.move(x!, y!);
         await page.mouse.wheel(deltaX, deltaY);
         return { pointer: "wheel", x: x!, y: y!, deltaX, deltaY };
       case "drag":
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(x!, y!);
         await page.mouse.move(x!, y!);
         await page.mouse.down({ button });
+        if (this.recorder?.hasPointerOverlay()) await this.recorder.animatePointerTo(toX!, toY!, 300);
         await page.mouse.move(toX!, toY!, { steps });
         await page.mouse.up({ button });
         return { pointer: "drag", x: x!, y: y!, toX: toX!, toY: toY! };
@@ -708,21 +752,58 @@ export class BrowserEngine {
       return { action: action.kind, actionOutcome: "completed", nextStep: "reobserve" };
     } finally { this.references.clear(); }
   }
+  private async animateLocatorForRecording(locator: Locator, kind: "click" | "move"): Promise<void> {
+    if (!this.recorder?.hasPointerOverlay()) return;
+    const box = await locator.boundingBox().catch(() => null);
+    if (!box || box.width <= 0 || box.height <= 0) return;
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    if (kind === "click") await this.recorder.animateClickAt(cx, cy);
+    else await this.recorder.animatePointerTo(cx, cy);
+  }
   private async interact(locator: Locator, verb: string, args: string[]): Promise<any> {
+    const recActive = Boolean(this.recorder?.hasPointerOverlay());
     switch (verb) {
       case "click":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
           const [popup] = await Promise.all([this.current().context.waitForEvent("page"), locator.click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] })]);
           await this.select(popup); return { url: popup.url() };
         }
-        await locator.click(); break;
-      case "dblclick": await locator.dblclick(); break;
-      case "hover": await locator.hover(); break;
-      case "focus": await locator.focus(); break;
-      case "fill": await locator.fill(required(args[0], "text")); break;
-      case "type": await locator.pressSequentially(required(args[0], "text")); break;
-      case "check": await locator.check(); break;
-      case "uncheck": await locator.uncheck(); break;
+        await locator.click();
+        if (recActive) await this.current().page.waitForTimeout(140);
+        break;
+      case "dblclick":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
+        await locator.dblclick();
+        if (recActive) await this.current().page.waitForTimeout(140);
+        break;
+      case "hover":
+        if (recActive) await this.animateLocatorForRecording(locator, "move");
+        await locator.hover();
+        break;
+      case "focus":
+        if (recActive) await this.animateLocatorForRecording(locator, "move");
+        await locator.focus();
+        break;
+      case "fill":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
+        await locator.fill(required(args[0], "text"));
+        break;
+      case "type":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
+        await locator.pressSequentially(required(args[0], "text"));
+        break;
+      case "check":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
+        await locator.check();
+        if (recActive) await this.current().page.waitForTimeout(120);
+        break;
+      case "uncheck":
+        if (recActive) await this.animateLocatorForRecording(locator, "click");
+        await locator.uncheck();
+        if (recActive) await this.current().page.waitForTimeout(120);
+        break;
       case "select": {
         const values = args.length ? args : [required(undefined, "value")];
         const controlMeta = await locator.evaluate((el) => {
@@ -909,54 +990,416 @@ export class BrowserEngine {
     await selected.evaluate(() => document.title);
     return { ...this.tabs.get(selected), url: selected.url(), title: await selected.title() };
   }
+  private async resolveRedlineSelector(selector: string, stampedTag: string, stampCounter: { value: number }): Promise<string> {
+    if (!/^@?e\d+$/.test(selector.trim())) return selector;
+    const token = `pp-${++stampCounter.value}`;
+    try {
+      await this.locator(selector.trim()).first().evaluate((el, pair) => {
+        el.setAttribute(pair.attr, pair.token);
+      }, { attr: stampedTag, token });
+      return `[${stampedTag}="${token}"]`;
+    } catch {
+      return selector;
+    }
+  }
   private async screenshot(args: string[]): Promise<any> {
     const { page, frame } = this.current();
-    const destination = path.resolve(option(args, "--output", "--out") || (args[0] && !args[0].startsWith("-") ? args[0] : path.join(option(args, "--screenshot-dir") || os.tmpdir(), `profilepilot-${randomUUID()}.png`)));
-    await mkdir(path.dirname(destination), { recursive: true });
-    const quality = option(args, "--screenshot-quality", "--quality");
-    const type = option(args, "--screenshot-format") || (/\.jpe?g$/i.test(destination) ? "jpeg" : "png");
-    if (!["png", "jpeg"].includes(type)) throw new EngineError("Invalid screenshot format");
-    const overlayId = `profilepilot-screenshot-${randomUUID()}`;
-    let snapshot: Awaited<ReturnType<EngineReferences["snapshot"]>> | undefined;
-    if (has(args, "--annotate")) {
-      snapshot = await this.references.snapshot(page, frame, []);
-      const boxes = await this.references.boxes(page);
-      await page.evaluate(({ id, boxes }) => {
-        const root = document.createElement("div");
-        root.id = id;
-        root.dataset.profilepilotOverlay = "screenshot";
-        const shadow = root.attachShadow({ mode: "open" });
-        const rules: string[] = [
-          ":host { position: absolute !important; left: 0 !important; top: 0 !important; width: 0 !important; height: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; overflow: visible !important; }",
-          ".pp-ann-box { position: absolute; border: 2px solid #e11d48; box-sizing: border-box; pointer-events: none; }",
-          ".pp-ann-label { position: absolute; left: 0; top: 0; font: 12px/1.2 sans-serif; background: #e11d48; color: #ffffff; padding: 2px 4px; white-space: nowrap; pointer-events: none; }"
-        ];
-        boxes.forEach((box, index) => {
-          const left = Math.round((box.x + window.scrollX) * 100) / 100;
-          const top = Math.round((box.y + window.scrollY) * 100) / 100;
-          const width = Math.max(0, Math.round(box.width * 100) / 100);
-          const height = Math.max(0, Math.round(box.height * 100) / 100);
-          rules.push(`.pp-ann-b${index} { left: ${left}px; top: ${top}px; width: ${width}px; height: ${height}px; }`);
-          const item = document.createElement("div");
-          item.className = `pp-ann-box pp-ann-b${index}`;
-          const label = document.createElement("span");
-          label.className = "pp-ann-label";
-          label.textContent = "@" + box.ref;
-          item.append(label);
-          shadow.append(item);
-        });
-        const sheet = new CSSStyleSheet();
-        sheet.replaceSync(rules.join("\n"));
-        shadow.adoptedStyleSheets = [sheet];
-        (document.body || document.documentElement).append(root);
-      }, { id: overlayId, boxes });
+    const invalid: (message: string) => never = (message: string) => { throw new EngineError(message, "BROWSER_INVALID_ARGUMENTS"); };
+    let outputArg: string | undefined;
+    let positionalPath: string | undefined;
+    let fullPage = false;
+    let annotate = false;
+    let qualityArg: string | undefined;
+    let formatArg: string | undefined;
+    let screenshotDir: string | undefined;
+    let selectorArg: string | undefined;
+    let containerArg: string | undefined;
+    let contextPadding: number | undefined;
+    let redlineSpecFile: string | undefined;
+    let redlineTitle: string | undefined;
+    const redlineArgs: string[] = [];
+
+    const rest = [...args];
+    while (rest.length) {
+      const arg = rest.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) {
+        if (arg.startsWith("-")) invalid(`Unsupported screenshot option: ${arg}`);
+        if (positionalPath !== undefined) invalid(`Unexpected extra screenshot argument: ${arg}`);
+        positionalPath = arg;
+        continue;
+      }
+      const key = parsed.flag;
+      const takeVal = (label = key): string => {
+        const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
+        if (val === undefined || !val.length) invalid(`${label} requires a value`);
+        return val;
+      };
+      const requireBool = () => {
+        if (parsed.hasInlineValue) invalid(`${key} does not take a value`);
+      };
+      if (key === "--output" || key === "--out") {
+        if (outputArg !== undefined) invalid("Do not specify both --output and --out");
+        outputArg = takeVal();
+      } else if (key === "--full" || key === "--full-page") {
+        requireBool(); fullPage = true;
+      } else if (key === "--annotate") {
+        requireBool(); annotate = true;
+      } else if (key === "--screenshot-quality" || key === "--quality") {
+        qualityArg = takeVal();
+      } else if (key === "--screenshot-format") {
+        formatArg = takeVal();
+      } else if (key === "--screenshot-dir") {
+        screenshotDir = takeVal();
+      } else if (key === "--selector") {
+        selectorArg = takeVal();
+      } else if (key === "--container") {
+        containerArg = takeVal();
+      } else if (key === "--context-padding") {
+        contextPadding = parseContextPadding(takeVal(), invalid);
+      } else if (key === "--redline") {
+        redlineArgs.push(takeVal());
+      } else if (key === "--redline-spec-file") {
+        redlineSpecFile = takeVal();
+      } else if (key === "--redline-title") {
+        redlineTitle = takeVal();
+      } else {
+        invalid(`Unsupported screenshot option: ${arg}`);
+      }
     }
+
+    if (outputArg !== undefined && positionalPath !== undefined) {
+      invalid("Do not specify both positional screenshot path and --output/--out");
+    }
+    const destination = path.resolve(outputArg || positionalPath || path.join(screenshotDir || os.tmpdir(), `profilepilot-${randomUUID()}.png`));
+    await mkdir(path.dirname(destination), { recursive: true });
+    const type = formatArg || (/\.jpe?g$/i.test(destination) ? "jpeg" : "png");
+    if (!["png", "jpeg"].includes(type)) throw new EngineError("Invalid screenshot format", "BROWSER_INVALID_ARGUMENTS");
+
+    const effectiveContainer = containerArg || selectorArg;
+    const redlineSpec = loadRedlineSpecFromInputs({
+      redlineArgs,
+      specFile: redlineSpecFile,
+      container: containerArg,
+      contextPadding,
+      title: redlineTitle
+    }, invalid);
+
+    const overlayId = `profilepilot-screenshot-${randomUUID()}`;
+    const redlineOverlayId = `profilepilot-redline-${randomUUID()}`;
+    const stampedAttr = `data-pp-rl-${randomUUID().slice(0, 8)}`;
+    const stampCounter = { value: 0 };
+    let snapshot: Awaited<ReturnType<EngineReferences["snapshot"]>> | undefined;
+    let redlineResult: RedlineInjectResult | undefined;
+    let clip: RedlineRect | undefined;
+
     try {
-      await page.screenshot({ path: destination, type: type as "png" | "jpeg", quality: type === "jpeg" && quality ? Number(quality) : undefined, fullPage: has(args, "--full", "--full-page") });
+      if (annotate) {
+        snapshot = await this.references.snapshot(page, frame, []);
+        const boxes = await this.references.boxes(page);
+        await page.evaluate(({ id, boxes }) => {
+          const root = document.createElement("div");
+          root.id = id;
+          root.dataset.profilepilotOverlay = "screenshot";
+          const shadow = root.attachShadow({ mode: "open" });
+          const rules: string[] = [
+            ":host { position: absolute !important; left: 0 !important; top: 0 !important; width: 0 !important; height: 0 !important; z-index: 2147483647 !important; pointer-events: none !important; overflow: visible !important; }",
+            ".pp-ann-box { position: absolute; border: 2px solid #e11d48; box-sizing: border-box; pointer-events: none; }",
+            ".pp-ann-label { position: absolute; left: 0; top: 0; font: 12px/1.2 sans-serif; background: #e11d48; color: #ffffff; padding: 2px 4px; white-space: nowrap; pointer-events: none; }"
+          ];
+          boxes.forEach((box, index) => {
+            const left = Math.round((box.x + window.scrollX) * 100) / 100;
+            const top = Math.round((box.y + window.scrollY) * 100) / 100;
+            const width = Math.max(0, Math.round(box.width * 100) / 100);
+            const height = Math.max(0, Math.round(box.height * 100) / 100);
+            rules.push(`.pp-ann-b${index} { left: ${left}px; top: ${top}px; width: ${width}px; height: ${height}px; }`);
+            const item = document.createElement("div");
+            item.className = `pp-ann-box pp-ann-b${index}`;
+            const label = document.createElement("span");
+            label.className = "pp-ann-label";
+            label.textContent = "@" + box.ref;
+            item.append(label);
+            shadow.append(item);
+          });
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync(rules.join("\n"));
+          shadow.adoptedStyleSheets = [sheet];
+          (document.body || document.documentElement).append(root);
+        }, { id: overlayId, boxes });
+      }
+
+      if (redlineSpec) {
+        const resolvedTargets = await Promise.all(
+          redlineSpec.targets.map(async (t) => ({
+            ...t,
+            selector: await this.resolveRedlineSelector(t.selector, stampedAttr, stampCounter)
+          }))
+        );
+        const resolvedGaps = redlineSpec.gaps
+          ? await Promise.all(
+              redlineSpec.gaps.map(async (g) => ({
+                ...g,
+                from: await this.resolveRedlineSelector(g.from, stampedAttr, stampCounter),
+                to: await this.resolveRedlineSelector(g.to, stampedAttr, stampCounter)
+              }))
+            )
+          : undefined;
+        const resolvedContainer = effectiveContainer
+          ? await this.resolveRedlineSelector(effectiveContainer, stampedAttr, stampCounter)
+          : redlineSpec.container
+            ? await this.resolveRedlineSelector(redlineSpec.container, stampedAttr, stampCounter)
+            : undefined;
+        const resolvedSpec = {
+          ...redlineSpec,
+          targets: resolvedTargets,
+          ...(resolvedGaps ? { gaps: resolvedGaps } : {}),
+          ...(resolvedContainer ? { container: resolvedContainer } : {})
+        };
+        const script = buildRedlineInjectScript(redlineOverlayId, resolvedSpec, {
+          fullPage,
+          scrollIntoView: !fullPage,
+          fallbackContainer: resolvedContainer,
+          explicitContextPadding: contextPadding
+        });
+        redlineResult = await page.evaluate(script) as RedlineInjectResult;
+        if (redlineResult.targetCount === 0) {
+          throw new EngineError(
+            `Redline targets not found or zero-size: ${redlineResult.missingSelectors.join(", ") || "none"}`,
+            "BROWSER_ELEMENT_NOT_FOUND"
+          );
+        }
+        // Force synchronous layout without awaiting rAF (background/occluded tabs throttle rAF).
+        await page.evaluate(() => { void document.documentElement.offsetHeight; });
+        if (redlineResult.suggestedClip) {
+          clip = redlineResult.suggestedClip;
+        }
+      } else if (effectiveContainer) {
+        const resolvedSelector = await this.resolveRedlineSelector(effectiveContainer, stampedAttr, stampCounter);
+        const cropInfo = await page.evaluate(buildElementCropRectScript(resolvedSelector, {
+          fullPage,
+          contextPadding: contextPadding ?? 0
+        })) as { error?: string; clip?: RedlineRect };
+        if (cropInfo?.error || !cropInfo?.clip) {
+          throw new EngineError(
+            `Screenshot selector "${effectiveContainer}" could not be captured (${cropInfo?.error || "not_found"})`,
+            "BROWSER_ELEMENT_NOT_FOUND"
+          );
+        }
+        clip = cropInfo.clip;
+      }
+
+      await page.screenshot({
+        path: destination,
+        type: type as "png" | "jpeg",
+        quality: type === "jpeg" && qualityArg ? Number(qualityArg) : undefined,
+        fullPage: clip ? fullPage : fullPage,
+        ...(clip ? { clip } : {})
+      });
     } finally {
       if (snapshot) await page.evaluate(id => document.getElementById(id)?.remove(), overlayId).catch(() => {});
+      if (redlineSpec) await page.evaluate(buildRedlineCleanupScript(redlineOverlayId)).catch(() => {});
+      if (stampCounter.value > 0) {
+        await page.evaluate((attr) => {
+          document.querySelectorAll(`[${attr}]`).forEach(el => el.removeAttribute(attr));
+        }, stampedAttr).catch(() => {});
+      }
     }
-    return { path: destination, capturedAt: new Date().toISOString(), coordinateObservation: false, ...(snapshot ? { refs: snapshot.refs, snapshot: snapshot.snapshot } : {}) };
+
+    return {
+      path: destination,
+      capturedAt: new Date().toISOString(),
+      coordinateObservation: false,
+      ...(clip ? { clip } : {}),
+      ...(snapshot ? { refs: snapshot.refs, snapshot: snapshot.snapshot } : {}),
+      ...(redlineResult
+        ? {
+            redline: {
+              targetCount: redlineResult.targetCount,
+              missingSelectors: redlineResult.missingSelectors,
+              measurements: redlineResult.measurements,
+              gaps: redlineResult.gaps,
+              overlayRemoved: true
+            }
+          }
+        : {})
+    };
+  }
+  private async record(args: string[]): Promise<any> {
+    const { page } = this.current();
+    const invalid: (message: string) => never = (message: string) => { throw new EngineError(message, "BROWSER_INVALID_ARGUMENTS"); };
+    const rest = [...args];
+    const sub = rest.length && !rest[0].startsWith("-") ? rest.shift()! : "status";
+    if (!["start", "stop", "status"].includes(sub)) {
+      invalid("record expects start, stop or status");
+    }
+
+    let outputArg: string | undefined;
+    let positionalPath: string | undefined;
+    let format: RecordFormat | undefined;
+    let fps: number | undefined;
+    let quality: number | undefined;
+    let maxWidth: number | undefined;
+    let maxHeight: number | undefined;
+    let maxDurationSec: number | undefined;
+    let cursor: boolean | undefined;
+    let ripple: boolean | undefined;
+    let gif: boolean | undefined;
+    let gifPath: string | undefined;
+    let crisp: boolean | undefined;
+
+    while (rest.length) {
+      const arg = rest.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) {
+        if (arg.startsWith("-")) invalid(`Unsupported record option: ${arg}`);
+        if (positionalPath !== undefined) invalid(`Unexpected extra record argument: ${arg}`);
+        positionalPath = arg;
+        continue;
+      }
+      const key = parsed.flag;
+      const takeVal = (label = key): string => {
+        const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
+        if (val === undefined || !val.length) invalid(`${label} requires a value`);
+        return val;
+      };
+      const requireBool = () => {
+        if (parsed.hasInlineValue) invalid(`${key} does not take a value`);
+      };
+      if (key === "--output" || key === "--out") {
+        if (outputArg !== undefined) invalid("Do not specify both --output and --out");
+        outputArg = takeVal();
+      } else if (key === "--format") {
+        format = takeVal() as RecordFormat;
+      } else if (key === "--fps") {
+        fps = Number(takeVal());
+      } else if (key === "--quality") {
+        quality = Number(takeVal());
+      } else if (key === "--max-width") {
+        maxWidth = Number(takeVal());
+      } else if (key === "--max-height") {
+        maxHeight = Number(takeVal());
+      } else if (key === "--max-duration") {
+        maxDurationSec = Number(takeVal());
+      } else if (key === "--cursor") {
+        requireBool(); cursor = true;
+      } else if (key === "--no-cursor") {
+        requireBool(); cursor = false;
+      } else if (key === "--ripple") {
+        requireBool(); ripple = true;
+      } else if (key === "--no-ripple") {
+        requireBool(); ripple = false;
+      } else if (key === "--crisp") {
+        requireBool(); crisp = true;
+      } else if (key === "--gif") {
+        gif = true;
+        if (parsed.hasInlineValue) {
+          if (!parsed.inlineValue) invalid("--gif path cannot be empty");
+          gifPath = parsed.inlineValue;
+        } else if (rest.length && !rest[0].startsWith("-")) {
+          gifPath = rest.shift()!;
+        }
+      } else {
+        invalid(`Unsupported record option: ${arg}`);
+      }
+    }
+
+    if (outputArg !== undefined && positionalPath !== undefined) {
+      invalid("Do not specify both positional record output path and --output/--out");
+    }
+    const outputPath = outputArg || positionalPath;
+
+    if (sub === "status") {
+      if (!this.recorder) {
+        const ffmpeg = isFfmpegAvailable();
+        return {
+          active: false,
+          tabIsolated: true,
+          unredacted: true,
+          cursor: false,
+          ripple: false,
+          gif: false,
+          frameCount: 0,
+          droppedFrames: 0,
+          bytes: 0,
+          durationMs: 0,
+          ffmpegAvailable: ffmpeg.available
+        };
+      }
+      return this.recorder.status();
+    }
+
+    if (sub === "start") {
+      if (this.recorder?.isActive()) {
+        invalid("Recording is already active for this session; run record stop first.");
+      }
+      if (!this.selectedTargetId) {
+        throw new EngineError("No active page target available for recording.", "BROWSER_TARGET_UNAVAILABLE");
+      }
+      if (this.recordSessionId) {
+        await this.detachRecorder();
+      }
+      const sessionId = await this.transport!.attachDebug(this.selectedTargetId);
+      this.recordSessionId = sessionId;
+      this.recordTarget = this.selectedTargetId;
+      const transportCheck = () => {
+        this.current();
+        if (!this.recordSessionId || this.recordSessionId !== sessionId) {
+          throw new EngineError("Recording session detached", "BROWSER_DISCONNECTED");
+        }
+      };
+      this.recorder = new BrowserTabRecorder(
+        {
+          check: transportCheck,
+          send: (cdpMethod, cdpParams = {}) => {
+            transportCheck();
+            return this.transport!.request(cdpMethod, cdpParams, sessionId);
+          }
+        },
+        this.artifactsDir || path.join(os.tmpdir(), "profilepilot-recordings")
+      );
+      try {
+        return await this.recorder.start({
+          format,
+          outputPath,
+          fps,
+          quality,
+          maxWidth,
+          maxHeight,
+          maxDurationSec,
+          cursor,
+          ripple,
+          gif,
+          gifPath,
+          crisp
+        });
+      } catch (error) {
+        await this.detachRecorder();
+        throw error;
+      }
+    }
+
+    const recorder = this.recorder;
+    if (!recorder) {
+      invalid("No recording in progress; run record start first.");
+    }
+    try {
+      return await recorder.stop({
+        outputPath,
+        format,
+        gif,
+        gifPath,
+        fallbackFrame: async () => {
+          try {
+            const buf = await page.screenshot({ type: "jpeg", quality: 90 });
+            return buf.toString("base64");
+          } catch {
+            return undefined;
+          }
+        }
+      });
+    } finally {
+      await this.detachRecorder();
+    }
   }
   private async download(selector: string, destination: string): Promise<any> {
     const { page } = this.current();

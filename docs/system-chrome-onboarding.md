@@ -40,6 +40,16 @@ Windows Chrome 153.0.8010.53 实验还发现临时安装调用 runtime.reload �
 
 InstallProgress 保持原 stage，新增可选 mode(local/store/temporary)、extensionPath、version。临时连接成功仍显示重启限制。
 
+扩展连接的 WebSocket 关闭码：
+
+| 关闭码 | 含义 | 扩展的处理 |
+| --- | --- | --- |
+| 4001 | 令牌不匹配、配对过期或已撤销 | 停止重连，提示断开配对后生成新码 |
+| 4004 | 令牌有效，但浏览器服务无法写入系统安全存储（macOS 钥匙串 / Windows DPAPI） | 保留配对并按退避继续重连，提示重启浏览器服务并允许钥匙串访问；服务端保留这次配对票据直到过期，服务恢复后可直接连上 |
+| 4009 | 这个 Profile 已有扩展连接 | 停止重连，提示检查 Chrome Profile |
+
+4004 记录为 `pairing-storage-failed` 连接诊断事件，`ppilot browser doctor` 的 `connectionDiagnostics.signals` 里能看到，不会再被误报成配对码失效。
+
 ## 验收
 
 无需写共享 dist：

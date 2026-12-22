@@ -31,12 +31,12 @@ const extension: Record<string, CommandContract> = {
   read: { usage: "read --params-file READ.json", description: "按 frame、文本查询和分页读取页面。", input: { frameId: "可选，使用观察返回的 frame id", query: "可选文本", cursor: "可选当前分页游标", limit: "可选控件条数", textLimit: "可选文本长度" } },
   click: { usage: "click REF [--version VER]", description: "快捷点击当前观察到的元素引用（复用 action {kind:'click'} 协议，自动使用最近 observe 的 version）。", example: "click e1" },
   fill: { usage: "fill REF TEXT [--version VER]", description: "快捷向当前观察到的输入框元素填充文本（复用 action {kind:'fill'} 协议，允许空字符串）。", example: "fill e2 'hello'" },
-  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--allow-activate]", description: "保存当前标签页安全截图（支持位置路径、--out/--output 或自动保存）；独立截图不授权坐标操作。", note: "内置并发抓图互斥、后台冷却保护与休眠/零尺寸/后台长图防崩校验；--allow-activate 仅在明确授权时经焦点互斥锁短暂切焦并立即恢复。" },
+  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--allow-activate] [--selector CSS] [--container CSS] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前标签页安全截图（支持元素裁剪、上下文留白与 Figma Dev Mode 风格 DOM 红线标注）；独立截图不授权坐标操作。", note: "内置并发抓图互斥、后台冷却保护与休眠/零尺寸/后台长图防崩校验；--redline 基于真实 getBoundingClientRect/getComputedStyle 绘制 CSP 安全 Shadow DOM 标注并在截图后自动清理；--allow-activate 仅在明确授权时经焦点互斥锁短暂切焦并立即恢复。" },
   network: { usage: "network [requests] [--filter URL] [--match GLOB] [--type fetch,xhr] [--method POST] [--status 4xx] [--failed] [--include-headers] [--include-body] [--full] [--capture-bodies] | network request ID | network clear | network har start|stop [PATH]", description: "按 URL/glob 过滤抓取当前标签页网络请求，--include-headers/--include-body/--full 输出状态码、请求/响应体与 x-tt-logid 等响应头。" },
   route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
   batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），返回每步结果与 console/network 摘要。" },
   assert: { usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--overflow-tolerance PX] [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]", description: "一键执行 E2E 页面与调试硬断言；任一断言失败返回非零退出码与结构化失败原因。" },
-  record: { usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC]", description: "基于目标标签页 CDP Screencast 的隔离录屏（绝不录到用户其他桌面窗口）；缺少 ffmpeg 时保留帧序列与 manifest.json 并给出清晰安装提示。" },
+  record: { usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与伴随紧凑 GIF（--gif）。" },
   pointer: { usage: "pointer --params-file POINTER.json", description: "使用带稳定截图的最近 observe version 执行坐标操作。", input: { kind: "click | hover", version: "FROM_OBSERVE", x: "number", y: "number" } },
   "wait-control": { usage: "wait-control [--timeout MILLISECONDS]", description: "等待原任务的控制状态变化；不会自动 resume。" }
 };
@@ -44,7 +44,12 @@ const gateway: Record<string, CommandContract> = {
   ...common,
   cdp: { usage: "cdp call METHOD [--target TARGET_ID] [--params JSON | --params-stdin]", description: "在当前授权 Gateway 目标内执行受限 CDP。", note: "运行 cdp capabilities 查看允许的协议域；不确定写操作结果时检查状态，不重放。" },
   snapshot: { usage: "snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta 返回与上一次快照的紧凑差异。" },
-  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate]", description: "保存当前页面截图；--annotate 使用 CSP 安全的 Shadow DOM + adoptedStyleSheets 标注引用。" },
+  screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前页面截图；支持 --annotate 引用标注、元素裁剪+留白（--selector/--container/--context-padding）与基于真实 DOM 的 Figma 风格红线测量标注（--redline），截图后自动清理覆盖层。" },
+  record: {
+    usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]",
+    description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与可选紧凑 GIF（--gif），停止或异常时自动清理覆盖层。",
+    input: { action: "start | stop | status", format: "mp4 | webm | gif | frames", fps: "1–30", cursor: "boolean", ripple: "boolean", gif: "boolean | path", crisp: "boolean" }
+  },
   read: {
     usage: "read [--query TEXT] [--cursor N] [--limit N] [--text-limit N] | read --params-file READ.json",
     description: "按查询条件、控件分页与文本上限读取当前授权页面或 frame。",

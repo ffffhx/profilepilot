@@ -38,20 +38,23 @@ ppilot browser --session research click e1
 ppilot browser --session research fill e2 "hello"
 ppilot browser --session research observe
 ppilot browser --session research screenshot page.png
-ppilot browser --session research screenshot --out page.png
+ppilot browser --session research screenshot --out card.png --container ".hero-card" --context-padding 48
+ppilot browser --session research screenshot --out redline.png --redline ".card-title, .card-cta" --container ".hero-card" --context-padding 56 --redline-title "Card Spec"
 ppilot browser --session research assert --no-console-errors --no-page-errors --no-horizontal-overflow --text "Ready"
 ppilot browser --session research batch --file flow.yaml
-ppilot browser --session research record start --format mp4 --out demo.mp4
+ppilot browser --session research record start --out demo.mp4 --cursor --ripple --gif --fps 12
 ppilot browser --session research record stop
 ```
 
-`click REF` and `fill REF TEXT` are intuitive shortcuts over `action` (automatically binding the latest `observe` version while preserving server-side DOM freshness checks; pass `--version` to pin explicitly). `screenshot` accepts a positional path (`screenshot page.png`), `--out PATH`, `--output PATH`, or omits the path to auto-save. Built-in crash protection blocks stacked/overlapping `Page.captureScreenshot` calls, zero-size/discarded/frozen tabs, and background full-page captures (`captureBeyondViewport`) before touching Chrome; opt-in `--allow-activate` serializes through the per-profile focus mutex and restores the user's previous active tab immediately without stealing OS window focus.
+`click REF` and `fill REF TEXT` are intuitive shortcuts over `action` (automatically binding the latest `observe` version while preserving server-side DOM freshness checks; pass `--version` to pin explicitly).
+
+**Verification-grade screenshots (`screenshot`)**: accepts a positional path (`screenshot page.png`), `--out PATH`, `--output PATH`, or omits the path to auto-save. Supports element/context crop (`--selector CSS`, `--container CSS`, `--context-padding PX`) and Figma Dev Mode style DOM redline overlays (`--redline "SEL1, SEL2"` / `--redline JSON` / `--redline-spec-file FILE`, optional `--redline-title TEXT`). `--redline` reads real live `getBoundingClientRect()` and `getComputedStyle()` (size, font-size/weight/line-height, color, background, border, border-radius, padding, and pairwise gaps), renders a CSP-safe Shadow DOM + SVG overlay with non-overlapping callout pills, removes the overlay immediately after capture so the page stays untouched, and returns structured `redline.measurements` & `redline.gaps` in JSON. Built-in crash protection blocks stacked/overlapping `Page.captureScreenshot` calls, zero-size/discarded/frozen tabs, and background full-page captures (`captureBeyondViewport`) before touching Chrome; opt-in `--allow-activate` serializes through the per-profile focus mutex and restores the user's previous active tab immediately without stealing OS window focus.
 
 `batch` accepts JSON or YAML (`--file`, `--steps`, `--stdin`) with steps (`open`, `wait`, `observe`, `click`, `fill`, `press`, `scroll`, `screenshot`, `assert`, `route`, `network`, `eval`) in a single invocation and returns structured per-step outcomes plus a `console`/`pageErrors`/`network` summary (non-zero exit code on failure).
 
 `assert` runs one-click E2E hard checks (`--no-console-errors`, `--no-page-errors`, `--no-network-errors`, `--no-horizontal-overflow`, `--text`, `--not-text`, `--selector`, `--visible`, `--url`, `--title`), exiting non-zero with `NATIVE_ASSERTION_FAILED` and structured failure diagnostics when any check fails.
 
-`record start|stop|status` captures frames strictly from the owned tab via CDP `Page.startScreencast` (never capturing the desktop or other Chrome windows). Encodes to `mp4`/`webm`/`gif` via `ffmpeg`; if `ffmpeg` is not installed, preserves the tab-only JPEG frames + `manifest.json` with a clear install hint.
+**Annotated verification video & GIF recording (`record`)**: `record start|stop|status` captures crisp, unredacted frames strictly from the owned tab via CDP `Page.startScreencast` (never capturing the desktop or other Chrome windows). Pass `--cursor` for a smooth animated pointer trajectory with motion trail, `--ripple` for high-contrast concentric click ripples on pointer/click actions, `--crisp` for high-res PNG capture (15fps, 1920×1080), and `--gif [GIF_PATH]` to also export a compact Feishu/Meego-friendly GIF alongside the H.264 `yuv420p` MP4 (or `--format mp4|webm|gif|frames`). The cursor/ripple overlay persists across navigations and is automatically cleaned up on `stop`, handoff, tab switch, or error. Encodes via `ffmpeg` (`PROFILEPILOT_FFMPEG_BIN` supported); if `ffmpeg` is not installed, preserves the tab-only frames + `manifest.json` with a clear install hint.
 
 On Windows PowerShell 5.1/7, use `ppilot` (the installed `ppilot.ps1` entry takes precedence) or `ppilot.ps1`. This preserves `&` in URLs and uses UTF-8 for piped text within that invocation. Check `(Get-Command ppilot).Source` if routing is unclear. Explicit `ppilot.cmd` calls still pass through cmd parsing: use `--params-file` for complex inputs. When bypassing `.ps1`, PowerShell 5.1's default native pipe encoding can turn Chinese text into `?`; prefer a UTF-8 file, or set `$OutputEncoding = [Text.UTF8Encoding]::new($false)` locally before `--params-stdin`.
 

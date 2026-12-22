@@ -21,6 +21,15 @@ import { writeScreenshotOutput } from '../screenshot-output';
 import { runBrowserAssertions } from './assert';
 import { normalizeBatchPlan, type BatchStep } from './batch';
 import { BrowserTabRecorder, type RecordFormat } from './recorder';
+import {
+  buildElementCropRectScript,
+  buildRedlineCleanupScript,
+  buildRedlineInjectScript,
+  normalizeRedlineSpec,
+  parseContextPadding,
+  type RedlineInjectResult,
+  type RedlineRect
+} from '../browser-media/redline';
 
 interface Session {
   debug?: BrowserDebugSession;
@@ -880,6 +889,10 @@ export class NativeControlService {
           if (method === "pointer") {
             const pointer = (this.browser as any).pointer;
             if (!pointer) throw new Error("当前执行器尚不支持坐标操作。");
+            if (session.recorder?.hasPointerOverlay() && Number.isFinite(Number(params.x)) && Number.isFinite(Number(params.y))) {
+              if (params.kind === "click") await session.recorder.animateClickAt(Number(params.x), Number(params.y));
+              else await session.recorder.animatePointerTo(Number(params.x), Number(params.y));
+            }
             result = await pointer.call(this.browser, task, params);
           } else {
             const { useLatestVersion: _u, ...cleanParams } = params;
@@ -893,11 +906,111 @@ export class NativeControlService {
         } finally { task.observation = undefined; }
         return finishAction(result);
       }
-      if (method === "screenshot") {
-        if (params.allowActivate === true) {
-          return this.withFocusLock(task.profileId, task.sessionId, () => this.browser.screenshot(task, params));
+      const evalInTab = async (expression: string) => {
+        const res = this.browserCdp.has(task.sessionId)
+          ? await this.browserCdp.sendCdp(task.sessionId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, undefined, 15000)
+          : await this.bridge.request(task.profileId, "cdp", { sessionId: task.sessionId, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }, 15000);
+        if (res?.exceptionDetails) {
+          throw new NativeControlError("NATIVE_BROWSER_ERROR", `页面脚本执行失败：${res.exceptionDetails.exception?.description || res.exceptionDetails.text || "unknown error"}`);
         }
-        return this.browser.screenshot(task, params);
+        return res?.result?.value;
+      };
+      if (method === "screenshot") {
+        const invalidShot = (message: string): never => { throw new NativeControlError("NATIVE_INVALID_REQUEST", message); };
+        const hasRedline = params.redline !== undefined;
+        const containerSel = typeof params.container === "string" && params.container.trim()
+          ? params.container.trim()
+          : typeof params.selector === "string" && params.selector.trim()
+            ? params.selector.trim()
+            : undefined;
+        const explicitPad = params.contextPadding !== undefined ? parseContextPadding(params.contextPadding, invalidShot) : undefined;
+        const { redline: _r, selector: _s, container: _c, contextPadding: _cp, redlineTitle: _rt, ...cleanCaptureParams } = params;
+
+        const runCapture = (captureArgs: Record<string, unknown>) =>
+          captureArgs.allowActivate === true
+            ? this.withFocusLock(task.profileId, task.sessionId, () => this.browser.screenshot(task, captureArgs))
+            : this.browser.screenshot(task, captureArgs);
+
+        if (!hasRedline && !containerSel) {
+          return runCapture(cleanCaptureParams);
+        }
+
+        const overlayId = `profilepilot-redline-${randomUUID()}`;
+        let redlineResult: RedlineInjectResult | undefined;
+        let clip: RedlineRect | undefined;
+        let cdpClip: { x: number; y: number; width: number; height: number; scale: number } | undefined;
+
+        try {
+          if (hasRedline) {
+            const spec = normalizeRedlineSpec(params.redline, invalidShot);
+            const script = buildRedlineInjectScript(overlayId, spec, {
+              fullPage: false,
+              scrollIntoView: true,
+              fallbackContainer: containerSel,
+              explicitContextPadding: explicitPad
+            });
+            redlineResult = (await evalInTab(script)) as RedlineInjectResult;
+            if (!redlineResult || redlineResult.targetCount === 0) {
+              throw new NativeControlError(
+                "NATIVE_ELEMENT_NOT_FOUND",
+                `未找到可测量的 redline 目标元素：${redlineResult?.missingSelectors?.join(", ") || "none"}`
+              );
+            }
+            if (redlineResult.suggestedClip) {
+              clip = redlineResult.suggestedClip;
+              cdpClip = {
+                x: clip.x + (redlineResult.viewport?.scrollX || 0),
+                y: clip.y + (redlineResult.viewport?.scrollY || 0),
+                width: clip.width,
+                height: clip.height,
+                scale: 1
+              };
+            }
+          } else if (containerSel) {
+            const cropInfo = (await evalInTab(buildElementCropRectScript(containerSel, {
+              fullPage: false,
+              contextPadding: explicitPad ?? 0
+            }))) as { error?: string; clip?: RedlineRect; viewport?: { scrollX: number; scrollY: number } };
+            if (cropInfo?.error || !cropInfo?.clip) {
+              throw new NativeControlError(
+                "NATIVE_ELEMENT_NOT_FOUND",
+                `无法定位截图目标元素 "${containerSel}"（${cropInfo?.error || "not_found"}）`
+              );
+            }
+            clip = cropInfo.clip;
+            cdpClip = {
+              x: clip.x + (cropInfo.viewport?.scrollX || 0),
+              y: clip.y + (cropInfo.viewport?.scrollY || 0),
+              width: clip.width,
+              height: clip.height,
+              scale: 1
+            };
+          }
+
+          const shot = await runCapture({
+            ...cleanCaptureParams,
+            ...(cdpClip ? { clip: cdpClip } : {})
+          });
+          return {
+            ...shot,
+            ...(clip ? { clip } : {}),
+            ...(redlineResult
+              ? {
+                  redline: {
+                    targetCount: redlineResult.targetCount,
+                    missingSelectors: redlineResult.missingSelectors,
+                    measurements: redlineResult.measurements,
+                    gaps: redlineResult.gaps,
+                    overlayRemoved: true
+                  }
+                }
+              : {})
+          };
+        } finally {
+          if (hasRedline) {
+            await evalInTab(buildRedlineCleanupScript(overlayId)).catch(() => {});
+          }
+        }
       }
       const ensureDebugSession = () => {
         if (!state.capabilities?.includes('debugCapture')) {
@@ -929,15 +1042,6 @@ export class NativeControlService {
       if (['debug','network','route','console','errors','trace','profiler'].includes(method)) {
         return ensureDebugSession().command(method, params);
       }
-      const evalInTab = async (expression: string) => {
-        const res = this.browserCdp.has(task.sessionId)
-          ? await this.browserCdp.sendCdp(task.sessionId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, undefined, 15000)
-          : await this.bridge.request(task.profileId, "cdp", { sessionId: task.sessionId, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }, 15000);
-        if (res?.exceptionDetails) {
-          throw new NativeControlError("NATIVE_BROWSER_ERROR", `页面脚本执行失败：${res.exceptionDetails.exception?.description || res.exceptionDetails.text || "unknown error"}`);
-        }
-        return res?.result?.value;
-      };
       if (method === "assert") {
         return runBrowserAssertions(params, {
           evaluate: evalInTab,
@@ -983,15 +1087,22 @@ export class NativeControlService {
             maxWidth: params.maxWidth !== undefined ? Number(params.maxWidth) : undefined,
             maxHeight: params.maxHeight !== undefined ? Number(params.maxHeight) : undefined,
             maxDurationSec: params.maxDurationSec !== undefined ? Number(params.maxDurationSec) : undefined,
+            cursor: typeof params.cursor === "boolean" ? params.cursor : undefined,
+            ripple: typeof params.ripple === "boolean" ? params.ripple : undefined,
+            gif: typeof params.gif === "boolean" ? params.gif : undefined,
+            gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
+            crisp: typeof params.crisp === "boolean" ? params.crisp : undefined,
             tabId: state.tabId
           });
         }
         return session.recorder.stop({
           outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
           format: params.format as RecordFormat | undefined,
+          gif: typeof params.gif === "boolean" ? params.gif : undefined,
+          gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
           fallbackFrame: async () => {
             try {
-              const cap = await this.browser.screenshot(task, { format: "jpeg", quality: 75 });
+              const cap = await this.browser.screenshot(task, { format: "jpeg", quality: 90 });
               return typeof cap?.data === "string" ? cap.data : undefined;
             } catch {
               return undefined;

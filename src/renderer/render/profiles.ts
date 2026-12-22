@@ -7,7 +7,7 @@ import type { AgentActivity, BifrostRuleDestination, BifrostSnapshot, CdpClientI
 import { renderLiveViewSection } from "./live-view";
 import { profileAvatar } from "./profile-avatar";
 import { nativeConnectionPresentation } from "../native-connection-presentation";
-import { extensionOnlyNativeProfiles, nativeProfileListReadNotice, type ExtensionOnlyNativeProfile } from "../native-extension-only";
+import { extensionOnlyNativeProfiles, nativeProfileListReadNotice, type ExtensionOnlyNativeProfile } from "../../shared/native-extension-only";
 import { NATIVE_CDP_UNSUPPORTED_NOTE, agentActivityLeadText, agentActivityProgressText, agentActivityTooltipText, agentBrowserOccupancyClient, cdpClientToolSummary, cdpLaunchButtonTitle, cdpPortLabel, cdpSessionText, contentionNotice, contentionNoticeShort, deleteButtonTitle, escapeHtml, focusButtonTitle, formatDate, formatRelativeTime, gatewayControlClient, gatewayUserHasControl, launchButtonTitle, listeningPortsNote, liveAddrLabel, prettyCdpClientLabel, profileAgentBrowserReserved, profileAgentControlClients, profileStatusLabel, profileUserHasControl, renderButtonLabel, sourceDetail, truncateText } from "../util";
 
 interface ConnectionActivityModel {

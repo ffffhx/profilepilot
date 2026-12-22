@@ -58,6 +58,7 @@ import {
   SANDBOX_SOCKET_EPERM_NEXT_STEP
 } from "./native-control/errors";
 import { controlRecovery } from "../shared/control-recovery";
+import { MAC_FULL_DISK_ACCESS_STEPS } from "../shared/native-extension-only";
 import { resolveLongFlagValue, splitLongFlag } from "./cli-flag-parser";
 
 export const PROFILEPILOT_CLI_VERSION = packageMetadata.version;
@@ -897,16 +898,20 @@ export function formatHumanSuccess(response: ProfilePilotManagementResponse, act
   if (action === "profile.list") {
     const profiles = Array.isArray(data.profiles) ? data.profiles as Array<Record<string, unknown>> : [];
     const metadata = data.native_profile_metadata as { status?: unknown; error_code?: unknown } | undefined;
+    const extensionOnly = Array.isArray(data.extension_only_profiles) ? data.extension_only_profiles as Array<Record<string, unknown>> : [];
+    const extensionRows = extensionOnly.map(profile => `${(profile.connected ? "已连接" : "未连接").padEnd(5)}  ${"仅扩展连接".padEnd(8)}  ${String(profile.name)}  ${String(profile.id)}  （只读，可用 ppilot browser --profile 使用）`);
+    const reason = metadata?.status === "permission_denied" ? "无读取权限" : metadata?.status === "invalid" ? "清单格式无法识别" : `读取失败${typeof metadata?.error_code === "string" ? ` ${metadata.error_code}` : ""}`;
+    const grant = metadata?.status === "permission_denied" && process.platform === "darwin" ? `如需完整列表：${MAC_FULL_DISK_ACCESS_STEPS}\n` : "";
     const note = metadata && typeof metadata.status === "string"
-      ? `注意：未能读取系统 Chrome 的 Profile 清单（${metadata.status === "permission_denied" ? "无读取权限" : metadata.status === "invalid" ? "清单格式无法识别" : `读取失败${typeof metadata.error_code === "string" ? ` ${metadata.error_code}` : ""}`}），系统 Profile 可能未列出；已连接的扩展 Profile 可用 ppilot browser status 查看。\n`
+      ? `注意：未能读取系统 Chrome 的 Profile 清单（${reason}），系统 Profile 的名称和管理操作暂不可用；${extensionRows.length ? "上面列出的是扩展上报的连接。" : "已连接的扩展可用 ppilot browser status 查看。"}\n${grant}`
       : "";
-    if (!profiles.length) return `没有可用 Profile。\n${note}`;
+    if (!profiles.length && !extensionRows.length) return `没有可用 Profile。\n${note}`;
     const rows = profiles.map((profile) => {
       const state = profile.running ? "运行中" : "未运行";
       const access = profile.agent_access === "blocked" ? "Agent 禁止" : "Agent 可用";
       return `${profile.is_agent_default ? "[默认] " : ""}${state.padEnd(5)}  ${access.padEnd(8)}  ${String(profile.name)}  ${String(profile.id)}`;
     });
-    return `${rows.join("\n")}\n${note}`;
+    return `${[...rows, ...extensionRows].join("\n")}\n${note}`;
   }
   if (action === "profile.default") {
     const saved = data.saved as { id: string; name: string } | null;

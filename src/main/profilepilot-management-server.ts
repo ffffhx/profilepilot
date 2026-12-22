@@ -6,6 +6,8 @@ import { promises as fs } from "node:fs";
 import net from "node:net";
 import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import type { AppState, PublicProfile, StoredProfile } from "../shared/types";
+import type { NativeBrowserState } from "../shared/browser-connection";
+import { extensionOnlyNativeProfiles } from "../shared/native-extension-only";
 import type { ProfileManager } from "./profile-manager";
 import { normalizeCdpPortInput } from "./cdp-client";
 import { ProfileManagerError } from "./profile-manager-error";
@@ -47,6 +49,8 @@ type ManagementProfileManager = Pick<
 export interface ProfilePilotManagementServerOptions {
   profileManager: ManagementProfileManager;
   getTaskService?: () => TaskService | undefined;
+  /** Live extension connections; lets profile.list show connected system profiles missing from disk. */
+  getNativeBrowserStates?: () => NativeBrowserState[];
   getPhoneService?: () => PhonesService | undefined;
   getDesktopService?: () => DesktopService | undefined;
   getGpuiService?: () => GpuiService | undefined;
@@ -175,7 +179,7 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
@@ -252,7 +256,15 @@ export async function executeProfilePilotManagementCommand(
     // Only report a failed system-profile read; ok/missing keep the response unchanged.
     const nativeProfileListRead = metadata && metadata.status !== "ok" && metadata.status !== "missing"
       ? { native_profile_metadata: { status: metadata.status, error_code: metadata.errorCode } } : {};
-    return { defaultProfile: state.defaultProfile || null, profiles: state.profiles.map(profile => ({ ...toManagementProfile(profile, options.getTaskService?.()?.profileAvailability(profile.id)), is_agent_default: profile.id === state.defaultProfile?.id })), ...nativeProfileListRead };
+    // Connected system profiles the disk list lacks. Kept out of `profiles` so selectors and
+    // management commands never treat them as manageable; identified by id only.
+    let nativeStates: NativeBrowserState[] = [];
+    try { nativeStates = options.getNativeBrowserStates?.() || []; } catch { nativeStates = []; }
+    const extensionOnly = extensionOnlyNativeProfiles(state.profiles, nativeStates, metadata).map(item => ({
+      id: item.profileId, name: item.dirName, source: "native", connection: "extension", connected: item.state.connected,
+      manageable: false, metadata_available: false
+    }));
+    return { defaultProfile: state.defaultProfile || null, profiles: state.profiles.map(profile => ({ ...toManagementProfile(profile, options.getTaskService?.()?.profileAvailability(profile.id)), is_agent_default: profile.id === state.defaultProfile?.id })), ...nativeProfileListRead, ...(extensionOnly.length ? { extension_only_profiles: extensionOnly } : {}) };
   }
   if (command.action === "profile.get") {
     const state = await manager.getState();

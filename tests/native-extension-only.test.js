@@ -6,7 +6,7 @@ const test = require("node:test");
 
 const { loadTsModule } = require("./helpers/load-ts-module.js");
 
-const logic = loadTsModule("src/renderer/native-extension-only.ts");
+const logic = loadTsModule("src/shared/native-extension-only.ts");
 
 const connected = (profileId, extra = {}) => ({ profileId, connected: true, ownership: "user", taskTabs: true, extensionVersion: "1.0.0", capabilities: [], ...extra });
 const disconnected = (profileId) => ({ profileId, connected: false, ownership: "user" });
@@ -53,9 +53,9 @@ test("malformed or non-native profile ids are ignored", () => {
 test("permission notice is macOS-specific on darwin and generic elsewhere", () => {
   const mac = logic.nativeProfileListReadNotice(denied, "darwin");
   assert.match(mac.title, /macOS/);
-  assert.match(mac.message, /隐私与安全性/);
+  assert.match(mac.message, /隐私与安全性 → 完全磁盘访问权限/);
   assert.match(mac.message, /可选/);
-  assert.match(mac.message, /无需授予完全磁盘访问权限/);
+  assert.match(mac.message, /退出并重新打开 ProfilePilot/);
   assert.match(mac.message, /不提供启动、同步或删除/);
 
   const win = logic.nativeProfileListReadNotice({ status: "permission_denied", errorCode: "EACCES" }, "win32");
@@ -208,6 +208,38 @@ test("ppilot profile list explains an unreadable system profile list without cha
   const deniedText = cli.formatHumanSuccess({ ok: true, data: { profiles, native_profile_metadata: { status: "permission_denied", error_code: "EPERM" } } }, "profile.list");
   assert.match(deniedText, /无读取权限/);
   assert.match(deniedText, /ppilot browser status/);
+  const listed = cli.formatHumanSuccess({ ok: true, data: { profiles, native_profile_metadata: { status: "permission_denied", error_code: "EPERM" },
+    extension_only_profiles: [{ id: "native:Profile 1", name: "Profile 1", source: "native", connection: "extension", connected: true, manageable: false }] } }, "profile.list");
+  assert.match(listed, /已连接\s+仅扩展连接\s+Profile 1\s+native:Profile 1/);
+  assert.match(listed, /上面列出的是扩展上报的连接/);
+  if (process.platform === "darwin") assert.match(listed, /完全磁盘访问权限/);
+  else assert.doesNotMatch(listed, /完全磁盘访问权限|系统设置/);
+  const onlyExtension = cli.formatHumanSuccess({ ok: true, data: { profiles: [], extension_only_profiles: [{ id: "native:Default", name: "Default", connected: true }] } }, "profile.list");
+  assert.doesNotMatch(onlyExtension, /没有可用 Profile/);
+  assert.match(onlyExtension, /native:Default/);
   const empty = cli.formatHumanSuccess({ ok: true, data: { profiles: [], native_profile_metadata: { status: "read_error", error_code: "EIO" } } }, "profile.list");
   assert.match(empty, /没有可用 Profile。\n注意：.*读取失败 EIO/);
+});
+
+test("profile.list reports connected system profiles separately from manageable profiles", async () => {
+  const { executeProfilePilotManagementCommand } = loadTsModule("src/main/profilepilot-management-server.ts", {
+    stubs: { electron: { app: { getAppMetrics: () => [], getPath: () => "" } } }
+  });
+  const isolated = nativeProfile({ id: "isolated:a", source: "isolated", name: "Work", isDefault: false });
+  const state = { profiles: [isolated], defaultProfile: null, nativeProfileListRead: denied };
+  const run = (options = {}) => executeProfilePilotManagementCommand({ action: "profile.list" }, {
+    profileManager: { getState: async () => state }, getNativeBrowserStates: () => [connected("native:Profile 1")], ...options
+  });
+  const result = await run();
+  assert.deepEqual(result.profiles.map(profile => profile.id), ["isolated:a"], "agent selection never sees extension-only rows");
+  assert.deepEqual(result.extension_only_profiles, [{ id: "native:Profile 1", name: "Profile 1", source: "native", connection: "extension", connected: true, manageable: false, metadata_available: false }]);
+  assert.deepEqual(result.native_profile_metadata, { status: "permission_denied", error_code: "EPERM" });
+
+  state.nativeProfileListRead = { status: "ok", errorCode: null };
+  state.profiles = [isolated, nativeProfile({ id: "native:Profile 1", dirName: "Profile 1", isDefault: false })];
+  const readable = await run();
+  assert.equal(readable.extension_only_profiles, undefined, "a profile read from disk is not duplicated");
+  assert.equal(readable.native_profile_metadata, undefined);
+  const failing = await run({ getNativeBrowserStates: () => { throw new Error("service unavailable"); } });
+  assert.equal(failing.extension_only_profiles, undefined);
 });

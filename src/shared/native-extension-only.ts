@@ -1,5 +1,5 @@
-import type { NativeBrowserState } from "../shared/browser-connection";
-import type { NativeProfileListRead, PublicProfile } from "../shared/types";
+import type { NativeBrowserState } from "./browser-connection";
+import type { NativeProfileListRead, PublicProfile } from "./types";
 
 /**
  * A paired system Chrome profile reported by the extension but absent from the
@@ -46,6 +46,9 @@ export function extensionOnlyNativeProfiles(
     .sort((a, b) => Number(b.state.connected) - Number(a.state.connected) || a.dirName.localeCompare(b.dirName));
 }
 
+/** How to let macOS allow reading Chrome's profile list. Optional; never requested automatically. */
+export const MAC_FULL_DISK_ACCESS_STEPS = "打开“系统设置 → 隐私与安全性 → 完全磁盘访问权限”，打开 ProfilePilot 的开关（列表中没有时点 + 从“应用程序”添加），然后退出并重新打开 ProfilePilot。这一步是可选的；不授权也能继续使用已连接的扩展。更新 ProfilePilot 后如再次出现此提示，需要重新打开该开关。";
+
 /**
  * Explains why system profiles may be missing. Returns null when the list was
  * read normally (including an empty list or no Chrome data at all).
@@ -60,7 +63,7 @@ export function nativeProfileListReadNotice(
     if (platform === "darwin") {
       return {
         title: "macOS 未允许读取 Chrome 的 Profile 清单",
-        message: `系统拒绝了 ProfilePilot 读取 Chrome 配置，因此无法显示系统 Profile 的名称、头像和管理操作。${tail}如需完整列表，可在“系统设置 → 隐私与安全性”中检查是否限制了 ProfilePilot 访问其他 App 的数据，调整后重新打开 ProfilePilot。这一步是可选的，无需授予完全磁盘访问权限。`
+        message: `系统拒绝了 ProfilePilot 读取 Chrome 配置，因此无法显示系统 Profile 的名称、头像和管理操作。${tail}如需完整列表：${MAC_FULL_DISK_ACCESS_STEPS}`
       };
     }
     return {

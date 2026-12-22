@@ -2,7 +2,7 @@ import type { NativeBrowserState } from "../shared/tasks";
 import type { PublicProfile } from "../shared/types";
 import type { NativeBrowserServiceState } from "../shared/browser-connection";
 import { nativeConnectionPresentation, nativeInstallationMessage } from "./native-connection-presentation";
-import { extensionOnlyNativeProfiles } from "./native-extension-only";
+import { extensionOnlyNativeProfiles } from "../shared/native-extension-only";
 import type { NativeProfileListRead } from "../shared/types";
 
 const escape = (value: string): string => value.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);

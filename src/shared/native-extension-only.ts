@@ -47,7 +47,7 @@ export function extensionOnlyNativeProfiles(
 }
 
 /** How to let macOS allow reading Chrome's profile list. Optional; never requested automatically. */
-export const MAC_FULL_DISK_ACCESS_STEPS = "打开“系统设置 → 隐私与安全性 → 完全磁盘访问权限”，打开 ProfilePilot 的开关（列表中没有时点 + 从“应用程序”添加），然后退出并重新打开 ProfilePilot。这一步是可选的；不授权也能继续使用已连接的扩展。更新 ProfilePilot 后如再次出现此提示，需要重新打开该开关。";
+export const MAC_FULL_DISK_ACCESS_STEPS = "打开“系统设置 → 隐私与安全性 → 完全磁盘访问权限”，打开 ProfilePilot 的开关（列表中没有时点 + 从“应用程序”添加），然后退出并重新打开 ProfilePilot。这一步是可选的；不授权也能继续使用已连接的扩展。更新 ProfilePilot 后如再次出现此提示，请在该列表中移除 ProfilePilot 再重新添加。";
 
 /**
  * Explains why system profiles may be missing. Returns null when the list was

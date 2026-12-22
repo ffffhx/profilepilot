@@ -212,6 +212,10 @@ test("ppilot profile list explains an unreadable system profile list without cha
     extension_only_profiles: [{ id: "native:Profile 1", name: "Profile 1", source: "native", connection: "extension", connected: true, manageable: false }] } }, "profile.list");
   assert.match(listed, /已连接\s+仅扩展连接\s+Profile 1\s+native:Profile 1/);
   assert.match(listed, /上面列出的是扩展上报的连接/);
+  assert.match(listed, /只读，可用 ppilot browser --profile 使用/);
+  const offline = cli.formatHumanSuccess({ ok: true, data: { profiles: [], extension_only_profiles: [{ id: "native:Old", name: "Old", connected: false }] } }, "profile.list");
+  assert.match(offline, /未连接.*native:Old.*扩展当前未连接/);
+  assert.doesNotMatch(offline, /可用 ppilot browser/);
   if (process.platform === "darwin") assert.match(listed, /完全磁盘访问权限/);
   else assert.doesNotMatch(listed, /完全磁盘访问权限|系统设置/);
   const onlyExtension = cli.formatHumanSuccess({ ok: true, data: { profiles: [], extension_only_profiles: [{ id: "native:Default", name: "Default", connected: true }] } }, "profile.list");

@@ -899,7 +899,7 @@ export function formatHumanSuccess(response: ProfilePilotManagementResponse, act
     const profiles = Array.isArray(data.profiles) ? data.profiles as Array<Record<string, unknown>> : [];
     const metadata = data.native_profile_metadata as { status?: unknown; error_code?: unknown } | undefined;
     const extensionOnly = Array.isArray(data.extension_only_profiles) ? data.extension_only_profiles as Array<Record<string, unknown>> : [];
-    const extensionRows = extensionOnly.map(profile => `${(profile.connected ? "已连接" : "未连接").padEnd(5)}  ${"仅扩展连接".padEnd(8)}  ${String(profile.name)}  ${String(profile.id)}  （只读，可用 ppilot browser --profile 使用）`);
+    const extensionRows = extensionOnly.map(profile => `${(profile.connected ? "已连接" : "未连接").padEnd(5)}  ${"仅扩展连接".padEnd(8)}  ${String(profile.name)}  ${String(profile.id)}  （只读${profile.connected ? "，可用 ppilot browser --profile 使用" : "，扩展当前未连接"}）`);
     const reason = metadata?.status === "permission_denied" ? "无读取权限" : metadata?.status === "invalid" ? "清单格式无法识别" : `读取失败${typeof metadata?.error_code === "string" ? ` ${metadata.error_code}` : ""}`;
     const grant = metadata?.status === "permission_denied" && process.platform === "darwin" ? `如需完整列表：${MAC_FULL_DISK_ACCESS_STEPS}\n` : "";
     const note = metadata && typeof metadata.status === "string"

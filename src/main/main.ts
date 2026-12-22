@@ -2320,6 +2320,7 @@ if (!app.requestSingleInstanceLock()) {
       managementServer = await startProfilePilotManagementServer({
         profileManager,
         getTaskService: () => taskService,
+        getNativeBrowserStates: () => browserConnection?.states() ?? [],
         getPhoneService: () => phonesService,
         getDesktopService: () => desktopService,
         getSkydiveService: () => skydiveService,
@@ -2459,6 +2460,7 @@ if (!app.requestSingleInstanceLock()) {
           const data = await executeProfilePilotManagementCommand(command, {
             profileManager,
             getTaskService: () => taskService,
+            getNativeBrowserStates: () => browserConnection?.states() ?? [],
             getPhoneService: () => phonesService,
             getDesktopService: () => desktopService,
             getSkydiveService: () => skydiveService,

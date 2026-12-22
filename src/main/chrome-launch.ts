@@ -7,6 +7,8 @@ import path from "node:path";
 import type {
   BrowserKind,
   NativeChromeProfile,
+  NativeProfileListRead,
+  NativeProfileListReadStatus,
   PublicProfile
 } from "../shared/types";
 import { accountSyncDataScore } from "./account-sync";
@@ -1146,14 +1148,30 @@ export async function scanNativeChromeProfiles(): Promise<NativeChromeProfile[]>
   return scanChromeProfilesInDir(nativeChromeUserDataDir());
 }
 
+/** Same as scanNativeChromeProfiles, plus why the list may be incomplete. */
+export async function scanNativeChromeProfilesWithStatus(
+  userDataDir = nativeChromeUserDataDir()
+): Promise<{ profiles: NativeChromeProfile[]; metadata: NativeProfileListRead }> {
+  const result = await readChromeLocalStateDetailed(userDataDir);
+  return {
+    profiles: await profilesFromLocalState(userDataDir, result.localState),
+    metadata: { status: result.status, errorCode: result.errorCode }
+  };
+}
+
 // 枚举任意 user-data-dir 里的所有 profile 子目录（读它的 Local State → info_cache）。
 // 原生系统目录和隔离目录复用同一套逻辑；隔离目录里的额外子 profile 由此发现。
 export async function scanChromeProfilesInDir(userDataDir: string): Promise<NativeChromeProfile[]> {
-  const infoCache = (await readChromeLocalStateFrom(userDataDir)).profile?.info_cache || {};
+  return profilesFromLocalState(userDataDir, await readChromeLocalStateFrom(userDataDir));
+}
+
+async function profilesFromLocalState(userDataDir: string, localState: ChromeLocalState): Promise<NativeChromeProfile[]> {
+  const rawCache = localState.profile?.info_cache;
+  const infoCache = rawCache && typeof rawCache === "object" && !Array.isArray(rawCache) ? rawCache : {};
 
   const profiles = await Promise.all(Object.entries(infoCache)
     // dirName 来自 Chrome 的 Local State，过滤掉含 ../ 或路径分隔符的恶意目录名。
-    .filter(([dirName]) => isSafePathSegment(dirName))
+    .filter(([dirName, profile]) => isSafePathSegment(dirName) && profile && typeof profile === "object")
     .map(async ([dirName, profile]) => ({
       avatarDataUrl: await readProfileAvatar(path.join(userDataDir, dirName), profile.gaia_picture_file_name || undefined),
       dirName,
@@ -1176,11 +1194,38 @@ export async function readChromeLocalState(): Promise<ChromeLocalState> {
 }
 
 async function readChromeLocalStateFrom(userDataDir: string): Promise<ChromeLocalState> {
+  return (await readChromeLocalStateDetailed(userDataDir)).localState;
+}
+
+/**
+ * Reads Local State and classifies failures instead of hiding them. macOS may
+ * deny another app's data (EPERM/EACCES); that must not look like "no profiles".
+ */
+export async function readChromeLocalStateDetailed(userDataDir: string): Promise<{
+  localState: ChromeLocalState;
+  status: NativeProfileListReadStatus;
+  errorCode: string | null;
+}> {
+  let raw: string;
   try {
-    const raw = await fs.readFile(path.join(userDataDir, "Local State"), "utf8");
-    return JSON.parse(raw) as ChromeLocalState;
+    raw = await fs.readFile(path.join(userDataDir, "Local State"), "utf8");
+  } catch (error) {
+    const code = typeof (error as NodeJS.ErrnoException)?.code === "string" ? (error as NodeJS.ErrnoException).code! : "UNKNOWN";
+    const status: NativeProfileListReadStatus = code === "ENOENT" || code === "ENOTDIR"
+      ? "missing"
+      : code === "EACCES" || code === "EPERM"
+        ? "permission_denied"
+        : "read_error";
+    return { localState: {}, status, errorCode: status === "missing" ? null : code };
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { localState: {}, status: "invalid", errorCode: null };
+    }
+    return { localState: parsed as ChromeLocalState, status: "ok", errorCode: null };
   } catch {
-    return {};
+    return { localState: {}, status: "invalid", errorCode: null };
   }
 }
 

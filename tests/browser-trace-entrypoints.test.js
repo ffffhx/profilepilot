@@ -59,9 +59,10 @@ async function fixture(t) {
     });
   });
   fs.mkdirSync(path.join(root, '.profilepilot', 'gateway'), { recursive: true });
+  // Register cleanup before listening: a failed listen must not leave the HTTP server open and hang the file.
+  t.after(async () => { await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => gateway.close(resolve))]); fs.rmSync(root, { recursive: true, force: true }); });
   await new Promise((resolve, reject) => { gateway.once('error', reject); gateway.listen(browserGatewaySocketPath(root), resolve); });
   const env = { ...process.env, HOME: root, NODE_PATH: path.resolve('node_modules'), PROFILEPILOT_MANAGEMENT_ROOT: management, AGENT_BROWSER_SOCKET_DIR: engineRoot, PROFILEPILOT_CONTROL_TRACE_FD: undefined };
-  t.after(async () => { await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => gateway.close(resolve))]); fs.rmSync(root, { recursive: true, force: true }); });
   const run = (args, input) => new Promise(resolve => {
     const child = spawn(process.execPath, [cli, '--task-kind', 'verification', '--task-id', 'private-task-value', 'browser', ...args], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = ''; child.stdout.on('data', x => stdout += x); child.stderr.on('data', x => stderr += x); child.stdin.end(input);

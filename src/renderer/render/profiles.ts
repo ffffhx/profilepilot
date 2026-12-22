@@ -7,6 +7,7 @@ import type { AgentActivity, BifrostRuleDestination, BifrostSnapshot, CdpClientI
 import { renderLiveViewSection } from "./live-view";
 import { profileAvatar } from "./profile-avatar";
 import { nativeConnectionPresentation } from "../native-connection-presentation";
+import { extensionOnlyNativeProfiles, nativeProfileListReadNotice, type ExtensionOnlyNativeProfile } from "../../shared/native-extension-only";
 import { NATIVE_CDP_UNSUPPORTED_NOTE, agentActivityLeadText, agentActivityProgressText, agentActivityTooltipText, agentBrowserOccupancyClient, cdpClientToolSummary, cdpLaunchButtonTitle, cdpPortLabel, cdpSessionText, contentionNotice, contentionNoticeShort, deleteButtonTitle, escapeHtml, focusButtonTitle, formatDate, formatRelativeTime, gatewayControlClient, gatewayUserHasControl, launchButtonTitle, listeningPortsNote, liveAddrLabel, prettyCdpClientLabel, profileAgentBrowserReserved, profileAgentControlClients, profileStatusLabel, profileUserHasControl, renderButtonLabel, sourceDetail, truncateText } from "../util";
 
 interface ConnectionActivityModel {
@@ -29,10 +30,24 @@ export function renderProfileDefaultNote(profiles: PublicProfile[]): string {
   return `<p class="default-target-note">${saved ? `默认 Profile：<strong>${escapeHtml(target?.name || saved.name)}</strong>${!target ? ' · 当前不可用，请重新选择或清除默认设置。' : ' · 未指定目标的新任务优先使用。'} <button type="button" data-action="clear-default-profile" ${store.busy ? "disabled" : ""}>清除默认</button>` : '可在 Profile 的“更多”菜单中设置默认 Profile。'}</p>`;
 }
 
+export function currentExtensionOnlyNativeProfiles(profiles: PublicProfile[]): ExtensionOnlyNativeProfile[] {
+  return store.nativeExtensionError ? [] : extensionOnlyNativeProfiles(profiles, store.nativeExtensionBrowsers, store.state?.nativeProfileListRead);
+}
+
+/** Why system Chrome profiles may be missing; empty when the list was read normally. */
+export function renderNativeProfileMetadataNotice(): string {
+  const notice = nativeProfileListReadNotice(store.state?.nativeProfileListRead, store.state?.platform);
+  return notice
+    ? `<div class="notice native-profile-metadata-notice" role="status" data-native-metadata="${escapeHtml(store.state?.nativeProfileListRead?.status || "")}"><strong>${escapeHtml(notice.title)}</strong><p>${escapeHtml(notice.message)}</p></div>`
+    : "";
+}
+
 export function renderProfilesPanel(profiles: PublicProfile[], externalInstances: ExternalChromeInstance[]): string {
   const profileGroups = groupProfilesByUserDataDir(sortByMainOrder(profiles));
+  const extensionOnly = currentExtensionOnlyNativeProfiles(profiles);
   return `
     ${renderProfileDefaultNote(profiles)}
+    ${renderNativeProfileMetadataNotice()}
     <div class="profiles-table-wrap overflow-visible border-solid border border-line rounded-xl bg-panel [box-shadow:inset_0_1px_0_rgba(255,255,255,0.04),0_18px_44px_rgba(2,6,9,0.35)]">
       <table class="profiles-table w-full border-collapse table-fixed">
         <colgroup>
@@ -55,6 +70,7 @@ export function renderProfilesPanel(profiles: PublicProfile[], externalInstances
         </thead>
         <tbody>
           ${profileGroups.map((group) => renderProfileRootGroup(group)).join("")}
+          ${extensionOnly.map(renderExtensionOnlyNativeRow).join("")}
           ${externalInstances.length ? renderExternalRows(externalInstances) : ""}
         </tbody>
       </table>
@@ -775,6 +791,44 @@ function renderQuickLaunchShortcutRow(profile: PublicProfile): string {
         aria-describedby="quick-launch-hint-${escapeHtml(profile.id)}" ${store.busy ? "disabled" : ""}>
       <small id="quick-launch-hint-${escapeHtml(profile.id)}">按键即保存 · Esc 取消</small>
     </div>
+  `;
+}
+
+// 扩展已连接、但本机未能读到 Chrome Profile 清单的系统 Profile：只显示目录标识与真实连接状态。
+// 不可选中、不提供启动/同步/删除等管理操作，也不编造名称、路径或账号。
+export function renderExtensionOnlyNativeRow(item: ExtensionOnlyNativeProfile): string {
+  const presentation = nativeConnectionPresentation(item.state, store.nativeExtensionService);
+  const live = item.state.connected && presentation.tone !== "blocked";
+  const tip = "扩展报告了这个系统 Chrome Profile，但本机未能读取它的配置信息，因此仅显示目录标识与连接状态，不提供管理操作。";
+  return `
+    <tr class="profile-child-row extension-only-row" data-extension-only="${escapeHtml(item.profileId)}">
+      <td class="profile-name-cell">
+        <div class="profile-pick w-full min-h-[auto] py-1 px-0.5 text-left">
+          <span class="profile-name-line flex items-center gap-2 min-w-0">
+            <span class="status-dot w-[9px] h-[9px] flex-[0_0_auto] rounded-full bg-line-strong ${live ? "running" : "native"}"></span>
+            <span class="profile-name block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-[15px] font-[650] leading-[1.25]">${escapeHtml(item.dirName)}</span>
+            <span class="profile-name-badges">
+              <span class="source-pill inline-flex items-center justify-center border-solid border border-line-strong rounded-full px-[9px] py-1 bg-transparent text-muted font-mono text-[11px] font-semibold whitespace-nowrap action-tooltip" data-tooltip="${escapeHtml(tip)}" tabindex="0">仅扩展连接</span>
+            </span>
+          </span>
+        </div>
+      </td>
+      <td>
+        <span class="state-pill inline-flex items-center justify-center min-w-[58px] border-solid border border-line-strong rounded-full px-[9px] py-1 bg-transparent text-muted font-mono text-[11px] font-semibold tracking-[0.06em]">未知</span>
+      </td>
+      <td>
+        <span class="registry-connection-summary" title="${escapeHtml(presentation.status)}">${escapeHtml(presentation.label)}</span>
+      </td>
+      <td>
+        <span class="registry-proxy-summary">—</span>
+      </td>
+      <td>
+        <span class="registry-proxy-summary">—</span>
+      </td>
+      <td>
+        <div class="profile-actions"><span class="muted extension-only-actions">只读</span></div>
+      </td>
+    </tr>
   `;
 }
 

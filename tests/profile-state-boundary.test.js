@@ -23,7 +23,7 @@ test('status reads neither create a store nor repair duplicate ports, write leas
   const realChrome = require('../dist/main/chrome-launch.js');
   const { ProfileStateReader } = load('profile-state', {
     electron: { app: { getAppMetrics: () => [] } },
-    './chrome-launch': { ...realChrome, scanNativeChromeProfiles: async () => [], frontmostMacProcessId: async () => null },
+    './chrome-launch': { ...realChrome, scanNativeChromeProfiles: async () => [], scanNativeChromeProfilesWithStatus: async () => ({ profiles: [], metadata: { status: 'ok', errorCode: null } }), frontmostMacProcessId: async () => null },
     './process-scan': { findExternalChromeInstances: async () => [], getCdpClientsByPort: async () => new Map([[45101, [stale]]]) },
     './cdp-client': { requestCdpTargets: async () => [] },
     './agent-browser-lease': { readActiveAgentBrowserProfileOccupancySync: () => null,

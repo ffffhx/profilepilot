@@ -12,7 +12,7 @@ import { renderLiveZoomModal } from "./live-view";
 import { renderMini } from "./mini";
 import { renderBrowserInspector } from "./browser-workspace";
 import { renderBifrostProxyModal, renderCdpModal, renderCloneTagModal, renderExtensionMigrationModal, renderGlobalInstructionsModal, renderNewModal, renderRenameModal } from "./modals";
-import { renderEmpty, renderExternalDetailsModal, renderProfileDefaultNote, renderProfileDetailsModal, renderProfilesPanel } from "./profiles";
+import { currentExtensionOnlyNativeProfiles, renderEmpty, renderExternalDetailsModal, renderNativeProfileMetadataNotice, renderProfileDefaultNote, renderProfileDetailsModal, renderProfilesPanel } from "./profiles";
 import { appRoot, store } from "../state";
 import { escapeHtml, renderBusyBanner, renderButtonLabel } from "../util";
 
@@ -51,7 +51,8 @@ export function render(): void {
 
   const profiles = store.state?.profiles || [];
   const externalInstances = store.state?.externalInstances || [];
-  const hasProfiles = profiles.length > 0 || externalInstances.length > 0;
+  const extensionOnlyProfiles = currentExtensionOnlyNativeProfiles(profiles);
+  const hasProfiles = profiles.length > 0 || externalInstances.length > 0 || extensionOnlyProfiles.length > 0;
   const profileDetailsId = store.modal?.kind === "profile-details" ? store.modal.profileId : null;
   const externalDetailsDir = store.modal?.kind === "external-details" ? store.modal.userDataDir : null;
   const profileDetailsProfile = profileDetailsId
@@ -107,8 +108,8 @@ export function render(): void {
       </section>
       <main id="main-content" class="browser-registry-layout">
         <section class="profiles-section">
-          <div class="profiles-section-head"><h2>浏览器 Profiles${store.state ? `<span class="profiles-count">${profiles.length + externalInstances.length}</span>` : ""}</h2>${hasProfiles ? `<button type="button" data-action="new-profile" ${store.busy ? "disabled" : ""}>新建 Profile</button>` : ""}</div>
-          ${!store.state ? renderProfileLoadState() : hasProfiles ? renderProfilesPanel(profiles, externalInstances) : `${store.state.defaultProfile ? renderProfileDefaultNote(profiles) : ""}${renderEmpty()}`}
+          <div class="profiles-section-head"><h2>浏览器 Profiles${store.state ? `<span class="profiles-count">${profiles.length + externalInstances.length + extensionOnlyProfiles.length}</span>` : ""}</h2>${hasProfiles ? `<button type="button" data-action="new-profile" ${store.busy ? "disabled" : ""}>新建 Profile</button>` : ""}</div>
+          ${!store.state ? renderProfileLoadState() : hasProfiles ? renderProfilesPanel(profiles, externalInstances) : `${store.state.defaultProfile ? renderProfileDefaultNote(profiles) : ""}${renderNativeProfileMetadataNotice()}${renderEmpty()}`}
         </section>
         ${renderBrowserInspector(profiles.find(profile=>profile.id === store.selectedId), externalInstances.find(instance=>instance.userDataDir === store.selectedExternalDir))}
       </main>

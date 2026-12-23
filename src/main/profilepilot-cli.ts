@@ -328,7 +328,7 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     throw new Error("用法：ppilot material list [--json]。");
   }
   if ((noun !== "profile" && noun !== "profiles") || !verb) {
-    throw new Error("用法错误：请使用 profile <list|get|create|rename|configure|start|stop|delete>。");
+    throw new Error("用法错误：请使用 profile <list|get|create|rename|configure|start|stop|sync|delete>。");
   }
   if (verb === "list" && positionals.length === 2) {
     return { json, command: { action: "profile.list" } };
@@ -462,6 +462,31 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
         name: requiredValue(name, "create 需要 --name <名称>"),
         ...(browserKind ? { browserKind } : {})
       }
+    };
+  }
+  if (verb === "sync") {
+    const usage = "sync 用法：profile sync --from <来源名称|ID> --to <目标名称|ID> [--json]；目标只能是本工具创建的独立 Profile。";
+    const rest = positionals.slice(2);
+    let source: string | undefined;
+    let target: string | undefined;
+    const fail = (message: string): never => { throw new Error(message); };
+    for (let i = 0; i < rest.length; i++) {
+      const parsedFlag = splitLongFlag(rest[i]);
+      if (parsedFlag?.flag === "--from" && source === undefined) {
+        const resolved = resolveLongFlagValue(rest, i, parsedFlag, { onError: fail, missingMessage: usage });
+        source = resolved.value;
+        i = resolved.nextIndex;
+      } else if (parsedFlag?.flag === "--to" && target === undefined) {
+        const resolved = resolveLongFlagValue(rest, i, parsedFlag, { onError: fail, missingMessage: usage });
+        target = resolved.value;
+        i = resolved.nextIndex;
+      } else {
+        throw new Error(usage);
+      }
+    }
+    return {
+      json,
+      command: { action: "profile.sync", source: requiredValue(source, usage), target: requiredValue(target, usage) }
     };
   }
   if (verb === "rename") {
@@ -920,6 +945,14 @@ export function formatHumanSuccess(response: ProfilePilotManagementResponse, act
   if (action === "profile.get") {
     return `${formatProfile(data.profile as Record<string, unknown>)}\n`;
   }
+  if (action === "profile.sync") {
+    const source = data.source as Record<string, unknown> | undefined;
+    const target = data.profile as Record<string, unknown> | undefined;
+    const copied = Array.isArray(data.copied) ? data.copied as Array<Record<string, unknown>> : [];
+    const skipped = Array.isArray(data.skipped) ? data.skipped as Array<Record<string, unknown>> : [];
+    const lines = copied.map(item => `  已同步  ${String(item.label)}`);
+    return `${data.changed === false ? "无需变更" : "同步完成"}：${String(source?.name || "")} → ${String(target?.name || "")}，同步 ${copied.length} 项，跳过 ${skipped.length} 项。\n${lines.length ? `${lines.join("\n")}\n` : ""}下一步：ppilot browser profile start "${String(target?.name || "")}" --cdp --background，然后打开页面核对登录状态。\n`;
+  }
   if (action === "profile.delete") {
     const deleted = data.deleted_profile as Record<string, unknown>;
     return `已删除 Profile“${String(deleted?.name || "") }”${data.recoverable ? "，数据已移入废纸篓" : ""}。\n`;
@@ -995,6 +1028,7 @@ function helpText(): string {
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--background] [--json]
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <名称|ID> [--json]
+  ppilot browser profile sync --from <来源名称|ID> --to <目标名称|ID> [--json]
   ppilot browser profile delete <名称|ID> --yes [--json]
 
 说明：
@@ -1006,6 +1040,7 @@ function helpText(): string {
   修改操作仅支持 ProfilePilot 创建的独立 Profile。
   --hide-automation 持久保存 Chromium 自动化标记设置，下次启动生效，不保证通过网站验证。
   系统 Profile 和子 Profile 可以查询，但不能通过 Profile 管理命令修改。
+  profile sync 把来源的登录数据复制到目标并覆盖目标原有账号数据；目标只能是已停止的独立 Profile，系统 Profile 只能作来源。
   CLI 通过本机受保护 Socket 调用正在运行的 ProfilePilot，不会直接修改 profiles.json。
 `;
 }

@@ -29,6 +29,7 @@ Profile management (desktop app on macOS/Windows; standalone Node gateway on hea
   ppilot browser profile configure <NAME|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <NAME|ID> [--json]
+  ppilot browser profile sync --from <SOURCE> --to <ISOLATED_TARGET> [--json]
   ppilot browser profile delete <NAME|ID> --yes [--json]
   ppilot gateway <start|status|ping|stop> [--json]
   Legacy ppilot profile commands remain supported.

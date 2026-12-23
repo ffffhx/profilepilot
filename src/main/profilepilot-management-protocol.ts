@@ -31,6 +31,8 @@ export function profilePilotManagementCommandTimeoutMs(
     if (method === "follow-command" && (command as { params?: { op?: unknown } }).params?.op === "setup") return 360_000;
   }
   if (command?.action === "desktop") return Math.max(defaultTimeoutMs, 60_000);
+  // Account sync copies browser storage on disk; large Profiles take minutes.
+  if (command?.action === "profile.sync") return Math.max(defaultTimeoutMs, 600_000);
   if (command?.action === "gpui" || command?.action === "local-app") return Math.max(defaultTimeoutMs, 90_000);
   if (command?.action === "task.compact" || command?.action === "task.connection.test") return Math.max(defaultTimeoutMs, 120_000);
   return defaultTimeoutMs;
@@ -100,6 +102,8 @@ export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManag
   | { action: "profile.configure"; selector: string; hideAutomation: boolean }
   | { action: "profile.start"; selector: string; cdp?: boolean; cdpPort?: number; background?: boolean; headless?: boolean; headed?: boolean; xvfb?: boolean; noSandbox?: boolean }
   | { action: "profile.stop"; selector: string }
+  /** Copy sign-in data between Profiles. `target` must be an isolated Profile created by ProfilePilot. */
+  | { action: "profile.sync"; source: string; target: string }
   | { action: "profile.delete"; selector: string; confirmed: boolean };
 
 export interface ProfilePilotManagementRequest {

@@ -63,6 +63,64 @@ export async function hiddenPagePointerOptions(
     return {};
   }
 }
+const HIDDEN_INPUT_PROBE_TIMEOUT_MS = 1000;
+/**
+ * Skipping actionability checks removes the timeout that used to reveal a page that cannot be
+ * clicked: when the whole browser application is hidden (macOS Hide, `open -j`), Chromium still
+ * delivers injected mouse moves but drops button presses, so a forced click would return success
+ * while the page saw nothing. Count trusted pointer events in the element's window around the
+ * action and fail with BROWSER_PAGE_INPUT_UNAVAILABLE when the expected kind never arrived.
+ *
+ * - `expect: "press"` (click, dblclick, check, uncheck) needs a pointerdown or mousedown.
+ * - `expect: "move"` (hover) needs any pointer event.
+ * - `judgeSuccess: false` only explains a failed action. check/uncheck verify the resulting state
+ *   themselves and send no input at all when the element is already in the requested state.
+ * If the element or its document is gone afterwards the page reacted (navigation, re-render) and
+ * the action result stands.
+ */
+export async function verifyHiddenPageInput<T>(
+  locator: Pick<Locator, "evaluate">,
+  action: () => Promise<T>,
+  options: { expect?: "press" | "move"; judgeSuccess?: boolean } = {}
+): Promise<T> {
+  const expect = options.expect ?? "press";
+  const armed = await locator.evaluate((element: Element) => {
+    const view = element.ownerDocument.defaultView as any;
+    if (!view) return false;
+    view.__ppilotInputProbe?.off();
+    const press = ["pointerdown", "mousedown"];
+    const types = [...press, "pointermove", "mousemove", "mouseover"];
+    const probe = {
+      press: 0,
+      move: 0,
+      on(event: Event) { if (!event.isTrusted) return; if (press.includes(event.type)) probe.press += 1; else probe.move += 1; },
+      off() { for (const type of types) view.removeEventListener(type, probe.on, true); delete view.__ppilotInputProbe; }
+    };
+    for (const type of types) view.addEventListener(type, probe.on, true);
+    view.__ppilotInputProbe = probe;
+    return true;
+  }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => false);
+  let result: T | undefined;
+  let failure: { error: unknown } | undefined;
+  try { result = await action(); } catch (error) { failure = { error }; }
+  if (armed) {
+    const seen = await locator.evaluate((element: Element) => {
+      const probe = (element.ownerDocument.defaultView as any)?.__ppilotInputProbe;
+      if (!probe) return null;
+      probe.off();
+      return { press: probe.press as number, move: probe.move as number };
+    }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => null);
+    const received = !seen || (expect === "press" ? seen.press > 0 : seen.press + seen.move > 0);
+    if (!received && (failure || options.judgeSuccess !== false)) {
+      throw new EngineError(
+        "The page did not receive the pointer input: its browser window is hidden (application hidden or minimized), so the action had no effect. Show the browser window, or act through eval (element.click()) or focus plus press, then read the page to confirm.",
+        "BROWSER_PAGE_INPUT_UNAVAILABLE"
+      );
+    }
+  }
+  if (failure) throw failure.error;
+  return result as T;
+}
 /**
  * Add a saved storage state to a context without clearing what is already there: cookies are
  * upserted by name/domain/path and localStorage keys are set per origin. Other cookies, other
@@ -822,24 +880,28 @@ export class BrowserEngine {
     const pointer = ["click", "dblclick", "hover", "check", "uncheck"].includes(verb)
       ? await hiddenPagePointerOptions(this.current().page, locator)
       : {};
+    // On a hidden page the forced action is verified: no trusted pointer event means it never arrived.
+    const act = <T>(run: () => Promise<T>): Promise<T> => pointer.force
+      ? verifyHiddenPageInput(locator, run, { expect: verb === "hover" ? "move" : "press", judgeSuccess: verb !== "check" && verb !== "uncheck" })
+      : run();
     switch (verb) {
       case "click":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
-          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), locator.click({ ...pointer, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] })]);
+          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
           await this.select(popup); return { url: popup.url() };
         }
-        await locator.click(pointer);
+        await act(() => locator.click(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "dblclick":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.dblclick(pointer);
+        await act(() => locator.dblclick(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "hover":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
-        await locator.hover(pointer);
+        await act(() => locator.hover(pointer));
         break;
       case "focus":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
@@ -855,12 +917,12 @@ export class BrowserEngine {
         break;
       case "check":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.check(pointer);
+        await act(() => locator.check(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "uncheck":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.uncheck(pointer);
+        await act(() => locator.uncheck(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "select": {

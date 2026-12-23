@@ -44,7 +44,7 @@ const CLOSE_TIMEOUT_MS = 2_000;
 type ManagementProfileManager = Pick<
   ProfileManager,
   "getState" | "setDefaultProfile" | "createProfile" | "renameProfile" | "configureProfileBrowser" | "launchProfile" | "launchProfileWithCdp" | "closeProfile" | "deleteProfile"
-> & Partial<Pick<ProfileManager, "syncAccount">>;
+>;
 
 export interface ProfilePilotManagementServerOptions {
   profileManager: ManagementProfileManager;
@@ -226,7 +226,7 @@ export async function executeProfilePilotManagementCommand(
       return resolveProfile(await options.profileManager.getState(), selector).id;
     });
   }
-  if (!["ping", "profile.list", "profile.default", "profile.get", "profile.create", "profile.rename", "profile.configure", "profile.start", "profile.stop", "profile.sync", "profile.delete"].includes(command.action)) {
+  if (!["ping", "profile.list", "profile.default", "profile.get", "profile.create", "profile.rename", "profile.configure", "profile.start", "profile.stop", "profile.delete"].includes(command.action)) {
     throw new ProfileManagerError("未知的管理命令。", "MANAGEMENT_COMMAND_UNKNOWN");
   }
   if (command.action === "ping") {
@@ -279,42 +279,6 @@ export async function executeProfilePilotManagementCommand(
     const profile = resolveCreatedProfile(state, created);
     options.onMutation?.();
     return { changed: true, profile: toManagementProfile(profile) };
-  }
-
-  if (command.action === "profile.sync") {
-    const state = await manager.getState();
-    const source = resolveProfile(state, command.source);
-    const target = resolveProfile(state, command.target);
-    // The target is overwritten and closed while data is written. Only Profiles created by
-    // ProfilePilot qualify: a system Chrome Profile is a source, never a target.
-    if (target.source !== "isolated" || !target.id.startsWith("isolated:")) {
-      throw new ProfileManagerError(
-        `同步目标只能是本工具创建的独立 Profile；“${target.name}”是系统或子 Profile，只能作为来源。`,
-        "PROFILE_SYNC_TARGET_NOT_ISOLATED"
-      );
-    }
-    if (source.id === target.id) {
-      throw new ProfileManagerError("同步的来源和目标不能是同一个 Profile。", "INVALID_ACCOUNT_SYNC_PROFILES");
-    }
-    // Writing account data closes a running target. Another Agent may hold it, so the caller stops it first.
-    if (target.running) {
-      throw new ProfileManagerError(
-        `同步目标“${target.name}”正在运行。请先确认没有任务在使用它并停止（ppilot browser profile stop），再重新同步。`,
-        "PROFILE_SYNC_TARGET_RUNNING"
-      );
-    }
-    if (!manager.syncAccount) {
-      throw new ProfileManagerError("当前运行环境不支持 Profile 同步。", "PROFILE_SYNC_UNSUPPORTED");
-    }
-    const result = await manager.syncAccount({ sourceProfileId: source.id, targetProfileId: target.id, launchTarget: false, onlyChanged: true });
-    options.onMutation?.();
-    return {
-      changed: result.copiedItems.length > 0,
-      source: toManagementProfile(source),
-      profile: toManagementProfile(resolveProfile(result.state, target.id)),
-      copied: result.copiedItems.map(item => ({ label: item.label, path: item.relativePath })),
-      skipped: result.skippedItems.map(item => ({ label: item.label, path: item.relativePath, reason: item.reason }))
-    };
   }
 
   // Explicitly narrow to profile mutations: unknown actions must never fall
@@ -471,9 +435,6 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
   if (command.action === "profile.create") return { action: command.action, profile_name: command.name };
   if (command.action === "profile.rename") {
     return { action: command.action, profile_selector: command.selector, profile_name: command.name };
-  }
-  if (command.action === "profile.sync") {
-    return { action: command.action, source_selector: command.source, target_selector: command.target };
   }
   if (command.action === "profile.start") {
     return {

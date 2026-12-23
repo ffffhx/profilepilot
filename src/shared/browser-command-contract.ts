@@ -36,7 +36,7 @@ const extension: Record<string, CommandContract> = {
   route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
   batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），返回每步结果与 console/network 摘要。" },
   assert: { usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--overflow-tolerance PX] [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]", description: "一键执行 E2E 页面与调试硬断言；任一断言失败返回非零退出码与结构化失败原因。" },
-  record: { usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与伴随紧凑 GIF（--gif）。" },
+  record: { usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持一键编排录制 record run（start->steps->encode->cleanup 全链路结构化回执）、HD 高清预设（--quality hd）、高对比点击视觉反馈（--click-feedback）、平滑鼠标轨迹（--cursor）、点击波纹（--ripple）与伴随紧凑 GIF（--gif）。" },
   pointer: { usage: "pointer --params-file POINTER.json", description: "使用带稳定截图的最近 observe version 执行坐标操作。", input: { kind: "click | hover", version: "FROM_OBSERVE", x: "number", y: "number" } },
   "wait-control": { usage: "wait-control [--timeout MILLISECONDS]", description: "等待原任务的控制状态变化；不会自动 resume。" }
 };
@@ -46,9 +46,9 @@ const gateway: Record<string, CommandContract> = {
   snapshot: { usage: "snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta 返回与上一次快照的紧凑差异。" },
   screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前页面截图；支持 --annotate 引用标注、元素裁剪+留白（--selector/--container/--context-padding）与基于真实 DOM 的 Figma 风格红线测量标注（--redline），截图后自动清理覆盖层。" },
   record: {
-    usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]",
-    description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与可选紧凑 GIF（--gif），停止或异常时自动清理覆盖层。",
-    input: { action: "start | stop | status", format: "mp4 | webm | gif | frames", fps: "1–30", cursor: "boolean", ripple: "boolean", gif: "boolean | path", crisp: "boolean" }
+    usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]",
+    description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏；支持一键编排录制 record run（自动 start->steps->encode->cleanup 并输出含 sourceFrameCount/outputDurationMs/outputPath/cleanup 的结构化回执）、HD 高清预设（--quality hd）、高对比点击视觉反馈（--click-feedback）、平滑鼠标轨迹（--cursor）与可选紧凑 GIF（--gif）。",
+    input: { action: "start | stop | status | run", format: "mp4 | webm | gif | frames", quality: "standard | hd | 10..100", fps: "1–30", clickFeedback: "boolean", cursor: "boolean", ripple: "boolean", gif: "boolean | path", crisp: "boolean" }
   },
   read: {
     usage: "read [--query TEXT] [--cursor N] [--limit N] [--text-limit N] | read --params-file READ.json",

@@ -68,10 +68,13 @@ ppilot browser --session verify --cdp 9225 screenshot --out redline.png \
 ppilot browser --session verify --cdp 9225 record start --out demo.mp4 --cursor --ripple --gif --fps 12 --json
 ppilot browser --session verify --cdp 9225 click "@e3"
 ppilot browser --session verify --cdp 9225 record stop --json
+
+# One-shot orchestrated HD recording with perceptible click-feedback & guaranteed cleanup
+ppilot browser --session verify --cdp 9225 record run --out demo-hd.mp4 --quality hd --steps '[["click","@e3"],["wait","300"]]' --json
 ```
 
 - **Screenshots**: supports `--full` (full scrollable page), `--annotate` (Shadow DOM `@eN` ref boxes), `--selector`/`--container` + `--context-padding <PX>` (wide context crop), and `--redline <SPEC>` / `--redline-spec-file FILE` / `--redline-title TEXT` (reads live `getBoundingClientRect()` & `getComputedStyle()`, renders non-overlapping Figma-style redline boxes, gap arrows, and callout pills via CSP-safe Shadow DOM + SVG, removes the overlay in `finally`, and returns structured `redline.measurements` and `redline.gaps`).
-- **Recording (`record start|stop|status`)**: captures unredacted frames strictly from the active tab via CDP `Page.startScreencast` on an isolated CDP session. `--cursor` and `--ripple` smoothly glide a high-contrast cursor across clicks/hovers/fills/pointer moves and spawn concentric click ripples (persisting across page navigations and auto-cleaning on stop, tab switch, disconnect, or error). `--crisp` switches screencast capture to lossless PNG at 15fps / 1920×1080; `--gif [GIF_PATH]` generates a compact companion GIF alongside the H.264 `yuv420p` MP4. Honors `PROFILEPILOT_FFMPEG_BIN` and falls back gracefully to `frames` + `manifest.json` when `ffmpeg` is absent.
+- **Recording (`record start|stop|status|run`)**: captures unredacted frames strictly from the active tab via CDP `Page.startScreencast` on an isolated CDP session. `record run` orchestrates `start -> steps -> encode -> guaranteed cleanup` with perceptible visual click-feedback enabled by default (`--click-feedback` / `--no-click-feedback`) and structured receipts (`sourceFrameCount`, `outputDurationMs`, `outputPath`, `cleanup`) across success, step failure, cancellation, and encode failure. `--quality standard|hd|N` selects the compact `standard` default, crisp 1080p `hd` preset (PNG + lanczos + CRF 15), or legacy numeric quality `10–100`. `--cursor` and `--ripple` smoothly glide a high-contrast cursor across clicks/hovers/fills/pointer moves and spawn concentric click ripples (persisting across page navigations and auto-cleaning on stop, cancel, tab switch, disconnect, or error). `--crisp` switches screencast capture to lossless PNG at 15fps / 1920×1080; `--gif [GIF_PATH]` generates a compact companion GIF alongside the H.264 `yuv420p` MP4. Honors `PROFILEPILOT_FFMPEG_BIN` and falls back gracefully to `frames` + `manifest.json` on `record stop` when `ffmpeg` is absent.
 
 ## Engine behavior
 

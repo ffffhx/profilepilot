@@ -37,6 +37,13 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       ...(command.args.includes("--observe-each") ? ["--observe-each"] : [])
     ];
   }
+  if (command.args[0] === "record" && command.args[1] === "run" && command.args.includes("--stdin")) {
+    command.args = [
+      ...command.args.filter(arg => arg !== "--stdin"),
+      "--steps",
+      readFileSync(0, "utf8")
+    ];
+  }
   const response = await sendEngineCommand(command);
   traceReceipt(response, command.args);
   if (["observe", "action"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
@@ -49,7 +56,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     const value = data?.actionOutcome ? data : data?.snapshot ?? data?.text ?? data?.title ?? data?.url ?? data?.path ?? data?.result ?? data;
     process.stdout.write((typeof value === "string" ? value : JSON.stringify(value)) + "\n");
   }
-  return response.success ? (response.data as any)?.failed ? 1 : 0 : response.code === "BROWSER_INVALID_ARGUMENTS" ? 64 : 1;
+  const data = response.data as any;
+  if (command.args[0] === "record" && command.args[1] === "run" && data && data.ok === false) {
+    return data.status === "cancelled" ? 130 : 1;
+  }
+  return response.success ? data?.failed ? 1 : 0 : response.code === "BROWSER_INVALID_ARGUMENTS" ? 64 : 1;
 }
 if (require.main === module) {
   void main().then(code => { process.exitCode = code; }).catch(error => {

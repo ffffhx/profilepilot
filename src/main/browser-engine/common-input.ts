@@ -10,10 +10,10 @@ export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin 
     const out = [verb];
     const pathFlags = verb === "screenshot"
       ? new Set(["--output", "--out", "--screenshot-dir", "--redline-spec-file"])
-      : new Set(["--output", "--out"]);
+      : new Set(["--output", "--out", "--file"]);
     const valueFlags = verb === "screenshot"
       ? new Set(["--output", "--out", "--screenshot-dir", "--screenshot-format", "--screenshot-quality", "--quality", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title"])
-      : new Set(["--output", "--out", "--format", "--fps", "--quality", "--max-width", "--max-height", "--max-duration"]);
+      : new Set(["--output", "--out", "--format", "--fps", "--quality", "--quality-preset", "--max-width", "--max-height", "--max-duration", "--file", "--steps", "--commands-json"]);
     let positionalIndex = 0;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];

@@ -16,6 +16,7 @@ import { COMMON_BROWSER_ACTIONS } from '../../shared/browser-contract';
 import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser';
 import { loadBatchPlanFromInput } from './batch';
 import { loadRedlineSpecFromInputs, parseContextPadding } from '../browser-media/redline';
+import { applyExtensionRecordCliArgs } from '../browser-media/record-cli-args';
 export { nativeControlError } from "./errors";
 
 export function nativeControlRoot(env: NodeJS.ProcessEnv = process.env): string { return env.PROFILEPILOT_NATIVE_ROOT || path.join(env.CPM_DATA_DIR || defaultDataDir(env), "browser-tasks"); }
@@ -82,9 +83,10 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow]
          [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]
                                  Run E2E assertions; exits non-zero with structured failures
-  record start|stop|status [PATH] [--out PATH] [--format mp4|webm|gif|frames] [--fps N]
-         [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]
-                                 Tab-isolated crisp recording with optional cursor trajectory, click ripple & compact GIF
+  record start|stop|status|run [PATH] [--out PATH] [--format mp4|webm|gif|frames] [--fps N]
+         [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--cursor] [--ripple]
+         [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]
+                                 Tab-isolated recording (or one-shot record run with HD preset & click feedback)
   open URL | switch ID | newTab [URL] | closeTab --tab ID
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
@@ -334,59 +336,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (redlineSpec) params.redline = redlineSpec;
   } else if (method === "record") {
     params = readParams(inline, file, stdin);
-    const sub = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
-    if (sub) params.action = sub;
-    if (!params.action) invalidInput("record 需要子命令：start、stop 或 status。");
-    const posOut = args.length && !args[0].startsWith("--") ? args.shift() : undefined;
-    if (posOut) {
-      if (output) invalidInput("record 不要同时指定位置输出路径和 --output/--out。");
-      output = posOut;
-    }
-    const formatFlag = takeLongFlag(args, "--format", { onError: invalidInput, missingMessage: "--format 需要参数（mp4|webm|gif|frames）。" });
-    const fpsFlag = takeLongFlag(args, "--fps", { onError: invalidInput, missingMessage: "--fps 需要数字。" });
-    const qualityFlag = takeLongFlag(args, "--quality", { onError: invalidInput, missingMessage: "--quality 需要数字。" });
-    const maxWidthFlag = takeLongFlag(args, "--max-width", { onError: invalidInput, missingMessage: "--max-width 需要数字。" });
-    const maxHeightFlag = takeLongFlag(args, "--max-height", { onError: invalidInput, missingMessage: "--max-height 需要数字。" });
-    const maxDurationFlag = takeLongFlag(args, "--max-duration", { onError: invalidInput, missingMessage: "--max-duration 需要秒数。" });
-    const cursorFlag = takeBooleanFlag(args, "--cursor", invalidInput);
-    const noCursorFlag = takeBooleanFlag(args, "--no-cursor", invalidInput);
-    const rippleFlag = takeBooleanFlag(args, "--ripple", invalidInput);
-    const noRippleFlag = takeBooleanFlag(args, "--no-ripple", invalidInput);
-    const crispFlag = takeBooleanFlag(args, "--crisp", invalidInput);
-    if (cursorFlag && noCursorFlag) invalidInput("record 不能同时指定 --cursor 和 --no-cursor。");
-    if (rippleFlag && noRippleFlag) invalidInput("record 不能同时指定 --ripple 和 --no-ripple。");
-    let gifFlag = false;
-    let gifPathFlag: string | undefined;
-    for (let i = 0; i < args.length; ) {
-      const parsed = splitLongFlag(args[i]);
-      if (parsed && parsed.flag === "--gif") {
-        gifFlag = true;
-        args.splice(i, 1);
-        if (parsed.hasInlineValue) {
-          if (!parsed.inlineValue) invalidInput("--gif 路径不能为空。");
-          gifPathFlag = path.resolve(parsed.inlineValue);
-        } else if (i < args.length && !args[i].startsWith("-")) {
-          gifPathFlag = path.resolve(args.splice(i, 1)[0]);
-        }
-        continue;
-      }
-      i++;
-    }
-    if (args.length) invalidInput(`未知 record 参数：${args.join(" ")}。运行 ppilot browser record --help 查看用法。`);
-    if (formatFlag !== undefined) params.format = formatFlag;
-    if (fpsFlag !== undefined) params.fps = Number(fpsFlag);
-    if (qualityFlag !== undefined) params.quality = Number(qualityFlag);
-    if (maxWidthFlag !== undefined) params.maxWidth = Number(maxWidthFlag);
-    if (maxHeightFlag !== undefined) params.maxHeight = Number(maxHeightFlag);
-    if (maxDurationFlag !== undefined) params.maxDurationSec = Number(maxDurationFlag);
-    if (cursorFlag) params.cursor = true;
-    else if (noCursorFlag) params.cursor = false;
-    if (rippleFlag) params.ripple = true;
-    else if (noRippleFlag) params.ripple = false;
-    if (crispFlag) params.crisp = true;
-    if (gifFlag) params.gif = true;
-    if (gifPathFlag !== undefined) params.gifPath = gifPathFlag;
-    if (output) params.outputPath = path.resolve(output);
+    applyExtensionRecordCliArgs(args, params, output, invalidInput);
   } else {
     positional = ["open", "newTab", "switch", "closeTab", "cdp", "extension-ui", "dialog", "screenshot"].includes(method!) && args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
     if (method === "screenshot" && positional !== undefined) {
@@ -512,11 +462,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");
     return 0;
-  } else if (method === "batch") {
+  } else if (method === "batch" || (method === "record" && params.action === "run")) {
     process.stdout.write(JSON.stringify({ ok: Boolean(result?.ok), requestId, result }) + "\n");
     if (result?.ok === false) {
-      process.exitCode = 1;
-      return 1;
+      const code = result?.status === "cancelled" ? 130 : 1;
+      process.exitCode = code;
+      return code;
     }
     return 0;
   } else {

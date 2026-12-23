@@ -70,6 +70,7 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   observe [--output|--out PATH] [--allow-activate]
                                  Save PNG and return matching version/refs/path
   action --params JSON           BrowserAction with current observation version
+  act --params JSON              Observation-version & visibility gated action (at most 1 non-execution relocate)
   click REF [--version VER]      Shortcut for action {kind:"click"} using latest/explicit ref
   fill REF TEXT [--version VER]  Shortcut for action {kind:"fill"} using latest/explicit ref
   pointer --params JSON          Coordinates from a screenshot observation

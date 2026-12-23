@@ -20,6 +20,7 @@ import { observeAfterBrowserAction } from '../browser-action-feedback';
 import { writeScreenshotOutput } from '../screenshot-output';
 import { runBrowserAssertions } from './assert';
 import { normalizeBatchPlan, type BatchStep } from './batch';
+import { executeNativeBrowserAct } from './act';
 import { BrowserTabRecorder, type RecordFormat } from './recorder';
 import {
   buildElementCropRectScript,
@@ -40,6 +41,7 @@ interface Session {
   recorder?: BrowserTabRecorder;
   recorderTab?: number;
   task: BrowserTask;
+  observationGeneration: number;
   queue: Promise<unknown>;
   epoch: number;
   ending: boolean;
@@ -102,10 +104,11 @@ function resolveServiceTtlMs(params: Record<string, unknown>): number | undefine
 
 /** Keep the complete observation server-side for freshness and effect checks.
  * External callers need refs and values, not duplicated DOM guard internals. */
-export function publicNativeObservation(observation: BrowserObservation): unknown {
+export function publicNativeObservation(observation: BrowserObservation, snapshotGeneration?: number): unknown {
   const { fast, ...result } = observation;
-  if (!fast) return result;
-  return { ...result, fast: { candidates: fast.candidates.map(candidate => {
+  const gen = Number.isSafeInteger(snapshotGeneration) && Number(snapshotGeneration) > 0 ? { snapshotGeneration } : {};
+  if (!fast) return { ...result, ...gen };
+  return { ...result, ...gen, fast: { candidates: fast.candidates.map(candidate => {
     const { ref, role, label, kind, value, checked, multiple, selectedValues, inputType, options, submit, href, offscreen } = candidate;
     const dom = (candidate as DomCandidate).dom;
     const semantics = dom ? { effect: dom.effect, enterEffect: dom.enterEffect, search: dom.search, popup: dom.popup,
@@ -691,7 +694,7 @@ export class NativeControlService {
       if (params.tabId !== undefined && Number.isSafeInteger(Number(params.tabId))) {
         claimedTabIds.add(Number(params.tabId));
       }
-      const session: Session = { task, queue: Promise.resolve(), epoch: 0, ending: false,
+      const session: Session = { task, observationGeneration: 0, queue: Promise.resolve(), epoch: 0, ending: false,
         controller: params.controller?.trim() || "CLI", source: params.source?.trim() || undefined,
         startedAt: nowIso, lastActivityAt: nowIso, lastActivityMs: now, ttlMs, claimedTabIds, pendingRequests: 0,
         lastMethod: "claim", lastRequestId: command.requestId,
@@ -830,7 +833,8 @@ export class NativeControlService {
           ? await this.withFocusLock(task.profileId, task.sessionId, runObserve)
           : await runObserve();
         task.observation = observation;
-        return publicNativeObservation(observation);
+        session.observationGeneration++;
+        return publicNativeObservation(observation, session.observationGeneration);
       }
       if (method === "site") return this.browser.siteAdapter(task, params, () => {
         if (session.ending || session.epoch !== epoch || this.sessions.get(task.sessionId) !== session) throw new NativeControlError("NATIVE_USER_IN_CONTROL", "会话已改变，网站适配读取停止。");
@@ -848,8 +852,11 @@ export class NativeControlService {
           observe: () => this.browser.observe(task, false, false),
           invalidate: () => this.browser.resetObservation(task)
         });
-        if (feedback.observation) task.observation = feedback.observation;
-        return { result, ...feedback, observation: feedback.observation ? publicNativeObservation(feedback.observation) : undefined };
+        if (feedback.observation) {
+          task.observation = feedback.observation;
+          session.observationGeneration++;
+        }
+        return { result, ...feedback, observation: feedback.observation ? publicNativeObservation(feedback.observation, session.observationGeneration) : undefined };
       };
       if (method === "dialog") {
         const accept = typeof params.accept === "boolean"
@@ -869,6 +876,24 @@ export class NativeControlService {
               ...(typeof params.promptText === "string" ? { promptText: params.promptText } : {})
             });
         return finishAction(dialogResult);
+      }
+      if (method === "act") {
+        const { result, metadata } = await executeNativeBrowserAct({
+          params,
+          task,
+          getGeneration: () => session.observationGeneration,
+          observeFresh: async () => {
+            const fresh = await this.browser.observe(task, false, false);
+            task.observation = fresh;
+            session.observationGeneration++;
+            return fresh;
+          },
+          checkLiveVisibility: (ref) => this.browser.checkRefVisibility(task, ref),
+          executeAction: (actionPayload) => this.browser.execute(task, actionPayload as any),
+          uploadFiles: (ref, files) => this.browser.uploadFiles(task, ref, files),
+          consumeObservation: () => { task.observation = undefined; }
+        });
+        return { ...metadata, ...await finishAction(result) };
       }
       if (method === "action" || method === "pointer") {
         const resolvedVersion =
@@ -1185,7 +1210,8 @@ export class NativeControlService {
             const wantShot = step.screenshot === true || typeof step.output === "string" || typeof step.path === "string" || typeof step.out === "string";
             const obs = await this.browser.observe(task, wantShot, false, { allowActivate: step.allowActivate === true });
             task.observation = obs;
-            const pub: any = publicNativeObservation(obs);
+            session.observationGeneration++;
+            const pub: any = publicNativeObservation(obs, session.observationGeneration);
             const targetOut = (step.output ?? step.out ?? step.path) as string | undefined;
             if (wantShot && typeof pub?.screenshotDataUrl === "string" && pub.screenshotDataUrl.startsWith("data:image/png;base64,")) {
               const written = await writeScreenshotOutput({

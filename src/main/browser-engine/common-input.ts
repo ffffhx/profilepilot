@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { EngineError } from "./arguments";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
+import { parseBrowserActInput } from "../../shared/browser-act-contract";
 
 /** Resolve files in the caller's cwd, not the persistent engine's startup cwd. */
 export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin = () => readFileSync(0, "utf8")): string[] {
@@ -66,7 +67,7 @@ export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin 
     arg.startsWith("--params=") ||
     arg.startsWith("--params-file=")
   );
-  if (!["observe", "action"].includes(verb) && !(["read", "pointer"].includes(verb) && hasJsonParamFlag)) {
+  if (!["observe", "action", "act"].includes(verb) && !(["read", "pointer"].includes(verb) && hasJsonParamFlag)) {
     return args;
   }
   let payload: string | undefined, output: string | undefined;
@@ -86,11 +87,12 @@ export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin 
     } else if (flag === "--output" && verb === "observe") output = path.resolve(cwd, value());
     else invalid(`不支持 ${verb} 参数 ${flag}。`);
   }
-  if ((verb === "action" || verb === "pointer") && payload === undefined) invalid(`${verb} 需要 --params-file、--params-stdin 或 --params。`);
+  if ((verb === "action" || verb === "act" || verb === "pointer") && payload === undefined) invalid(`${verb} 需要 --params-file、--params-stdin 或 --params。`);
   if ((payload?.length || 0) > 4 * 1024 * 1024) invalid("JSON 输入过大。");
   let input: any;
   try { input = JSON.parse((payload || "{}").replace(/^\uFEFF/, "")); } catch { invalid("参数必须是有效的 UTF-8 JSON。"); }
   if (verb === "action") input = parseCommonBrowserAction(input);
+  else if (verb === "act") input = parseBrowserActInput(input);
   else if (verb === "observe") {
     if (!input || typeof input !== "object" || Array.isArray(input) ||
       Object.keys(input).some(key => key !== "screenshot") || (input.screenshot !== undefined && typeof input.screenshot !== "boolean")) invalid("observe 仅接受可选的布尔值 screenshot。");

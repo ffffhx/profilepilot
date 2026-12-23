@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EngineError, type EngineCommand, required, option, has, positiveNumber, splitCommand, parseEngineCommand } from "./arguments";
 import { EngineReferences } from "./snapshot";
+import { executeEngineBrowserAct } from "./act";
 import { EngineTransport } from "./transport";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
 import { BrowserDebugSession } from '../browser-debug/session';
@@ -23,7 +24,7 @@ import {
   type RedlineRect
 } from '../browser-media/redline';
 
-const OBSERVE_AFTER_COMMAND = new Set(['action', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
+const OBSERVE_AFTER_COMMAND = new Set(['action', 'act', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
   'scrollinto', 'upload', 'press', 'key', 'keyboard', 'scroll', 'drag']);
 
@@ -372,6 +373,7 @@ export class BrowserEngine {
     switch (verb) {
       case "observe": return this.observeCommon(args);
       case "action": return this.actionCommon(args);
+      case "act": return this.actCommon(args);
       case "open": case "goto": case "navigate": {
         const url = arg(0, "URL");
         await frame.goto(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`, { waitUntil: "domcontentloaded" });
@@ -535,7 +537,7 @@ export class BrowserEngine {
     if (output && image) await writeFile(output, image, { mode: 0o600 });
     const pendingDialog = this.pendingDialogInfo(page);
     const lastDialog = this.lastDialogInfo(page);
-    const observation = { version: observed.version, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
+    const observation = { version: observed.version, snapshotGeneration: observed.snapshotGeneration, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
       fast: { candidates: Object.entries(observed.refs).map(([ref, item]) => ({ ref, role: item.role, label: item.name,
         kind: ["textbox", "searchbox", "spinbutton"].includes(item.role) ? "fill" : item.role === "combobox" ? "select" : "click" })) },
       availability: { dom: { status: "available", observedAt: at },
@@ -729,6 +731,14 @@ export class BrowserEngine {
       default:
         throw new EngineError("pointer expects click, dblclick, move, down, up, wheel or drag", "BROWSER_INVALID_ARGUMENTS");
     }
+  }
+  private async actCommon(args: string[]) {
+    return executeEngineBrowserAct({
+      args,
+      references: this.references,
+      current: () => this.current(),
+      interact: (locator, verb, verbArgs) => this.interact(locator, verb, verbArgs)
+    });
   }
   private async actionCommon(args: string[]) {
     const action = parseCommonBrowserAction(JSON.parse(required(option(args, "--params"), "--params")));

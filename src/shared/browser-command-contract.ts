@@ -1,4 +1,5 @@
 import { browserContract } from "./browser-contract";
+import { browserActOperationContract } from "./browser-act-contract";
 
 export type BrowserConnection = "extension" | "gateway";
 interface CommandContract { usage: string; description: string; input?: unknown; example?: string; note?: string; }
@@ -12,6 +13,7 @@ const common: Record<string, CommandContract> = {
   capabilities: { usage: "capabilities [COMMAND]", description: "本地输出当前连接的能力契约；实际准备状态请运行 doctor。" },
   observe: { usage: "observe [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
   action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
+  act: { usage: "act --params-file ACT.json | act --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
   readiness: { usage: "readiness", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展离线或尚未上报时，版本与能力尚无法确认；不据此判定需要更新。" },

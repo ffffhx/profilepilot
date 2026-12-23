@@ -33,6 +33,9 @@ export function profilePilotManagementCommandTimeoutMs(
   if (command?.action === "desktop") return Math.max(defaultTimeoutMs, 60_000);
   if (command?.action === "gpui" || command?.action === "local-app") return Math.max(defaultTimeoutMs, 90_000);
   if (command?.action === "task.compact" || command?.action === "task.connection.test") return Math.max(defaultTimeoutMs, 120_000);
+  if (command?.action === "profile.clone" || command?.action === "profile.import" || command?.action === "profile.sync") {
+    return Math.max(defaultTimeoutMs, 180_000);
+  }
   return defaultTimeoutMs;
 }
 
@@ -100,7 +103,37 @@ export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManag
   | { action: "profile.configure"; selector: string; hideAutomation: boolean }
   | { action: "profile.start"; selector: string; cdp?: boolean; cdpPort?: number; background?: boolean; headless?: boolean; headed?: boolean; xvfb?: boolean; noSandbox?: boolean }
   | { action: "profile.stop"; selector: string }
-  | { action: "profile.delete"; selector: string; confirmed: boolean };
+  | { action: "profile.delete"; selector: string; confirmed: boolean }
+  | {
+      action: "profile.clone";
+      source: string;
+      namePrefix?: string;
+      count?: number;
+      basePort?: number;
+      includeExtensions?: boolean;
+      launchAfter?: boolean;
+      dryRun?: boolean;
+    }
+  | {
+      action: "profile.import";
+      source?: string;
+      allNative?: boolean;
+      namePrefix?: string;
+      basePort?: number;
+      includeExtensions?: boolean;
+      launchAfter?: boolean;
+      dryRun?: boolean;
+    }
+  | {
+      action: "profile.sync";
+      source: string;
+      target: string;
+      onlyChanged?: boolean;
+      includeExtensions?: boolean;
+      onlyExtensions?: boolean;
+      launchTarget?: boolean;
+      dryRun?: boolean;
+    };
 
 export interface ProfilePilotManagementRequest {
   version: 1;

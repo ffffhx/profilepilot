@@ -24,14 +24,18 @@ Profile management (desktop app on macOS/Windows; standalone Node gateway on hea
   ppilot browser profile default [NAME|ID|--clear] [--json]
   ppilot browser profile list [--json]
   ppilot browser profile get <NAME|ID> [--json]
-  ppilot browser profile create --name NAME [--json]
+  ppilot browser profile create --name NAME [--json]                          Create an empty managed Profile
+  ppilot browser profile clone <SRC> [--name PREFIX] [--count 1-20] [--base-port PORT] [--include-extensions] [--launch] [--dry-run] [--json]
+  ppilot browser profile import <NATIVE_SRC>|--all [--name PREFIX] [--base-port PORT] [--include-extensions] [--launch] [--dry-run] [--json]
+  ppilot browser profile sync <SRC> <TARGET> [--all] [--include-extensions] [--only-extensions] [--launch] [--dry-run] [--json]
   ppilot browser profile rename <NAME|ID> NEW_NAME [--json]
   ppilot browser profile configure <NAME|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <NAME|ID> [--json]
   ppilot browser profile delete <NAME|ID> --yes [--json]
+  ppilot browser profile --help                                               Detailed create vs clone/import/sync usage
   ppilot gateway <start|status|ping|stop> [--json]
-  Legacy ppilot profile commands remain supported.
+  Legacy ppilot profile commands (and account-sync alias) remain supported.
 
 Electron applications have their own entry: ppilot electron --help.
 The existing browser --cdp entry remains compatible for registered apps.

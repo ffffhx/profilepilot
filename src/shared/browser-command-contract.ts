@@ -1,4 +1,5 @@
 import { browserContract } from "./browser-contract";
+import { browserActOperationContract } from "./browser-act-contract";
 
 export type BrowserConnection = "extension" | "gateway";
 interface CommandContract { usage: string; description: string; input?: unknown; example?: string; note?: string; }
@@ -12,6 +13,7 @@ const common: Record<string, CommandContract> = {
   capabilities: { usage: "capabilities [COMMAND]", description: "本地输出当前连接的能力契约；实际准备状态请运行 doctor。" },
   observe: { usage: "observe [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
   action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
+  act: { usage: "act --params-file ACT.json | act --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
   readiness: { usage: "readiness", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展离线或尚未上报时，版本与能力尚无法确认；不据此判定需要更新。" },
@@ -78,6 +80,33 @@ const gateway: Record<string, CommandContract> = {
   assert: {
     usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--not-text STR] [--selector CSS] [--url PAT] [--title STR]",
     description: "在当前授权目标执行一键 E2E 断言；失败时返回非零退出码与结构化原因。"
+  },
+  wait: {
+    usage: "wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | wait --url PATTERN | wait --load load|domcontentloaded|networkidle | wait --fn JS",
+    description: "等待元素状态、毫秒数、可见文本、URL 模式、页面加载状态或自定义 JS 条件满足，返回 {waited: true}。",
+    input: {
+      selector: "CSS 选择器或 @ref（默认 --state visible）",
+      state: "attached | detached | visible | hidden",
+      ms: "等待毫秒数（上限 300000）",
+      text: "等待匹配文本可见",
+      url: "等待 URL 匹配模式",
+      load: "load | domcontentloaded | networkidle",
+      fn: "等待自定义 JS 表达式返回真值"
+    },
+    example: "wait '[data-testid=report]' --state visible",
+    note: "超时时间由命令前全局参数 --timeout MS 控制（默认 15000ms）；Extension 路径无独立 wait 命令，请使用 batch 内的 wait 步骤。"
+  },
+  batch: {
+    usage: "batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] \"COMMAND\"...",
+    description: "单次进程调用按序执行命令数组（如 [[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]），返回 {results, failed}；任一步失败时整体退出码非零。",
+    input: {
+      stdin: "JSON 二维字符串数组（1–100 条命令）；不接受 Extension 的对象数组格式",
+      commands: "可选位置命令字符串列表",
+      bail: "可选布尔开关，遇首错立即中止",
+      observeEach: "可选布尔开关，每步后均返回观察"
+    },
+    example: "--json batch --stdin --bail <<< '[[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]'",
+    note: "Gateway batch 返回 {success, data:{results:[{command,success,data|error}], failed:boolean}}（与 Extension 的 steps[].ok 和数值 result.failed 不同）；不得切换连接/会话或嵌套 batch。"
   },
   debug: {
     usage: "debug [start|status|stop] [--domains Network,Runtime,Log,Performance]",

@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EngineError, type EngineCommand, required, option, has, positiveNumber, splitCommand, parseEngineCommand } from "./arguments";
 import { EngineReferences } from "./snapshot";
+import { executeEngineBrowserAct } from "./act";
 import { EngineTransport } from "./transport";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
 import { BrowserDebugSession } from '../browser-debug/session';
@@ -27,7 +28,7 @@ import {
   type RedlineRect
 } from '../browser-media/redline';
 
-const OBSERVE_AFTER_COMMAND = new Set(['action', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
+const OBSERVE_AFTER_COMMAND = new Set(['action', 'act', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
   'scrollinto', 'upload', 'press', 'key', 'keyboard', 'scroll', 'drag']);
 
@@ -46,6 +47,120 @@ export interface EngineDialogRecord {
   seq: number;
 }
 
+/**
+ * A page in a background, occluded or minimized window is hidden and never runs
+ * requestAnimationFrame. Playwright's "stable" actionability check waits on animation
+ * frames, so click/hover/check time out there even though input still reaches the page
+ * (the engine connects with noDefaults, which leaves focus emulation off on purpose).
+ * For a hidden page, confirm the element is visible and enabled without animation frames
+ * and skip the remaining actionability checks. Visible pages keep Playwright's behaviour.
+ */
+export async function hiddenPagePointerOptions(
+  page: Pick<Page, "evaluate">,
+  locator: Pick<Locator, "isVisible" | "isEnabled">
+): Promise<{ force?: true }> {
+  try {
+    const hidden = await page.evaluate(() => document.visibilityState !== "visible");
+    if (!hidden) return {};
+    if (!(await locator.isVisible()) || !(await locator.isEnabled())) return {};
+    return { force: true };
+  } catch {
+    return {};
+  }
+}
+const HIDDEN_INPUT_PROBE_TIMEOUT_MS = 1000;
+/**
+ * Skipping actionability checks removes the timeout that used to reveal a page that cannot be
+ * clicked: when the whole browser application is hidden (macOS Hide, `open -j`), Chromium still
+ * delivers injected mouse moves but drops button presses, so a forced click would return success
+ * while the page saw nothing. Count trusted pointer events in the element's window around the
+ * action and fail with BROWSER_PAGE_INPUT_UNAVAILABLE when the expected kind never arrived.
+ *
+ * - `expect: "press"` (click, dblclick, check, uncheck) needs a pointerdown or mousedown.
+ * - `expect: "move"` (hover) needs any pointer event.
+ * - `judgeSuccess: false` only explains a failed action. check/uncheck verify the resulting state
+ *   themselves and send no input at all when the element is already in the requested state.
+ * If the element or its document is gone afterwards the page reacted (navigation, re-render) and
+ * the action result stands.
+ */
+export async function verifyHiddenPageInput<T>(
+  locator: Pick<Locator, "evaluate">,
+  action: () => Promise<T>,
+  options: { expect?: "press" | "move"; judgeSuccess?: boolean } = {}
+): Promise<T> {
+  const expect = options.expect ?? "press";
+  const armed = await locator.evaluate((element: Element) => {
+    const view = element.ownerDocument.defaultView as any;
+    if (!view) return false;
+    view.__ppilotInputProbe?.off();
+    const press = ["pointerdown", "mousedown"];
+    const types = [...press, "pointermove", "mousemove", "mouseover"];
+    const probe = {
+      press: 0,
+      move: 0,
+      on(event: Event) { if (!event.isTrusted) return; if (press.includes(event.type)) probe.press += 1; else probe.move += 1; },
+      off() { for (const type of types) view.removeEventListener(type, probe.on, true); delete view.__ppilotInputProbe; }
+    };
+    for (const type of types) view.addEventListener(type, probe.on, true);
+    view.__ppilotInputProbe = probe;
+    return true;
+  }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => false);
+  let result: T | undefined;
+  let failure: { error: unknown } | undefined;
+  try { result = await action(); } catch (error) { failure = { error }; }
+  if (armed) {
+    const seen = await locator.evaluate((element: Element) => {
+      const probe = (element.ownerDocument.defaultView as any)?.__ppilotInputProbe;
+      if (!probe) return null;
+      probe.off();
+      return { press: probe.press as number, move: probe.move as number };
+    }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => null);
+    const received = !seen || (expect === "press" ? seen.press > 0 : seen.press + seen.move > 0);
+    if (!received && (failure || options.judgeSuccess !== false)) {
+      throw new EngineError(
+        "The page did not receive the pointer input: its browser window is hidden (application hidden or minimized), so the action had no effect. Show the browser window, or act through eval (element.click()) or focus plus press, then read the page to confirm.",
+        "BROWSER_PAGE_INPUT_UNAVAILABLE"
+      );
+    }
+  }
+  if (failure) throw failure.error;
+  return result as T;
+}
+/**
+ * Add a saved storage state to a context without clearing what is already there: cookies are
+ * upserted by name/domain/path and localStorage keys are set per origin. Other cookies, other
+ * keys and IndexedDB stay untouched.
+ */
+export async function mergeStorageState(
+  context: Pick<BrowserContext, "addCookies" | "newPage">,
+  state: { cookies: any[]; origins: Array<{ origin?: unknown; localStorage?: unknown }> }
+): Promise<{ cookies: number; origins: number; originsSkipped: string[] }> {
+  if (state.cookies.length) await context.addCookies(state.cookies);
+  let origins = 0;
+  const originsSkipped: string[] = [];
+  for (const entry of state.origins) {
+    const origin = typeof entry.origin === "string" ? entry.origin : "";
+    const items = Array.isArray(entry.localStorage)
+      ? entry.localStorage.filter((item: any) => item && typeof item.name === "string" && typeof item.value === "string")
+      : [];
+    if (!items.length) continue;
+    if (!/^https?:\/\//.test(origin)) { originsSkipped.push(origin); continue; }
+    let page: Page | undefined;
+    try {
+      page = await context.newPage();
+      // Serve an empty document for the origin so its localStorage is reachable without loading the site.
+      await page.route("**/*", route => route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title></title>" }));
+      await page.goto(origin, { waitUntil: "commit" });
+      await page.evaluate((pairs: Array<{ name: string; value: string }>) => { for (const pair of pairs) localStorage.setItem(pair.name, pair.value); }, items);
+      origins += 1;
+    } catch {
+      originsSkipped.push(origin);
+    } finally {
+      await page?.close().catch(() => undefined);
+    }
+  }
+  return { cookies: state.cookies.length, origins, originsSkipped };
+}
 export function commandNeedsObservation(args: string[]): boolean {
   if (OBSERVE_AFTER_COMMAND.has(args[0])) return true;
   if (args[0] === 'dialog') return ['accept', 'dismiss'].includes(args[1]);
@@ -380,6 +495,7 @@ export class BrowserEngine {
     switch (verb) {
       case "observe": return this.observeCommon(args);
       case "action": return this.actionCommon(args);
+      case "act": return this.actCommon(args);
       case "open": case "goto": case "navigate": {
         const url = arg(0, "URL");
         await frame.goto(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`, { waitUntil: "domcontentloaded" });
@@ -543,7 +659,7 @@ export class BrowserEngine {
     if (output && image) await writeFile(output, image, { mode: 0o600 });
     const pendingDialog = this.pendingDialogInfo(page);
     const lastDialog = this.lastDialogInfo(page);
-    const observation = { version: observed.version, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
+    const observation = { version: observed.version, snapshotGeneration: observed.snapshotGeneration, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
       fast: { candidates: Object.entries(observed.refs).map(([ref, item]) => ({ ref, role: item.role, label: item.name,
         kind: ["textbox", "searchbox", "spinbutton"].includes(item.role) ? "fill" : item.role === "combobox" ? "select" : "click" })) },
       availability: { dom: { status: "available", observedAt: at },
@@ -738,6 +854,14 @@ export class BrowserEngine {
         throw new EngineError("pointer expects click, dblclick, move, down, up, wheel or drag", "BROWSER_INVALID_ARGUMENTS");
     }
   }
+  private async actCommon(args: string[]) {
+    return executeEngineBrowserAct({
+      args,
+      references: this.references,
+      current: () => this.current(),
+      interact: (locator, verb, verbArgs) => this.interact(locator, verb, verbArgs)
+    });
+  }
   private async actionCommon(args: string[]) {
     const action = parseCommonBrowserAction(JSON.parse(required(option(args, "--params"), "--params")));
     if (!this.references.version || action.version !== this.references.version) throw new EngineError("动作未执行：version 已失效，请重新 observe。", "BROWSER_STALE_REF");
@@ -771,24 +895,31 @@ export class BrowserEngine {
   }
   private async interact(locator: Locator, verb: string, args: string[]): Promise<any> {
     const recActive = Boolean(this.recorder?.hasPointerOverlay());
+    const pointer = ["click", "dblclick", "hover", "check", "uncheck"].includes(verb)
+      ? await hiddenPagePointerOptions(this.current().page, locator)
+      : {};
+    // On a hidden page the forced action is verified: no trusted pointer event means it never arrived.
+    const act = <T>(run: () => Promise<T>): Promise<T> => pointer.force
+      ? verifyHiddenPageInput(locator, run, { expect: verb === "hover" ? "move" : "press", judgeSuccess: verb !== "check" && verb !== "uncheck" })
+      : run();
     switch (verb) {
       case "click":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
-          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), locator.click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] })]);
+          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
           await this.select(popup); return { url: popup.url() };
         }
-        await locator.click();
+        await act(() => locator.click(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "dblclick":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.dblclick();
+        await act(() => locator.dblclick(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "hover":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
-        await locator.hover();
+        await act(() => locator.hover(pointer));
         break;
       case "focus":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
@@ -804,12 +935,12 @@ export class BrowserEngine {
         break;
       case "check":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.check();
+        await act(() => locator.check(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "uncheck":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.uncheck();
+        await act(() => locator.uncheck(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "select": {
@@ -1517,8 +1648,14 @@ export class BrowserEngine {
     if (args[0] === "load") {
       const state = JSON.parse(await readFile(destination, "utf8"));
       if (!Array.isArray(state.cookies) || !Array.isArray(state.origins)) throw new EngineError("Invalid browser state");
-      await context.setStorageState(state);
-      return { loaded: true };
+      // context.setStorageState() first deletes every cookie and cached entry in the Profile, which
+      // silently signs a managed Profile out of all other sites. Merge by default; --replace keeps
+      // the wipe-then-load behaviour for callers that want exactly the saved state.
+      if (has(args, "--replace")) {
+        await context.setStorageState(state);
+        return { loaded: true, mode: "replace" };
+      }
+      return { loaded: true, mode: "merge", ...(await mergeStorageState(context, state)) };
     }
     throw new EngineError("state expects save or load", "BROWSER_INVALID_ARGUMENTS");
   }

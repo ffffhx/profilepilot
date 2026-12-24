@@ -96,6 +96,35 @@ Additional shared control rules:
 - Complete operations within the current task authorization without repeatedly asking for the same permission. A saved target or mode never grants new permissions or resumes a paused session.
 - Check the actual OS and installed tools. Use discovered IDs/ports and portable `--params-file` JSON input; do not copy fixed macOS paths, shell syntax or personal port tables to Windows.
 
+## Batch & Wait Templates (Extension vs Gateway — incompatible formats)
+
+Do **not** write ad-hoc sleep/`eval` polling loops when waiting for UI readiness or chaining steps. Use native `batch` + `wait`, and match the exact wire format of the active connection — Extension and Gateway use **incompatible** input and result schemas:
+
+- **Extension (`ppilot browser --session TASK batch --file plan.json`)**:
+  - Input: JSON or YAML (`--file`, `--steps`, `--stdin`; `bail` defaults to `true`, pass `--continue-on-error` to keep running after a step failure). Empty `steps` and nested `batch` ops are rejected (`NATIVE_INVALID_REQUEST`, exit `64`). There is **no** standalone Extension `wait` command — use `op: "wait"` inside `batch`.
+  - Verified template (`plan.json`):
+    ```json
+    {"bail":true,"steps":[{"op":"wait","selector":"[data-testid=report]","timeoutMs":8000},{"op":"wait","text":"打分详情","timeoutMs":8000},{"op":"observe"}]}
+    ```
+  - Semantics & error propagation: `wait.selector` checks **DOM existence** (`document.querySelector`), **not** visibility — pair with `wait.text` or `assert --selector ... --visible` when visibility matters. Check top-level `ok`, **numeric** `result.failed` (`> 0` exits `1`), and per-step `result.steps[].ok` (plus `code`/`error`).
+- **Gateway (`ppilot browser --session TASK --cdp PORT` / `ppilot electron --session TASK --cdp PORT`)**:
+  - Input: JSON array of string command arrays via `--json batch --stdin --bail` (or quoted command strings). Passing Extension-style object rows (`{"op":...}`) or nested `batch` is rejected (`BROWSER_INVALID_ARGUMENTS`, exit `64`). `--bail` is opt-in; without it, remaining rows run and any failure still exits `1`.
+  - Verified template:
+    ```sh
+    ppilot browser --session TASK --cdp PORT --json batch --stdin --bail <<'EOF'
+    [["wait","[data-testid=report]","--state","visible"],["wait","--text","打分详情"],["observe"]]
+    EOF
+    ```
+  - Standalone `wait`: `ppilot browser --session TASK --cdp PORT --timeout 8000 wait "[data-testid=report]" --state visible` (supports `--state attached|detached|visible|hidden`, `MS`, `--text`, `--url`, `--load`, `--fn`). Check `ppilot browser --connection gateway batch --help` and `ppilot browser --connection gateway wait --help` anytime.
+  - Semantics & error propagation: check **boolean** `data.failed` (`true` exits `1`) and per-step `data.results[].success` (plus `error` and optional failure `observation`).
+
+| Dimension | Extension (`ppilot browser`) | Gateway (`--cdp PORT` / `ppilot electron`) |
+| --- | --- | --- |
+| Input format | JSON/YAML `{bail, steps:[{op,...}]}` via `batch --file plan.json` | JSON `string[][]` via `--json batch --stdin --bail` |
+| Selector wait | Existence only (`document.querySelector`) | Visibility/state (`--state visible\|attached\|detached\|hidden`, default `visible`) |
+| Standalone `wait` | No (use `batch` step `op: "wait"`) | Yes (`wait SELECTOR\|MS\|--text\|--url\|--load\|--fn`) |
+| Failure check | Numeric `result.failed` (`> 0`) & `steps[].ok` | Boolean `data.failed` & `results[].success` |
+
 ## Verification media (Redline screenshots & annotated recordings)
 
 Both browser routes (`ppilot browser` extension and `ppilot browser --cdp PORT` / `ppilot electron --cdp PORT` Gateway) support built-in UI verification media without touching the OS screen or leaving stray DOM behind:

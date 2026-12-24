@@ -36,6 +36,7 @@ export const commonBrowserHelp = `Common contract v${BROWSER_CONTRACT_VERSION} (
   COMMAND --help | help COMMAND            Help for the selected connection
   observe [--output PATH]                   JSON DOM, version, refs and availability
   action --params-file ACTION.json          ${COMMON_BROWSER_ACTIONS.join(" | ")}
+  act --params-file ACT.json                Observation-version & visibility gated action (bounded single non-execution relocate)
   action --params-stdin                     UTF-8 JSON; no shell escaping of values
 Every action carries the current observation version. Successful actions wait 500ms
 and return a fresh observation/version/refs. Use it for the next action.

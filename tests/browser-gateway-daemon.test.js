@@ -10,13 +10,14 @@ const { removeFixtureDir } = require("./helpers/fixture-home.cjs");
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
   ensureConfiguredGatewayProfileRunning,
+  findActiveProfilePilotNotice,
   prepareGatewayTransport,
   runAgentBrowserWrapper
 } = require("../dist/main/agent-browser-wrapper.js");
 const { acquireAgentBrowserProfileLeaseSync, readAgentBrowserProfileLeaseSync } = require("../dist/main/agent-browser-lease.js");
 const {
-  BROWSER_GATEWAY_START_GENERATION_ENV, browserGatewaySocketPath, ensureBrowserGatewayDaemon, readBrowserGatewayShutdownGeneration,
-  requestBrowserGateway, subscribeBrowserGatewayEvents
+  BROWSER_GATEWAY_START_GENERATION_ENV, browserGatewayDaemonIdentityPath, browserGatewaySocketPath, ensureBrowserGatewayDaemon,
+  readBrowserGatewayShutdownGeneration, readOrCreateBrowserGatewayDaemonIdentity, requestBrowserGateway, subscribeBrowserGatewayEvents
 } = require("../dist/main/browser-gateway-client.js");
 const {
   BrowserGatewayDaemon,
@@ -806,6 +807,59 @@ test("reconnect timeout releases the old Session and leaves a terminal Agent not
       daemonInstanceId: "daemon-replacement"
     }, { homeDir: home });
     assert.equal(replacement.profile.ownerSessionId, "cx-replacement");
+  } finally {
+    ws?.close();
+    await daemon.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a driver still connected at Gateway shutdown does not expire its Session afterwards", async () => {
+  const home = gatewayFixtureHome("pp-gw-stop-leak-");
+  const fakeChrome = writeFakeChrome(home);
+  const port = await freePort();
+  const graceMs = 150;
+  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: graceMs });
+  const sessionId = "cx-stop-leak";
+  const identityPath = browserGatewayDaemonIdentityPath(sessionId, home);
+  let ws;
+  await daemon.start();
+  try {
+    await requestBrowserGateway({
+      action: "launch-profile",
+      profileId: "profile-stop-leak",
+      profileName: "Profile Stop Leak",
+      publicPort: port,
+      executable: process.execPath,
+      args: [fakeChrome]
+    }, { homeDir: home });
+    const daemonInstanceId = readOrCreateBrowserGatewayDaemonIdentity(sessionId, home);
+    const acquired = await requestBrowserGateway({
+      action: "acquire",
+      publicPort: port,
+      sessionId,
+      daemonInstanceId
+    }, { homeDir: home });
+    ws = await openWebSocket(acquired.webSocketUrl);
+    await waitFor(async () => {
+      const current = await requestBrowserGateway({ action: "status" }, { homeDir: home });
+      return current.state.profiles.find((profile) => profile.publicPort === port)?.driverState === "connected";
+    }, "Gateway driver connection");
+
+    // Shutdown closes the driver's socket itself. That disconnect must not start
+    // a reconnect deadline that outlives the daemon and later retires the Session.
+    await daemon.stop();
+    await new Promise((resolve) => setTimeout(resolve, graceMs * 3));
+    assert.equal(
+      existsSync(identityPath) ? readFileSync(identityPath, "utf8").trim() : "",
+      daemonInstanceId,
+      "a stopped Gateway must not retire the driver identity"
+    );
+    assert.equal(
+      findActiveProfilePilotNotice(["--session", sessionId, "snapshot"], { ...process.env, AGENT_BROWSER_SESSION: sessionId }),
+      null,
+      "a stopped Gateway must not leave a terminal Agent notice"
+    );
   } finally {
     ws?.close();
     await daemon.stop();

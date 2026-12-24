@@ -592,7 +592,10 @@ test("P0-3: claim --ttl real timer reaps idle session automatically without wait
     params: { tabId: 8, ttlMs: 40 }
   });
   assert.equal(service.hasSessions(), true);
-  await new Promise(resolve => setTimeout(resolve, 120));
+  const deadline = Date.now() + 1_500;
+  while (service.hasSessions() && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
   assert.equal(service.hasSessions(), false, "idle session with 40ms TTL must be auto-reaped by timer");
 });
 

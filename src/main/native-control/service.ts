@@ -319,10 +319,21 @@ export class NativeControlService {
   private scheduleSessionTtl(sessionId: string, session: Session): void {
     this.clearSessionTtl(session);
     if (!session.ttlMs || session.ending) return;
-    const remaining = Math.max(1, session.ttlMs - Math.max(0, this.now() - session.lastActivityMs));
+    const idleMs = Math.max(0, this.now() - session.lastActivityMs);
+    const deadlineMs = session.pendingRequests === 0 ? session.ttlMs : session.ttlMs + 60_000;
+    const remaining = Math.max(1, deadlineMs - idleMs);
     session.ttlTimer = setTimeout(() => {
       session.ttlTimer = undefined;
-      if (this.sessions.get(sessionId) === session) void this.reapExpiredSessions();
+      if (this.sessions.get(sessionId) !== session || session.ending || session.ttlMs === undefined) return;
+      const currentIdleMs = this.now() - session.lastActivityMs;
+      if ((session.pendingRequests === 0 && currentIdleMs >= session.ttlMs) || currentIdleMs >= session.ttlMs + 60_000) {
+        void this.reapExpiredSessions();
+        return;
+      }
+      // Monotonic setTimeout can fire slightly before wall-clock Date.now() reaches ttlMs
+      // (especially on Windows), or a request may still be in flight. Reschedule instead of
+      // dropping the timer until the 30s fallback interval.
+      this.scheduleSessionTtl(sessionId, session);
     }, remaining);
     session.ttlTimer.unref?.();
   }

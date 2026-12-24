@@ -18,7 +18,7 @@ ppilot browser --profile native:Default --session research claim --tab 123
 ppilot browser --session research observe
 ```
 
-Replace `native:Default` and `123` with actual status/tabs results. Choose a unique session name and reuse it. Claim an explicit existing tab when known; `--new-tab` requests a new background tab, and `--new-window [--window-width W --window-height H]` creates an isolated background window (`focused: false`) ideal for parallel multi-Agent E2E runs without competing for active tab focus. Extensions with `multiSession` support allow multiple concurrent sessions/Agents to share one Profile on disjoint tabs or isolated windows; claiming a tab already owned by another session or claiming while the Profile is under user takeover returns `NATIVE_SESSION_CONFLICT`. `connected: true` alone does not guarantee compatibility: a claim requires extension 0.2.0+ with current capabilities. For `NATIVE_EXTENSION_UPDATE_REQUIRED`, update/reload the extension, preserving pairing.
+Replace `native:Default` and `123` with actual status/tabs results. Choose a unique session name and reuse it. Claim an explicit existing tab when known; `--new-tab` requests a new background tab, and `--new-window [--window-width W --window-height H]` creates an isolated background window (`focused: false`) ideal for parallel multi-Agent E2E runs without competing for active tab focus. Claimed agent sessions enforce server-side `--strict-background` by default (pass `--no-strict-background` only when explicitly requested), rejecting unapproved foreground focus/window activation (`Page.bringToFront`, `Target.activateTarget`, `focus`, or raw `safeActivate`/`foreground` without `--allow-activate`) with `NATIVE_STRICT_BACKGROUND_BLOCKED` (exit `64`). Extensions with `multiSession` support allow multiple concurrent sessions/Agents to share one Profile on disjoint tabs or isolated windows; claiming a tab already owned by another session or claiming while the Profile is under user takeover returns `NATIVE_SESSION_CONFLICT`. Manually closing an agent-claimed tab (`chrome.tabs.onRemoved`) immediately releases its tab ownership locks and cleans up session state so subsequent claims are never wedged. Authorizing a secondary profile never silently overwrites a disconnected primary profile binding. `connected: true` alone does not guarantee compatibility: a claim requires extension 0.2.0+ with current capabilities. For `NATIVE_EXTENSION_UPDATE_REQUIRED`, update/reload the extension, preserving pairing.
 
 ## Observe and act
 
@@ -65,7 +65,9 @@ On Windows PowerShell 5.1/7, use `ppilot` (the installed `ppilot.ps1` entry take
 
 `capabilities` / `schema` describe the common observe/action input contract; they do not prove the target is connected. For explicit local file selection use `action` JSON with `{"kind":"upload","ref":"e2","files":["ABSOLUTE_PATH"],"version":"FROM_OBSERVE"}`. Reobserve to check the selected file before any separately authorized submission.
 
-Run `ppilot browser --profile PROFILE_ID doctor` for live extension/service/CLI versions, capabilities, ownership and installation mode. `status.sessions` includes controller, task title, activity and pending requests; idle time does not authorize stealing a session. `--controller NAME --task TEXT` labels a claim. `wait-control --timeout 30000` waits for release without claiming or resuming. Failure `recovery` reports cause, stage, actionOutcome and nextStep; `unknown` execution requires reconciliation. Bounded diagnostic logs record request correlation and hashed session/target identities, never input values or page text; doctor returns their directory.
+Run `ppilot browser --profile PROFILE_ID doctor` for live extension/service/CLI versions, capabilities, ownership, installation mode, `devToolsActivePort` diagnostics (clearly distinguishing `DEVTOOLS_ACTIVE_PORT_MISSING` when `chrome://inspect/#remote-debugging` is disabled vs `MACOS_TCC_PERMISSION_DENIED` on macOS `EPERM`/`EACCES` with Full Disk Access remediation), and `routingHints.highRiskOAuth` (recommending live `native:Default` for Google/OAuth flows). `status.sessions` includes controller, task title, `strictBackground`, activity and pending requests; idle time does not authorize stealing a session. `--controller NAME --task TEXT` labels a claim. `wait-control --timeout 30000` waits for release without claiming or resuming. Failure `recovery` reports cause, stage, actionOutcome and nextStep; `unknown` execution requires reconciliation. Bounded diagnostic logs record request correlation and hashed session/target identities, never input values or page text; doctor returns their directory.
+
+The Chrome Extension Bridge includes a `#stuck` -> `#releasing` detach-and-reattach recovery state machine for `chrome.debugger` so third-party extension iframes (1Password, translators, ad blockers) that cause Chrome to silently reject debugger commands without firing `onDetach` recover automatically (surfacing `NATIVE_DEBUGGER_RECOVERED` without replaying uncertain input), plus a deferred lightweight `requestAnimationFrame` nudge keepalive during stalled background tab input waits.
 
 Use `open URL`, `switch TAB_ID` and `newTab` with the same `--session`. Ordinary inputs do not focus the browser window. Chrome internal pages, discarded tabs and native dialogs have limitations; report failures rather than bringing windows forward to guess an outcome.
 
@@ -107,11 +109,16 @@ ppilot browser --session TASK observe
 
 `extension.json` contains `{"extensionId":"TARGET_EXTENSION_ID"}`; obtain the
 actual ID from the installed target extension. Chrome remote debugging must be
-enabled in `chrome://inspect/#remote-debugging`. `connect` returns `authorizing`
-immediately. Ask the user to accept Chrome's connection dialog while this request
-is alive; poll `status` until `ready` or `failed`. The service keeps the connection
-across commands, so authorization is not requested for every read or click.
-After `failed`, inspect the cause and disconnect before an explicit new attempt.
+enabled in `chrome://inspect/#remote-debugging`. If `connect` fails before
+authorization, distinguish `NATIVE_TCC_PERMISSION_DENIED` (exit `69` — macOS TCC
+`EPERM`/`EACCES` denied reading Chrome's `DevToolsActivePort`; grant Full Disk
+Access and restart) from `NATIVE_EXTENSION_UI_NOT_READY` (`DevToolsActivePort`
+missing because remote debugging is not enabled in Chrome). `connect` returns
+`authorizing` immediately. Ask the user to accept Chrome's connection dialog while
+this request is alive; poll `status` until `ready` or `failed`. The service keeps
+the connection across commands, so authorization is not requested for every read
+or click. After `failed`, inspect the cause and disconnect before an explicit new
+attempt.
 
 `observe` returns visible button/link labels within the selected extension's
 frames embedded in the authorized tab. `button.json` contains the returned

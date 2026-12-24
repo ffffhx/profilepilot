@@ -12,7 +12,19 @@ export interface ControlRecovery {
 
 export function controlRecovery(code: string, context: Partial<Pick<ControlRecovery, "stage" | "actionOutcome">> = {}): ControlRecovery {
   let result: Omit<ControlRecovery, "cause" | "automaticReplay">;
-  if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED|CONFIRMATION_REQUIRED/.test(code)) result = {
+  if (code === "NATIVE_STRICT_BACKGROUND_BLOCKED") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "fix-input",
+    instruction: "服务端 --strict-background 护栏已拦截未授权的前台切焦或窗口激活请求。默认保持后台操作（如视口截图、claim --new-window）；确需短暂激活时请向用户说明影响并在授权后显式传入 --allow-activate。"
+  };
+  else if (code === "NATIVE_TCC_PERMISSION_DENIED") result = {
+    stage: "connection", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-readiness",
+    instruction: "macOS TCC（完全磁盘访问权限）拒绝读取 Chrome DevToolsActivePort（EPERM/EACCES）。请按错误提示授予完全磁盘访问权限后重启终端/应用；普通已配对的 ppilot browser 扩展命令不受影响。"
+  };
+  else if (code === "NATIVE_PROFILE_BINDING_PROTECTED") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-connection",
+    instruction: "已阻止新 Profile 静默覆盖已绑定的主 Profile；请先显式断开原绑定或确认替换，再重新配对。"
+  };
+  else if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED|CONFIRMATION_REQUIRED/.test(code)) result = {
     stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "fix-input",
     instruction: "修正参数后重新调用；不要从失败结果中读取会话或元素引用。"
   };

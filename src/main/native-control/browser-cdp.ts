@@ -1,9 +1,6 @@
-import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { CdpBrowserClient } from "../cdp-client";
-import { nativeChromeUserDataDir } from "../chrome-launch";
-import { parseNativeDebugEndpoint } from "../tasks/native-installer";
 import type { NativeEvent } from "../tasks/native-bridge";
+import { inspectNativeDevToolsActivePort, type DevToolsActivePortInspection } from "./devtools-port-diagnostics";
 import { NativeControlError } from "./errors";
 
 export const ALLOWED_BROWSER_PROTOCOLS = new Set(["http:", "https:", "chrome-extension:", "chrome:"]);
@@ -36,6 +33,7 @@ export function isPrivilegedBrowserUrl(raw: unknown): boolean {
 
 export interface BrowserCdpRouterOptions {
   endpoint?: () => Promise<string>;
+  inspectDevToolsPort?: () => Promise<DevToolsActivePortInspection>;
   connect?: typeof CdpBrowserClient.connect;
   connectTimeoutMs?: number;
 }
@@ -93,17 +91,29 @@ export class NativeBrowserCdpRouter {
   }
 
   private async resolveEndpoint(): Promise<string> {
-    try {
-      if (this.options.endpoint) return await this.options.endpoint();
-      const portFile = path.join(nativeChromeUserDataDir(), "DevToolsActivePort");
-      return parseNativeDebugEndpoint(await readFile(portFile, "utf8"));
-    } catch (error) {
-      if (error instanceof NativeControlError) throw error;
+    if (this.options.endpoint) {
+      try {
+        return await this.options.endpoint();
+      } catch (error) {
+        if (error instanceof NativeControlError) throw error;
+        throw new NativeControlError(
+          "NATIVE_EXTENSION_UI_NOT_READY",
+          "打开或操作 chrome-extension:// / chrome:// 页面需要浏览器级 CDP。请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启远程调试后重试。"
+        );
+      }
+    }
+    const inspected = await (this.options.inspectDevToolsPort || inspectNativeDevToolsActivePort)();
+    if (inspected.status === "ready" && inspected.endpoint) return inspected.endpoint;
+    if (inspected.status === "permission_denied") {
       throw new NativeControlError(
-        "NATIVE_EXTENSION_UI_NOT_READY",
-        "打开或操作 chrome-extension:// / chrome:// 页面需要浏览器级 CDP。请先在 Chrome 打开 chrome://inspect/#remote-debugging 并开启远程调试后重试。"
+        "NATIVE_TCC_PERMISSION_DENIED",
+        `${inspected.message}${inspected.remediation ? ` ${inspected.remediation}` : ""}`
       );
     }
+    throw new NativeControlError(
+      "NATIVE_EXTENSION_UI_NOT_READY",
+      `打开或操作 chrome-extension:// / chrome:// 页面需要浏览器级 CDP。${inspected.message}${inspected.remediation ? ` ${inspected.remediation}` : ""}`
+    );
   }
 
   private async ensureClient(): Promise<CdpBrowserClient> {

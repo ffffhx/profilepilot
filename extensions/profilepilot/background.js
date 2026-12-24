@@ -33,9 +33,10 @@ function renewExtensionUi(s = primarySession) {
 const frameGuards = new Map();
 let frameGuardAttachPermit;
 let debuggerRecovery, debuggerRecoverySerial = 0, debuggerRecoveryBudget, debuggerDiagnostic;
+let debuggerState = 'detached', tabClosedByUser = false;
 function reportDebugger(reason, phase, attempts = 0, code, s = primarySession) {
   s.debuggerDiagnostic = { id: crypto.randomUUID(), at: new Date().toISOString(),
-    reason: ['target_closed', 'canceled_by_user'].includes(reason) ? reason : 'unknown', phase, attempts, ...(code ? { code } : {}) };
+    reason: ['target_closed', 'canceled_by_user', 'stuck_command'].includes(reason) ? reason : 'unknown', phase, attempts, ...(code ? { code } : {}) };
   send({ type: 'debuggerDiagnostic', sessionId: s.sessionId, diagnostic: s.debuggerDiagnostic });
 }
 function frameGuardPermission(message, sender) {
@@ -122,6 +123,8 @@ const primarySession = {
   get debuggerRecoverySerial() { return debuggerRecoverySerial; }, set debuggerRecoverySerial(v) { debuggerRecoverySerial = v; },
   get debuggerRecoveryBudget() { return debuggerRecoveryBudget; }, set debuggerRecoveryBudget(v) { debuggerRecoveryBudget = v; },
   get debuggerDiagnostic() { return debuggerDiagnostic; }, set debuggerDiagnostic(v) { debuggerDiagnostic = v; },
+  get debuggerState() { return debuggerState; }, set debuggerState(v) { debuggerState = v; },
+  get tabClosedByUser() { return tabClosedByUser; }, set tabClosedByUser(v) { tabClosedByUser = v; },
   get frameGuardAttachPermit() { return frameGuardAttachPermit; }, set frameGuardAttachPermit(v) { frameGuardAttachPermit = v; },
   get commandQueue() { return commandQueue; }, set commandQueue(v) { commandQueue = v; },
   controlGeneration() { return `${controlInstance}:${controlEpoch}`; }
@@ -129,10 +132,10 @@ const primarySession = {
 function createPeerSession(id) {
   const peer = {
     sessionId: id, currentTab: undefined, isolatedWindowId: undefined, allowedTabs: new Set(), ownership: 'user',
-    attached: false, pausedByBrowser: false, controlEpoch: 0, controlInstance: crypto.randomUUID(),
+    attached: false, pausedByBrowser: false, tabClosedByUser: false, controlEpoch: 0, controlInstance: crypto.randomUUID(),
     controlIssue: undefined, preview: false, extensionUi: undefined, childSessions: new Map(),
     debugFrameCapture: false, debuggerRecovery: undefined, debuggerRecoverySerial: 0,
-    debuggerRecoveryBudget: undefined, debuggerDiagnostic: undefined, frameGuardAttachPermit: undefined,
+    debuggerRecoveryBudget: undefined, debuggerDiagnostic: undefined, debuggerState: 'detached', frameGuardAttachPermit: undefined,
     commandQueue: Promise.resolve(),
     controlGeneration() { return `${peer.controlInstance}:${peer.controlEpoch}`; }
   };
@@ -336,6 +339,55 @@ let access = { blockedOrigins: [], confirmActions: false }, uiSequence = 0;
 const uiPending = new Map();
 let previewCapture;
 const inputFrames = new Map();
+const inputRafKeepalives = new Map();
+const INPUT_RAF_NUDGE_DELAY_MS = 250;
+const INPUT_RAF_NUDGE_INTERVAL_MS = 400;
+const INPUT_RAF_NUDGE_MAX_TICKS = 20;
+function stopInputRafKeepalive(tabId) {
+  const entry = inputRafKeepalives.get(tabId);
+  if (!entry) return;
+  entry.stopped = true;
+  if (entry.timer) clearTimeout(entry.timer);
+  inputRafKeepalives.delete(tabId);
+}
+// Background tabs can throttle timers/rAF during long input waits. Schedule a
+// deferred, lightweight requestAnimationFrame nudge only while an input command
+// remains pending; fast inputs cancel it before any extra CDP command runs.
+function startBackgroundInputRafKeepalive(tabId, s = primarySession, cdpSessionId) {
+  const owner = s.sessionId, epoch = s.controlEpoch, recovery = s.debuggerRecoverySerial;
+  const current = () => s.attached && s.debuggerState === 'attached' && s.ownership === 'agent' && !s.pausedByBrowser && !s.extensionUi &&
+    s.currentTab === tabId && s.sessionId === owner && s.controlEpoch === epoch && s.debuggerRecoverySerial === recovery;
+  if (!owner || !current()) return () => {};
+  stopInputRafKeepalive(tabId);
+  const entry = { stopped: false, timer: undefined, ticks: 0 };
+  inputRafKeepalives.set(tabId, entry);
+  const schedule = (ms) => {
+    if (entry.stopped || inputRafKeepalives.get(tabId) !== entry) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      if (entry.stopped || inputRafKeepalives.get(tabId) !== entry || !current() || entry.ticks >= INPUT_RAF_NUDGE_MAX_TICKS) {
+        if (inputRafKeepalives.get(tabId) === entry) stopInputRafKeepalive(tabId);
+        return;
+      }
+      entry.ticks++;
+      void Promise.resolve().then(() => chrome.debugger.sendCommand(
+        { tabId, ...(cdpSessionId ? { sessionId: cdpSessionId } : {}) },
+        'Runtime.evaluate',
+        { expression: '(() => { if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {}); return true; })()', returnByValue: true }
+      )).catch(() => {}).finally(() => {
+        if (!entry.stopped && inputRafKeepalives.get(tabId) === entry && current() && entry.ticks < INPUT_RAF_NUDGE_MAX_TICKS) {
+          schedule(INPUT_RAF_NUDGE_INTERVAL_MS);
+        }
+      });
+    }, ms);
+    entry.timer?.unref?.();
+  };
+  schedule(INPUT_RAF_NUDGE_DELAY_MS);
+  return () => {
+    if (inputRafKeepalives.get(tabId) === entry) stopInputRafKeepalive(tabId);
+    else { entry.stopped = true; if (entry.timer) clearTimeout(entry.timer); }
+  };
+}
 // Track active Page.captureScreenshot IPC promises until Chrome settles them so
 // overlapping/stacked surface readbacks on background tabs never crash Chrome.
 const inFlightCaptures = new Map();
@@ -478,19 +530,123 @@ async function safeCaptureScreenshot(tabId, params = {}, previewOnly = false, cd
   }
   return runSerialized();
 }
+function isWedgedDebuggerCommandError(message) {
+  return /Cannot access a chrome-extension:\/\/ URL of different extension|Detached while handling command|Debugger is not attached|Session with given id not found|No target with given id|Cannot access contents of/i.test(String(message || ''));
+}
+// Self-healing state machine (#stuck -> #releasing -> detach + frameGuard sweep -> reattach)
+// for third-party extension iframes (1Password, translators, ad blockers) that cause Chrome to
+// silently reject chrome.debugger commands without emitting chrome.debugger.onDetach.
+function recoverStuckDebugger(s = primarySession, reason = 'stuck_command') {
+  if (s.debuggerRecovery) return s.debuggerRecovery.promise;
+  const tabId = s.currentTab, owner = s.sessionId, generation = s.controlGeneration();
+  if (!tabId || !owner || s.ownership !== 'agent' || s.pausedByBrowser || !s.allowedTabs.has(tabId)) {
+    return Promise.resolve(false);
+  }
+  const job = { cancelled: false, promise: undefined };
+  const check = () => {
+    if (job.cancelled || s.currentTab !== tabId || s.sessionId !== owner || s.controlGeneration() !== generation || s.ownership !== 'agent' || s.pausedByBrowser) {
+      throw Error('控制状态已改变，自动恢复已取消。');
+    }
+  };
+  s.debuggerRecovery = job;
+  job.promise = (async () => {
+    let attempts = 0;
+    try {
+      const scope = `${generation}:${tabId}`;
+      if (s.debuggerRecoveryBudget?.scope !== scope || Date.now() - s.debuggerRecoveryBudget.started > 10000) {
+        s.debuggerRecoveryBudget = { scope, started: Date.now(), count: 0 };
+      }
+      if (++s.debuggerRecoveryBudget.count > 3) {
+        throw Object.assign(new Error('同一页面反复卡死或断开，已停止自动重连；请检查页面扩展或调试器冲突。'), { code: 'NATIVE_DEBUGGER_RECOVERY_LIMIT' });
+      }
+      s.debuggerState = 'stuck';
+      reportDebugger(reason, 'stuck', 0, undefined, s);
+      check();
+
+      s.debuggerState = 'releasing';
+      reportDebugger(reason, 'releasing', 0, undefined, s);
+      inputFrames.delete(tabId);
+      stopInputRafKeepalive(tabId);
+      pendingDialogs.delete(tabId);
+      const wasAttached = s.attached;
+      s.attached = false;
+      s.preview = false;
+      s.childSessions.clear();
+      s.debugFrameCapture = false;
+      if (wasAttached) {
+        await bounded(chrome.debugger.detach({ tabId }), 1000, '清理卡死调试会话超时。').catch(() => {});
+      }
+      check();
+      await delay(50);
+      check();
+
+      for (attempts = 1; attempts <= 2; attempts++) {
+        const tab = await bounded(chrome.tabs.get(tabId), 1000, '检查调试标签页超时。');
+        check();
+        if (!s.allowedTabs.has(tabId) || tab.incognito || !/^https?:\/\//.test(tab.url || '') || tab.discarded || tab.frozen || tab.status === 'unloaded') {
+          throw Object.assign(new Error('原调试标签页已关闭、休眠或不再是可控制的网页。'), { code: 'NATIVE_DEBUGGER_TARGET_UNAVAILABLE' });
+        }
+        s.debuggerState = 'attaching';
+        reportDebugger(reason, 'attaching', attempts, undefined, s);
+        try {
+          await attach(check, true, s);
+          check();
+          break;
+        } catch (error) {
+          check();
+          const transient = error.code === 'NATIVE_FRAME_GUARD_UNAVAILABLE' ||
+            (error.code === 'NATIVE_EXTENSION_FRAME_CONFLICT' && attempts === 1) ||
+            (error.code === 'NATIVE_DEBUGGER_UNAVAILABLE' && /No (?:tab|target)|target closed|frame.*(?:removed|not found)|document.*(?:unloaded|changed)/i.test(error.message));
+          if (attempts === 2 || !transient) throw error;
+          await delay(150);
+          check();
+        }
+      }
+      s.debuggerState = 'attached';
+      s.debuggerRecoverySerial++;
+      s.controlIssue = undefined;
+      reportDebugger(reason, 'recovered', attempts, undefined, s);
+      send({ type: 'cdp', sessionId: s.sessionId, tabId: s.currentTab, method: 'ProfilePilot.debuggerReconnected', params: {} });
+      await publish();
+      return true;
+    } catch (cause) {
+      if (!job.cancelled && s.currentTab === tabId && s.sessionId === owner && s.controlGeneration() === generation && s.ownership === 'agent') {
+        const error = debuggerFailure(cause);
+        s.debuggerState = 'detached';
+        reportDebugger(reason, 'failed', attempts, error.code, s);
+        rememberIssue(Object.assign(new Error(`Chrome 调试会话自愈失败（${reason}）：${error.message}`), { code: error.code }), s);
+        s.ownership = 'user';
+        s.controlEpoch++;
+        s.pausedByBrowser = true;
+        groupState('failed', s.sessionId);
+        await releaseFrameGuards(s);
+        await publish();
+      }
+      return false;
+    } finally {
+      if (s.debuggerRecovery === job) s.debuggerRecovery = undefined;
+    }
+  })();
+  return job.promise;
+}
 async function debuggerCommand(method, params = {}, previewOnly = false, cdpSessionId, s = primarySession) {
   // A background tab may have no compositor frame. Visual reads are optional
   // and cannot cause uncertain input, so timing out must not revoke ownership.
   const visualOnly = previewOnly || method === 'Page.captureScreenshot';
   const recoverySerial = s.debuggerRecoverySerial;
   const owner = s.sessionId, epoch = s.controlEpoch, commandTab = s.currentTab;
+  let stopRafKeepalive = () => {};
   try {
     const tabId = s.currentTab;
     if (method === 'Page.captureScreenshot') {
       return await safeCaptureScreenshot(tabId, params, previewOnly, cdpSessionId, s);
     }
     const operation = chrome.debugger.sendCommand({ tabId, ...(cdpSessionId ? { sessionId: cdpSessionId } : {}) }, method, params);
-    if (!previewOnly && /^Input\.(dispatch(?:Mouse|Key|Touch)Event|insertText|imeSetComposition)$/.test(method)) requestInputFrame(tabId, s);
+    const isInputMethod = !previewOnly && /^Input\.(dispatch(?:Mouse|Key|Touch)Event|insertText|imeSetComposition)$/.test(method);
+    if (isInputMethod) {
+      requestInputFrame(tabId, s);
+      stopRafKeepalive = startBackgroundInputRafKeepalive(tabId, s, cdpSessionId);
+    }
     return await bounded(operation, visualOnly ? 2500 : 10000,
       `${previewOnly ? '实时画面' : visualOnly ? '截图' : method === 'Runtime.evaluate' ? '页面读取或操作' : '浏览器操作'}无响应，已停止等待。`);
   } catch (error) {
@@ -498,20 +654,39 @@ async function debuggerCommand(method, params = {}, previewOnly = false, cdpSess
       forgetChildSession(cdpSessionId, s.childSessions);
       throw staleFrameSession();
     }
-    if (/Detached while handling command|Debugger is not attached|Session with given id not found/i.test(String(error.message))) {
+    if (!visualOnly && isWedgedDebuggerCommandError(error?.message)) {
       // The browser's detach event can arrive just after the command rejection.
       for (let turn = 0; turn < 5 && !s.debuggerRecovery && recoverySerial === s.debuggerRecoverySerial && s.ownership === 'agent'; turn++) await delay(20);
       if ((s.debuggerRecovery && await s.debuggerRecovery.promise) || recoverySerial !== s.debuggerRecoverySerial) {
         throw Object.assign(new Error('页面调试连接已自动恢复。上一操作可能已执行，请重新观察页面核查结果，不要重放输入或提交。'), { code: 'NATIVE_DEBUGGER_RECOVERED' });
+      }
+      // Chrome silently rejected the command without firing chrome.debugger.onDetach
+      // (common when third-party extensions inject chrome-extension:// iframes).
+      // Run our #stuck -> #releasing detach-and-reattach recovery state machine.
+      const stillOwned = s.sessionId === owner && s.controlEpoch === epoch && s.currentTab === commandTab && s.ownership === 'agent' && !s.pausedByBrowser;
+      if (stillOwned) {
+        const recovered = await recoverStuckDebugger(s, 'stuck_command');
+        if (recovered) {
+          throw Object.assign(new Error('页面调试连接已从卡死状态自动分离并重连。上一操作可能已执行，请重新观察页面核查结果，不要重放输入或提交。'), { code: 'NATIVE_DEBUGGER_RECOVERED' });
+        }
+        throw debuggerFailure(s.controlIssue || error);
       }
     }
     if (!visualOnly && String(error.message).includes('无响应')) {
       const retained = s.sessionId === owner && s.controlEpoch === epoch && s.currentTab === commandTab && s.ownership === 'agent' && !s.pausedByBrowser;
       error = Object.assign(new Error(`${error.message}（${method}）操作结果尚未确认，请重新观察核查结果，勿重放操作。`),
         { code: retained ? 'NATIVE_COMMAND_TIMEOUT' : 'NATIVE_TIMEOUT_UNCERTAIN' });
-      if (retained) { s.controlEpoch++; await detach(s); await publish(); }
+      if (retained) {
+        s.debuggerState = 'stuck';
+        reportDebugger('stuck_command', 'stuck', 0, 'NATIVE_COMMAND_TIMEOUT', s);
+        s.controlEpoch++;
+        await detach(s);
+        await publish();
+      }
     }
     throw error;
+  } finally {
+    stopRafKeepalive();
   }
 }
 function requireOwner(expected) {
@@ -540,6 +715,8 @@ async function state() {
       tabs: [...s.allowedTabs],
       ownership: s.ownership,
       pausedByBrowser: s.pausedByBrowser,
+      ...(s.tabClosedByUser ? { tabClosedByUser: true } : {}),
+      debuggerState: s.debuggerState,
       controlGeneration: s.controlGeneration(),
       controlIssue: s.controlIssue,
       dialogPending: s.currentTab ? pendingDialogs.get(s.currentTab) : undefined,
@@ -569,6 +746,8 @@ async function state() {
     dialogPending: lead.currentTab ? pendingDialogs.get(lead.currentTab) : undefined,
     sessions: sessionList,
     pausedByBrowser: lead.pausedByBrowser,
+    ...(lead.tabClosedByUser ? { tabClosedByUser: true } : {}),
+    debuggerState: lead.debuggerState,
     controlIssue: lead.controlIssue,
     debuggerDiagnostic: lead.debuggerDiagnostic,
     connectionError,
@@ -766,9 +945,10 @@ async function attach(check = () => {}, duringRecovery = false, s = primarySessi
     throw new Error('标签页正在休眠；请显式打开该页恢复后继续，后台操作不会切换当前页面。');
   }
   const guardResult = /^https?:\/\//.test(tab.url) ? await prepareFrameGuard(check, duringRecovery, s) : undefined;
-  if (s.attached) return;
+  if (s.attached) { s.debuggerState = 'attached'; return; }
   const target = { tabId: s.currentTab };
   let expired = false;
+  s.debuggerState = 'attaching';
   const attaching = (async () => {
     try { await chrome.debugger.attach(target, '1.3'); }
     catch (error) {
@@ -781,9 +961,10 @@ async function attach(check = () => {}, duringRecovery = false, s = primarySessi
   })().then(() => {
     if (expired) { void chrome.debugger.detach(target).catch(() => {}); return; }
     s.attached = true;
+    s.debuggerState = 'attached';
   });
   try { await bounded(attaching, 4000, '无法连接授权标签页，请检查 Chrome 的调试提示后继续。'); check(); }
-  catch (error) { expired = true; if (s.attached) await detach(s); throw debuggerFailure(error); }
+  catch (error) { expired = true; if (s.attached) await detach(s); else s.debuggerState = 'detached'; throw debuggerFailure(error); }
 }
 async function attachForTask(check = () => {}, s = primarySession) {
   const generation = s.controlGeneration();
@@ -810,12 +991,16 @@ async function detach(s = primarySession) {
   clearExtensionUi(s);
   if (s.currentTab !== undefined) {
     inputFrames.delete(s.currentTab);
+    stopInputRafKeepalive(s.currentTab);
     pendingDialogs.delete(s.currentTab);
   }
   if (s.debuggerRecovery) s.debuggerRecovery.cancelled = true;
-  const tabId = s.currentTab; const wasAttached = s.attached; s.attached = false; s.preview = false;
+  const tabId = s.currentTab; const wasAttached = s.attached;
+  s.debuggerState = wasAttached ? 'releasing' : 'detached';
+  s.attached = false; s.preview = false;
   s.childSessions.clear(); s.debugFrameCapture = false;
   if (wasAttached) await bounded(chrome.debugger.detach({ tabId }), 1000, '停止浏览器调试超时。').catch(() => {});
+  s.debuggerState = 'detached';
   await releaseFrameGuards(s);
 }
 async function select(tabId, check = () => {}, s = primarySession) {
@@ -1153,7 +1338,12 @@ async function handle(method, p, check = () => {}) {
   if (method === 'claim') {
     const existing = findSession(p.sessionId);
     if (existing && existing.ownership === 'user') requireOwner(p.sessionId);
-    const userTaken = allActiveSessions().find(s => s.sessionId !== p.sessionId && (s.ownership === 'user' || s.pausedByBrowser));
+    const wantsIsolatedTarget = p.newTab === true || p.newWindow === true;
+    const userTaken = allActiveSessions().find(s =>
+      s.sessionId !== p.sessionId &&
+      (s.ownership === 'user' || s.pausedByBrowser) &&
+      !(wantsIsolatedTarget && s.tabClosedByUser === true && s.allowedTabs.size === 0 && s.currentTab === undefined)
+    );
     if (userTaken) throw Object.assign(new Error('这个 Profile 已由另一个任务占用。'), { code: 'NATIVE_SESSION_CONFLICT' });
     if (p.tabId !== undefined) {
       const conflict = ownerSessionForTab(Number(p.tabId), p.sessionId);
@@ -1172,7 +1362,7 @@ async function handle(method, p, check = () => {}) {
       if (!existing && !usePrimary) peerSessions.delete(p.sessionId);
       throw error;
     }
-    s.sessionId = p.sessionId; s.ownership = 'agent'; s.pausedByBrowser = false;
+    s.sessionId = p.sessionId; s.ownership = 'agent'; s.pausedByBrowser = false; s.tabClosedByUser = false;
     groupState('running', s.sessionId, p.taskTitle);
     await saveSelection(); check();
     await attachForTask(check, s); s.controlIssue = undefined;
@@ -1294,6 +1484,9 @@ async function handle(method, p, check = () => {}) {
   }
   if (method === 'disconnect') { await disconnect(true); return {}; }
   if (method === 'focus') {
+    if (p.strictBackground === true && p.allowActivate !== true) {
+      throw Object.assign(new Error('服务端 --strict-background 已阻止未授权的窗口激活请求（focus）。'), { code: 'NATIVE_STRICT_BACKGROUND_BLOCKED' });
+    }
     const s = p.sessionId ? findSession(p.sessionId) : leadSession();
     const targetTab = s?.currentTab;
     if (!targetTab) throw new Error('浏览器会话不匹配。');
@@ -1336,7 +1529,8 @@ async function handle(method, p, check = () => {}) {
   if (s.extensionUi && method !== 'tabs') throw Object.assign(new Error('扩展界面模式已启用，请先 extension-ui disconnect 再操作网页。'), { code: 'NATIVE_EXTENSION_UI_ACTIVE' });
   if (method === 'preparePointer') {
     const tab = await chrome.tabs.get(s.currentTab); check(); requireOwner(p.sessionId);
-    if (p.foreground === true && !tab.active) {
+    const allowForeground = p.foreground === true && (p.strictBackground !== true || p.allowActivate === true);
+    if (allowForeground && !tab.active) {
       await withFocusLock(async () => {
         check(); requireOwner(p.sessionId);
         await chrome.tabs.update(s.currentTab, { active: true });
@@ -1742,26 +1936,29 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   send({ type: 'cdp', sessionId: s.sessionId, cdpSessionId: source.sessionId, tabId: source.tabId, method, params });
 });
 chrome.debugger.onDetach.addListener((source, reason) => {
-  const s = allActiveSessions().find(entry => entry.currentTab === source.tabId && (entry.attached || entry.debuggerRecovery || entry.frameGuardAttachPermit));
+  const s = allActiveSessions().find(entry => entry.currentTab === source.tabId && (entry.attached || entry.debuggerRecovery || entry.frameGuardAttachPermit || entry.debuggerState === 'releasing'));
   if (!s) return;
   inputFrames.delete(source.tabId);
+  stopInputRafKeepalive(source.tabId);
   pendingDialogs.delete(source.tabId);
-  // Cancellation can arrive while an attach promise is pending. It must win
+  // Cancellation can arrive while an attach or releasing promise is pending. It must win
   // even though our attached flag has not been set yet.
   if (reason === 'canceled_by_user') {
     if (s.debuggerRecovery) s.debuggerRecovery.cancelled = true;
     reportDebugger(reason, 'cancelled', 0, undefined, s); s.controlIssue = undefined;
-    s.attached = false; s.preview = false; s.childSessions.clear(); s.debugFrameCapture = false;
+    s.attached = false; s.preview = false; s.debuggerState = 'detached'; s.childSessions.clear(); s.debugFrameCapture = false;
     s.ownership = 'user'; s.controlEpoch++; s.pausedByBrowser = true; groupState('paused', s.sessionId);
     void releaseFrameGuards(s).then(publish); return;
   }
+  // Intentional self-healing detach during #releasing is already owned by recoverStuckDebugger/detach.
+  if (s.debuggerState === 'releasing') return;
   if (!s.attached) return;
   reportDebugger(reason, 'detached', 0, undefined, s);
   // A document navigation loses the old guard's removal history. Reconnect
   // only the same still-authorized live HTTP(S) tab; Chrome enforces access and
   // debugger exclusivity. This restores transport, never a command or input.
   if (reason === 'target_closed' && s.ownership === 'agent' && !s.pausedByBrowser && s.allowedTabs.has(s.currentTab) && !s.debuggerRecovery) {
-    s.attached = false; s.preview = false; s.childSessions.clear(); s.debugFrameCapture = false;
+    s.attached = false; s.preview = false; s.debuggerState = 'detached'; s.childSessions.clear(); s.debugFrameCapture = false;
     const tabId = s.currentTab, owner = s.sessionId, generation = s.controlGeneration();
     const job = { cancelled: false, promise: undefined };
     const check = () => {
@@ -1783,6 +1980,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
           if (!s.allowedTabs.has(tabId) || tab.incognito || !/^https?:\/\//.test(tab.url || '') || tab.discarded || tab.frozen || tab.status === 'unloaded') {
             throw Object.assign(new Error('原调试标签页已关闭、休眠或不再是可控制的网页。'), { code: 'NATIVE_DEBUGGER_TARGET_UNAVAILABLE' });
           }
+          s.debuggerState = 'attaching';
           reportDebugger(reason, 'attaching', attempts, undefined, s);
           try { await attach(check, true, s); check(); break; }
           catch (error) {
@@ -1795,6 +1993,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
             await delay(150); check();
           }
         }
+        s.debuggerState = 'attached';
         s.debuggerRecoverySerial++; s.controlIssue = undefined;
         reportDebugger(reason, 'recovered', attempts, undefined, s);
         send({ type: 'cdp', sessionId: s.sessionId, tabId: s.currentTab, method: 'ProfilePilot.debuggerReconnected', params: {} });
@@ -1802,6 +2001,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
       } catch (cause) {
         if (!job.cancelled && s.currentTab === tabId && s.sessionId === owner && s.controlGeneration() === generation && s.ownership === 'agent') {
           const error = debuggerFailure(cause);
+          s.debuggerState = 'detached';
           reportDebugger(reason, 'failed', attempts, error.code, s);
           rememberIssue(Object.assign(new Error(`Chrome 调试连接断开（${reason}），恢复失败：${error.message}`), { code: error.code }), s);
           s.ownership = 'user'; s.controlEpoch++; s.pausedByBrowser = true; groupState('failed', s.sessionId); await releaseFrameGuards(s); await publish();
@@ -1813,7 +2013,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
   }
   reportDebugger(reason, 'failed', 0, 'NATIVE_DEBUGGER_DETACHED', s);
   rememberIssue(Object.assign(new Error(`Chrome 已断开当前页面的调试连接（${reason}）；请检查目标状态。`), { code: 'NATIVE_DEBUGGER_DETACHED' }), s);
-  s.attached = false; s.preview = false; s.ownership = 'user'; s.controlEpoch++; s.pausedByBrowser = true; groupState('failed', s.sessionId); void releaseFrameGuards(s).then(publish);
+  s.attached = false; s.preview = false; s.debuggerState = 'detached'; s.ownership = 'user'; s.controlEpoch++; s.pausedByBrowser = true; groupState('failed', s.sessionId); void releaseFrameGuards(s).then(publish);
 });
 chrome.tabs.onUpdated.addListener((id, change) => {
   if (allActiveSessions().some(s => s.currentTab === id) && (change.url || change.title)) void publish();
@@ -1864,17 +2064,34 @@ chrome.tabs.onRemoved.addListener(id => {
   for (const record of taskGroups.values()) record.enrolled = record.enrolled.filter(tabId => tabId !== id);
   createdTabs.delete(id); borrowedUserTabs.delete(id); pendingDialogs.delete(id);
   inFlightCaptures.delete(id); captureCooldownUntil.delete(id);
+  inputFrames.delete(id); stopInputRafKeepalive(id);
+  for (const [key, guard] of [...frameGuards]) {
+    if (guard.tabId === id) frameGuards.delete(key);
+  }
   logoTabs.delete(id); appliedLogos.delete(id);
   allowedTabs.delete(id);
   for (const saved of taskTabs.values()) { saved.tabs = saved.tabs.filter(other => other !== id); if (saved.tabId === id) saved.tabId = undefined; }
   if (!allActiveSessions().length && id === currentTab) {
-    attached = false; ownership = 'user'; controlEpoch++; pausedByBrowser = false; currentTab = undefined;
+    attached = false; debuggerState = 'detached'; ownership = 'user'; controlEpoch++; pausedByBrowser = false; tabClosedByUser = false; currentTab = undefined;
   }
   for (const s of allActiveSessions()) {
     s.allowedTabs.delete(id);
     if (id === s.currentTab) {
-      s.attached = false; s.ownership = 'user'; s.controlEpoch++; s.pausedByBrowser = Boolean(s.sessionId);
-      groupState('paused', s.sessionId); s.currentTab = undefined;
+      if (s.debuggerRecovery) s.debuggerRecovery.cancelled = true;
+      clearExtensionUi(s);
+      s.childSessions.clear(); s.debugFrameCapture = false;
+      s.attached = false; s.preview = false; s.debuggerState = 'detached';
+      s.controlEpoch++;
+      s.currentTab = undefined;
+      if (s !== primarySession && s.allowedTabs.size === 0) {
+        // Immediately release peer tab ownership lock & session entry when user closes its last claimed tab.
+        s.ownership = 'user'; s.pausedByBrowser = false; s.tabClosedByUser = true;
+        groupState('cancelled', s.sessionId);
+        peerSessions.delete(s.sessionId);
+      } else {
+        s.ownership = 'user'; s.pausedByBrowser = Boolean(s.sessionId); s.tabClosedByUser = s.allowedTabs.size === 0;
+        groupState('paused', s.sessionId);
+      }
     }
   }
   void saveSelection().then(publish);
@@ -1980,7 +2197,16 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       if (!code.startsWith('PP1.') || code.length > 2000) throw new Error('配对码无效。');
       const value = JSON.parse(atob(code.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
       if (value.version !== 1 || !Number.isInteger(value.port) || value.port < 1024 || value.port > 65535 || !/^native:[^/\\]{1,100}$/.test(value.profileId) || !/^[a-f0-9]{64}$/.test(value.token)) throw new Error('配对码无效。');
-      await disconnect(); config = value; currentTab = undefined; pausedByBrowser = false;
+      // Guard profile binding updates: a newly authorized secondary profile must
+      // never silently overwrite an existing (even disconnected) primary binding
+      // unless the caller explicitly disconnects first or confirms replacement.
+      if (config?.profileId && config.profileId !== value.profileId && message.replaceBinding !== true) {
+        throw Object.assign(
+          new Error(`当前扩展已绑定主 Profile（${config.profileId}），已阻止新 Profile（${value.profileId}）静默覆盖；请先显式断开原绑定或在确认替换后重试。`),
+          { code: 'NATIVE_PROFILE_BINDING_PROTECTED' }
+        );
+      }
+      await disconnect(); config = value; currentTab = undefined; pausedByBrowser = false; tabClosedByUser = false; debuggerState = 'detached';
       peerSessions.clear(); allowedTabs.clear(); borrowedUserTabs.clear(); pendingDialogs.clear();
       taskTabs.clear(); taskGroups.clear(); createdTabs.clear(); syncTabLogos();
       await chrome.storage.local.set({ connection: config }); await saveSelection();

@@ -12,7 +12,7 @@ import {
 import { directConnectionChromeArgs, ensureProfileBifrostProxy, ensureUpstreamProxy } from "./bifrost-proxy";
 import { waitForCdp } from "./cdp-client";
 import { loadUnpackedExtensionsOverCdp } from "./cdp-page";
-import { buildLinuxChromeLaunchArgs, normalizeBrowserKind, resolveBrowserExecutable } from "./chrome-launch";
+import { buildLinuxChromeLaunchArgs, normalizeBrowserKind, resolveBrowserExecutable, sanitizeGatewayChromeLaunchArgs } from "./chrome-launch";
 import { getMigratedExtensionLaunchPlan } from "./migrated-extension-launch";
 
 export async function ensureConfiguredGatewayProfileRunning(
@@ -62,13 +62,13 @@ export async function ensureConfiguredGatewayProfileRunning(
     : configured.profile.upstreamProxy
       ? await ensureUpstreamProxy(configured.profile.upstreamProxy)
       : directConnectionChromeArgs(configured.profile.directConnection);
-  const baseArgs = [
+  const baseArgs = sanitizeGatewayChromeLaunchArgs([
     `--user-data-dir=${configured.userDataDir}`,
     "--no-first-run",
     ...(configured.profile.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : []),
     ...proxyArgs,
     ...launchPlan.launchArgs
-  ];
+  ], { env });
   const { args } = buildLinuxChromeLaunchArgs(baseArgs, { env });
   await requestBrowserGateway({
     action: "launch-profile",

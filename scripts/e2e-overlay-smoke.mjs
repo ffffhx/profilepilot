@@ -412,7 +412,6 @@ function chromeArgs({ port, tempDir, headless }) {
     "--disable-default-apps",
     "--disable-dev-shm-usage",
     "--disable-extensions",
-    "--disable-popup-blocking",
     "--disable-sync",
     "--disable-translate",
     "--no-sandbox",

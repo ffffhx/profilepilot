@@ -25,6 +25,7 @@ import {
   resolveBrowserExecutable,
   resolveLinuxDisplayMode,
   resolveXvfbExecutable,
+  sanitizeGatewayChromeLaunchArgs,
   scanNativeChromeProfiles
 } from "./chrome-launch";
 import { DefaultTargetStore } from "./default-targets";
@@ -348,11 +349,11 @@ export class HeadlessProfileService {
         launchEnv.FAKE_CHROME_ARGS_FILE = this.env.FAKE_CHROME_ARGS_FILE;
       }
 
-      const baseArgs = [
+      const baseArgs = sanitizeGatewayChromeLaunchArgs([
         `--user-data-dir=${profilePath}`,
         "--no-first-run",
         ...(stored.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : [])
-      ];
+      ], { env: this.env });
       const { args: chromeArgs } = buildLinuxChromeLaunchArgs(baseArgs, {
         headless: command.headless,
         headed: command.headed,

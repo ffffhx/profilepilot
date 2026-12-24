@@ -62,6 +62,8 @@ interface Session {
   ttlMs?: number;
   ttlTimer?: NodeJS.Timeout;
   claimedTabIds: Set<number>;
+  strictBackground: boolean;
+  tabClosedByUser?: boolean;
   pendingRequests: number;
   lastMethod?: string;
   lastRequestId?: string;
@@ -134,6 +136,7 @@ export class NativeControlService {
   private readonly receiptLimit: number;
   private readonly receiptTtlMs: number;
   private readonly defaultClaimTtlMs: number;
+  private readonly defaultStrictBackground: boolean;
   private readonly now: () => number;
   private readonly activeSessionStorage = new AsyncLocalStorage<string>();
   private readonly expiring = new Set<Promise<void>>();
@@ -148,7 +151,7 @@ export class NativeControlService {
   constructor(
     private readonly bridge: NativeBrowserBridge,
     private readonly root: string,
-    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions; vaultStore?: VaultStore } = {}
+    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; strictBackground?: boolean; now?: () => number; browserCdp?: BrowserCdpRouterOptions; vaultStore?: VaultStore } = {}
   ) {
     this.vaultStore = options.vaultStore ?? new VaultStore();
     this.receiptLimit =
@@ -163,6 +166,7 @@ export class NativeControlService {
       Number.isSafeInteger(options.defaultClaimTtlMs) && Number(options.defaultClaimTtlMs) > 0 && Number(options.defaultClaimTtlMs) <= MAX_CLAIM_TTL_MS
         ? Number(options.defaultClaimTtlMs)
         : DEFAULT_CLAIM_TTL_MS;
+    this.defaultStrictBackground = options.strictBackground !== false;
     this.now = typeof options.now === "function" ? options.now : Date.now;
     this.browserCdp = new NativeBrowserCdpRouter(options.browserCdp);
     const scopedBridge: NativeBrowserTransport = {
@@ -179,32 +183,45 @@ export class NativeControlService {
       },
       request: async (profileId, method, params = {}, timeoutMs) => {
         const sid = (typeof params.sessionId === "string" ? params.sessionId : undefined) || this.activeSessionStorage.getStore();
+        const activeSession = sid ? this.sessions.get(sid) : undefined;
+        let effectiveParams = params;
+        if (activeSession?.strictBackground) {
+          if (method === "preparePointer" && params.foreground === true && params.allowActivate !== true) {
+            const { foreground: _fg, ...safeParams } = params;
+            effectiveParams = safeParams;
+          } else if (method === "focus" && params.allowActivate !== true) {
+            throw new NativeControlError(
+              "NATIVE_STRICT_BACKGROUND_BLOCKED",
+              "服务端 --strict-background 已阻止未授权的窗口激活请求（focus）。确需置前激活时请经用户授权并显式传入 --allow-activate。"
+            );
+          }
+        }
         if (sid && this.browserCdp.has(sid)) {
           if (method === "cdp") {
             return this.browserCdp.sendCdp(
               sid,
-              String(params.method || ""),
-              (params.params as Record<string, unknown>) || {},
-              typeof params.cdpSessionId === "string" ? params.cdpSessionId : undefined,
+              String(effectiveParams.method || ""),
+              (effectiveParams.params as Record<string, unknown>) || {},
+              typeof effectiveParams.cdpSessionId === "string" ? effectiveParams.cdpSessionId : undefined,
               timeoutMs
             );
           }
           if (method === "preparePointer") return {};
           if (method === "open") {
-            if (isPrivilegedBrowserUrl(params.url)) {
+            if (isPrivilegedBrowserUrl(effectiveParams.url)) {
               const tabId = this.viewStateForSession(bridge.states().find(s => s.profileId === profileId), sid)?.tabId ?? 1;
-              return this.browserCdp.open(profileId, sid, String(params.url), tabId);
+              return this.browserCdp.open(profileId, sid, String(effectiveParams.url), tabId);
             }
             await this.browserCdp.detach(sid);
           }
           if (method === "switch" || method === "closeTab") {
             await this.browserCdp.detach(sid);
           }
-        } else if (sid && method === "open" && isPrivilegedBrowserUrl(params.url)) {
+        } else if (sid && method === "open" && isPrivilegedBrowserUrl(effectiveParams.url)) {
           const tabId = this.viewStateForSession(bridge.states().find(s => s.profileId === profileId), sid)?.tabId ?? 1;
-          return this.browserCdp.open(profileId, sid, String(params.url), tabId);
+          return this.browserCdp.open(profileId, sid, String(effectiveParams.url), tabId);
         }
-        return bridge.request(profileId, method, params, timeoutMs);
+        return bridge.request(profileId, method, effectiveParams, timeoutMs);
       }
     };
     this.browser = new NativeBrowser(scopedBridge, path.join(root, "native-control-artifacts"));
@@ -478,8 +495,19 @@ export class NativeControlService {
       session.claimedTabIds.clear();
       if (Number.isSafeInteger(rawEntry.tabId)) session.claimedTabIds.add(rawEntry.tabId!);
       for (const tid of rawEntry.tabs || []) if (Number.isSafeInteger(tid)) session.claimedTabIds.add(tid);
-    } else if (state?.ownerSessionId === session.task.sessionId && Number.isSafeInteger(state.tabId)) {
-      session.claimedTabIds.add(state.tabId!);
+      session.tabClosedByUser = rawEntry.tabClosedByUser === true && session.claimedTabIds.size === 0;
+    } else if (state?.ownerSessionId === session.task.sessionId) {
+      if (Number.isSafeInteger(state.tabId)) {
+        session.claimedTabIds.add(state.tabId!);
+        session.tabClosedByUser = false;
+      } else if (rawState?.tabClosedByUser === true) {
+        session.claimedTabIds.clear();
+        session.tabClosedByUser = true;
+      }
+    } else if (rawState?.connected && Array.isArray(rawState.sessions) && !rawEntry && session.control.owned) {
+      // Extension already retired a peer session (e.g., user closed its last claimed tab).
+      session.claimedTabIds.clear();
+      session.tabClosedByUser = true;
     }
     if(session.frameTab!==state?.tabId)session.debugFrames?.clear();session.frameTab=state?.tabId;
     const next = { connected: state?.connected === true, owned: state?.ownerSessionId === session.task.sessionId,
@@ -514,6 +542,7 @@ export class NativeControlService {
     if (command.method === "claim" && command.params?.newWindow === true && command.params?.tabId !== undefined) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 不能同时指定 --new-window 和 --tab。"));
     if (command.method === "claim" && command.params?.activeTab !== undefined && typeof command.params.activeTab !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 activeTab 必须是 JSON 布尔值。"));
     if (command.method === "claim" && command.params?.useCurrentTab !== undefined && typeof command.params.useCurrentTab !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 useCurrentTab 必须是 JSON 布尔值。"));
+    if (command.method === "claim" && command.params?.strictBackground !== undefined && typeof command.params.strictBackground !== "boolean") return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "claim 的 strictBackground 必须是 JSON 布尔值。"));
     if (typeof command.requestId !== "string" || !/^[\w.-]{1,128}$/.test(command.requestId)) return Promise.reject(new NativeControlError("NATIVE_INVALID_REQUEST", "需要唯一 requestId。"));
     const signature = JSON.stringify(command);
     const existingActionReceipt = this.receipts.get(command.requestId);
@@ -590,7 +619,7 @@ export class NativeControlService {
     const idleMs = Math.max(0, this.now() - session.lastActivityMs);
     const tabs = [...session.claimedTabIds];
     return { sessionId: id, profileId: session.task.profileId, tabId: state?.tabId, ...(tabs.length ? { tabs } : {}), title: session.task.title, controller: session.controller,
-      source: session.source, startedAt: session.startedAt, lastActivityAt: session.lastActivityAt,
+      source: session.source, strictBackground: session.strictBackground, ...(session.tabClosedByUser ? { tabClosedByUser: true } : {}), startedAt: session.startedAt, lastActivityAt: session.lastActivityAt,
       idleMs, ...(session.ttlMs !== undefined ? { ttlMs: session.ttlMs, expiresAt: new Date(session.lastActivityMs + session.ttlMs).toISOString() } : {}),
       pendingRequests: session.pendingRequests,
       generation: session.epoch, ownership: state?.ownership, pauseReason,
@@ -601,6 +630,57 @@ export class NativeControlService {
       ...(session.ending ? { ending: true } : {}),
       nextStep: session.ending ? "release" : pauseReason ? "inspect-state" : "continue-owned-session" };
   }
+  private enforceStrictBackground(session: Session, method: string, params: Record<string, any>): Record<string, any> {
+    if (!session.strictBackground) return params;
+    const allowActivate = params.allowActivate === true;
+    const reject = (detail: string): never => {
+      throw new NativeControlError(
+        "NATIVE_STRICT_BACKGROUND_BLOCKED",
+        `服务端 --strict-background 已阻止未授权的前台焦点/窗口激活请求（${detail}）。请保持后台安全操作，或经用户授权后显式传入 --allow-activate。`
+      );
+    };
+    if (method === "cdp") {
+      const cdpMethod = typeof params.method === "string" ? params.method.trim() : "";
+      if (cdpMethod === "Page.bringToFront" || cdpMethod === "Target.activateTarget") {
+        if (!allowActivate) reject(cdpMethod);
+      } else if (cdpMethod === "Browser.setWindowBounds") {
+        const bounds = (params.params as Record<string, unknown> | undefined)?.bounds as Record<string, unknown> | undefined;
+        const windowState = typeof bounds?.windowState === "string" ? bounds.windowState : undefined;
+        if (!allowActivate && windowState && ["normal", "maximized", "fullscreen"].includes(windowState)) {
+          reject(`${cdpMethod}:${windowState}`);
+        }
+      } else if (cdpMethod === "Target.createTarget" && !allowActivate) {
+        const rawCdpParams = (params.params && typeof params.params === "object" && !Array.isArray(params.params))
+          ? params.params as Record<string, unknown>
+          : {};
+        const { focus: _focus, ...restCdp } = rawCdpParams;
+        return { ...params, params: { ...restCdp, background: true } };
+      }
+      return params;
+    }
+    if (method === "screenshot" || method === "observe") {
+      if ((params.safeActivate === true || params.foreground === true || params.activate === true) && !allowActivate) {
+        reject(`${method}:foreground`);
+      }
+      return params;
+    }
+    if (method === "newTab" || method === "open" || method === "switch") {
+      if ((params.foreground === true || params.focused === true || params.activate === true) && !allowActivate) {
+        reject(`${method}:foreground`);
+      }
+      if (params.active === true && !allowActivate) {
+        const { active: _active, ...stripped } = params;
+        return stripped;
+      }
+      return params;
+    }
+    if (method === "pointer" || method === "action" || method === "act") {
+      if (params.foreground === true && !allowActivate) {
+        reject(`${method}:foreground`);
+      }
+    }
+    return params;
+  }
   private profile(selector?: string): string {
     const states = this.bridge.states();
     if (selector) {
@@ -610,6 +690,13 @@ export class NativeControlService {
     }
     const connected = states.filter(s => s.connected);
     if (connected.length !== 1) throw new Error("请先 status，并用 --profile 指定一个已连接 Profile。");
+    const primary = typeof this.bridge.primaryProfileId === "function" ? this.bridge.primaryProfileId() : undefined;
+    if (primary && connected[0].profileId !== primary && states.some(s => s.profileId === primary && !s.connected)) {
+      throw new NativeControlError(
+        "NATIVE_DISCONNECTED",
+        `主 Profile（${primary}）当前未连接，已阻止静默切换到其他已连接 Profile（${connected[0].profileId}）。请先重新连接 ${primary}，或显式传入 --profile ${connected[0].profileId}。`
+      );
+    }
     return connected[0].profileId;
   }
   private async execute(command: any): Promise<unknown> {
@@ -622,8 +709,11 @@ export class NativeControlService {
           .filter(([, l]) => l.holderSessionId || l.queueLength > 0)
           .map(([pid, l]) => [pid, { holderSessionId: l.holderSessionId, queueLength: l.queueLength }])
       );
+      const primaryProfileId = typeof this.bridge.primaryProfileId === "function" ? this.bridge.primaryProfileId() : undefined;
       return {
         protocolVersion: 1,
+        ...(primaryProfileId ? { primaryProfileId } : {}),
+        strictBackgroundDefault: this.defaultStrictBackground,
         profiles: this.bridge.states(),
         sessions: [...this.sessions].map(([id, s]) => this.sessionSnapshot(id, s)),
         ...(Object.keys(focusLocks).length ? { focusLocks } : {}),
@@ -679,17 +769,37 @@ export class NativeControlService {
         }
       }
       const ttlMs = resolveServiceTtlMs(params) ?? this.defaultClaimTtlMs;
+      const strictBackground = typeof params.strictBackground === "boolean" ? params.strictBackground : this.defaultStrictBackground;
+      if (strictBackground && (params.foreground === true || params.focused === true || params.activate === true) && params.allowActivate !== true) {
+        throw new NativeControlError(
+          "NATIVE_STRICT_BACKGROUND_BLOCKED",
+          "服务端 --strict-background 已阻止未授权的前台焦点/窗口激活请求（claim:foreground）。请保持后台安全操作，或经用户授权后显式传入 --allow-activate。"
+        );
+      }
+      // Reap any local dead session whose claimed tab was closed by the user so
+      // it cannot leave a stale lock behind.
+      for (const [staleId, staleSession] of [...this.sessions]) {
+        if (staleId !== sessionId && staleSession.task.profileId === profileId && staleSession.tabClosedByUser && staleSession.claimedTabIds.size === 0) {
+          this.clearSessionTtl(staleSession);
+          this.sessions.delete(staleId);
+        }
+      }
       const supportsMultiSession = Boolean(profileState.capabilities?.includes("multiSession") || Array.isArray(profileState.sessions));
       if (!supportsMultiSession) {
         const owner = profileState.ownerSessionId;
-        if (owner && owner !== sessionId) {
+        const ownerTabClosed = profileState.tabClosedByUser === true && profileState.tabId === undefined;
+        if (owner && owner !== sessionId && !ownerTabClosed) {
           const title = this.sessions.get(owner)?.task.title;
           throw new NativeControlError("NATIVE_SESSION_CONFLICT", `此 Profile 已由任务 ${title || owner}（${owner}）占用。请查看 status 并等待原任务释放。`);
         }
       } else {
         const activeExtSessions = profileState.sessions || [];
-        const userControlled = activeExtSessions.find(s => s.sessionId !== sessionId && (s.ownership === "user" || s.pausedByBrowser));
-        if (userControlled || (!activeExtSessions.length && profileState.ownerSessionId && profileState.ownerSessionId !== sessionId && profileState.ownership === "user")) {
+        const userControlled = activeExtSessions.find(s =>
+          s.sessionId !== sessionId &&
+          (s.ownership === "user" || s.pausedByBrowser) &&
+          !(s.tabClosedByUser === true && s.tabId === undefined && (!s.tabs || s.tabs.length === 0))
+        );
+        if (userControlled || (!activeExtSessions.length && profileState.ownerSessionId && profileState.ownerSessionId !== sessionId && profileState.ownership === "user" && !(profileState.tabClosedByUser === true && profileState.tabId === undefined))) {
           const holder = userControlled?.sessionId || profileState.ownerSessionId!;
           const title = this.sessions.get(holder)?.task.title;
           throw new NativeControlError("NATIVE_SESSION_CONFLICT", `此 Profile 当前处于用户接管或暂停状态（${title || holder}）。请先交还或结束原任务。`);
@@ -719,7 +829,7 @@ export class NativeControlService {
       }
       const session: Session = { task, observationGeneration: 0, queue: Promise.resolve(), epoch: 0, ending: false,
         controller: params.controller?.trim() || "CLI", source: params.source?.trim() || undefined,
-        startedAt: nowIso, lastActivityAt: nowIso, lastActivityMs: now, ttlMs, claimedTabIds, pendingRequests: 0,
+        startedAt: nowIso, lastActivityAt: nowIso, lastActivityMs: now, ttlMs, claimedTabIds, strictBackground, pendingRequests: 0,
         lastMethod: "claim", lastRequestId: command.requestId,
         control: { connected: false, owned: false, agent: false, paused: false } };
       this.updateControlState(session, this.bridge.states().find(s => s.profileId === profileId));
@@ -743,6 +853,7 @@ export class NativeControlService {
         return {
           sessionId,
           profileId,
+          strictBackground,
           ...(ttlMs !== undefined ? { ttlMs, expiresAt: new Date(session.lastActivityMs + ttlMs).toISOString() } : {}),
           state: this.viewStateForSession(latestState, sessionId)
         };
@@ -841,6 +952,7 @@ export class NativeControlService {
         throw new NativeControlError('NATIVE_INVALID_REQUEST', 'extension-ui 支持 connect/status/observe/click/disconnect。');
       }
       if (this.extensionUi.has(task.sessionId) && !['tabs', 'events'].includes(method)) throw new NativeControlError('NATIVE_EXTENSION_UI_ACTIVE', '请先 extension-ui disconnect，再操作普通网页。');
+      const guardedParams = this.enforceStrictBackground(session, method, params);
       if (method === "events") {
         const since = Number(params.since || 0), limit = Math.min(1000, Math.max(1, Number(params.limit) || 100));
         const selected = this.events.filter(e => e.profileId === task.profileId && (!e.sessionId || e.sessionId === task.sessionId) && e.cursor > since);
@@ -1029,14 +1141,14 @@ export class NativeControlService {
       };
       if (method === "screenshot") {
         const invalidShot = (message: string): never => { throw new NativeControlError("NATIVE_INVALID_REQUEST", message); };
-        const hasRedline = params.redline !== undefined;
-        const containerSel = typeof params.container === "string" && params.container.trim()
-          ? params.container.trim()
-          : typeof params.selector === "string" && params.selector.trim()
-            ? params.selector.trim()
+        const hasRedline = guardedParams.redline !== undefined;
+        const containerSel = typeof guardedParams.container === "string" && guardedParams.container.trim()
+          ? guardedParams.container.trim()
+          : typeof guardedParams.selector === "string" && guardedParams.selector.trim()
+            ? guardedParams.selector.trim()
             : undefined;
-        const explicitPad = params.contextPadding !== undefined ? parseContextPadding(params.contextPadding, invalidShot) : undefined;
-        const { redline: _r, selector: _s, container: _c, contextPadding: _cp, redlineTitle: _rt, ...cleanCaptureParams } = params;
+        const explicitPad = guardedParams.contextPadding !== undefined ? parseContextPadding(guardedParams.contextPadding, invalidShot) : undefined;
+        const { redline: _r, selector: _s, container: _c, contextPadding: _cp, redlineTitle: _rt, ...cleanCaptureParams } = guardedParams;
 
         const runCapture = (captureArgs: Record<string, unknown>) =>
           captureArgs.allowActivate === true
@@ -1220,6 +1332,12 @@ export class NativeControlService {
             }
           }
           if (step.op === "observe") {
+            if (session.strictBackground && (step.safeActivate === true || step.foreground === true) && step.allowActivate !== true) {
+              throw new NativeControlError(
+                "NATIVE_STRICT_BACKGROUND_BLOCKED",
+                "服务端 --strict-background 已阻止 batch observe 中未授权的前台激活请求；请显式传入 allowActivate: true。"
+              );
+            }
             const wantShot = step.screenshot === true || typeof step.output === "string" || typeof step.path === "string" || typeof step.out === "string";
             const obs = await this.browser.observe(task, wantShot, false, { allowActivate: step.allowActivate === true });
             task.observation = obs;
@@ -1272,6 +1390,12 @@ export class NativeControlService {
             return { ok: true, result: { message: execResult, version: (fb.observation as any)?.version } };
           }
           if (step.op === "screenshot") {
+            if (session.strictBackground && (step.safeActivate === true || step.foreground === true) && step.allowActivate !== true) {
+              throw new NativeControlError(
+                "NATIVE_STRICT_BACKGROUND_BLOCKED",
+                "服务端 --strict-background 已阻止 batch screenshot 中未授权的前台激活请求；请显式传入 allowActivate: true。"
+              );
+            }
             const shot = step.allowActivate === true
               ? await this.withFocusLock(task.profileId, task.sessionId, () => this.browser.screenshot(task, { allowActivate: true }))
               : await this.browser.screenshot(task, {});
@@ -1541,7 +1665,7 @@ export class NativeControlService {
             if (this.browserCdp.has(task.sessionId)) {
               await this.browserCdp.detach(task.sessionId);
             }
-            result = await this.bridge.request(task.profileId, method, { ...params, sessionId: task.sessionId });
+            result = await this.bridge.request(task.profileId, method, { ...guardedParams, sessionId: task.sessionId });
             if (result?.errorText) throw new NativeControlError("NATIVE_BROWSER_ERROR", `导航失败：${result.errorText}`);
           }
         } finally {
@@ -1554,9 +1678,9 @@ export class NativeControlService {
         task.observation = undefined;
         return this.browserCdp.sendCdp(
           task.sessionId,
-          String(params.method || ""),
-          (params.params as Record<string, unknown>) || {},
-          typeof params.cdpSessionId === "string" ? params.cdpSessionId : undefined,
+          String(guardedParams.method || ""),
+          (guardedParams.params as Record<string, unknown>) || {},
+          typeof guardedParams.cdpSessionId === "string" ? guardedParams.cdpSessionId : undefined,
           15000
         );
       }
@@ -1599,7 +1723,7 @@ export class NativeControlService {
       }
       if (["tabs", "history", "cdp", "cookies.export", "cookies.import", "downloads.start", "downloads.search", "downloads.wait", "downloads.cancel", "downloads.disarm"].includes(method)) {
         if (!["tabs", "history", "cookies.export", "downloads.search", "downloads.wait"].includes(method)) task.observation = undefined;
-        return this.bridge.request(task.profileId, method, { ...params, sessionId: task.sessionId }, method === "downloads.wait" ? Math.min(305000, (Number(params.timeoutMs) || 30000) + 3000) : 15000);
+        return this.bridge.request(task.profileId, method, { ...guardedParams, sessionId: task.sessionId }, method === "downloads.wait" ? Math.min(305000, (Number(guardedParams.timeoutMs) || 30000) + 3000) : 15000);
       }
       throw new NativeControlError("NATIVE_INVALID_REQUEST", `未知直接操作：${method}`);
     });

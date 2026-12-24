@@ -5,10 +5,11 @@ import { requestNativeControl } from "./native-control/cli";
 import { nativeExtensionReady } from "./tasks/native-compatibility";
 import { RUNNING_CONTROL_BUILD } from "./runtime-identity";
 import { isSandboxSocketPermissionError, NativeControlError, SANDBOX_SOCKET_EPERM_NEXT_STEP } from "./native-control/errors";
+import { inspectNativeDevToolsActivePort, type DevToolsActivePortInspection, type InspectDevToolsActivePortOptions } from "./native-control/devtools-port-diagnostics";
 import { controlRecovery } from "../shared/control-recovery";
 import { readExtensionConnectionDiagnostics } from './extension-connection-diagnostics';
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from './profilepilot-management-protocol';
-import { electronRouting, desktopRouting, gpuiRouting, unavailableRouting, type ControlRoute } from './control-routing';
+import { browserOAuthRoutingHint, electronRouting, desktopRouting, gpuiRouting, unavailableRouting, type ControlRoute } from './control-routing';
 
 export interface ControlDoctorTarget {
   profileId?: string; deviceId?: string; electronId?: string; windowId?: string; gpuiTarget?: string;
@@ -43,7 +44,7 @@ export async function createApplicationDoctor(target: ControlDoctorTarget,
   return { selectedRoute: selectedRoute || null, readOnly: true, automaticClaim: false, automaticResume: false, ...result };
 }
 
-export interface DoctorCheck { id: string; status: "ok" | "warning" | "error"; message: string; nextStep?: string; }
+export interface DoctorCheck { id: string; status: "ok" | "warning" | "error"; code?: string; message: string; nextStep?: string; }
 export function browserReadiness(snapshot: any, expectedVersion?: string, profileId?: string, sessionId?: string) {
   const profiles: any[] = Array.isArray(snapshot?.profiles) ? snapshot.profiles : [];
   const sessions: any[] = Array.isArray(snapshot?.sessions) ? snapshot.sessions : [];
@@ -101,7 +102,13 @@ export function browserReadiness(snapshot: any, expectedVersion?: string, profil
   });
 }
 
-export async function createBrowserDoctor(options: { root?: string; profileId?: string; sessionId?: string } = {}) {
+export async function createBrowserDoctor(options: {
+  root?: string;
+  profileId?: string;
+  sessionId?: string;
+  devToolsPortOptions?: InspectDevToolsActivePortOptions;
+  inspectDevToolsPort?: () => Promise<DevToolsActivePortInspection>;
+} = {}) {
   const root = options.root ? path.resolve(options.root) : browserServiceRoot();
   const checks: DoctorCheck[] = [];
   let service: any = null, snapshot: any = { profiles: [], sessions: [] };
@@ -126,10 +133,26 @@ export async function createBrowserDoctor(options: { root?: string; profileId?: 
   if (!profiles.length) checks.push({ id: "profile", status: "error", message: options.profileId ? "指定 Profile 尚未连接。" : "没有已连接的扩展 Profile。", nextStep: "使用 ppilot browser connect --profile native:实际目录名。" });
   const cliVerified = RUNNING_CONTROL_BUILD.cliSha256 && RUNNING_CONTROL_BUILD.entrySha256 === RUNNING_CONTROL_BUILD.cliSha256;
   checks.push({ id: "cli-build", status: cliVerified ? "ok" : "warning", message: cliVerified ? "正在执行的 CLI 字节与构建清单一致。" : "当前 CLI 没有可验证的构建清单或文件不匹配。", ...(cliVerified ? {} : { nextStep: "构建后通过 ProfilePilot CLI 安装入口同步 CLI 与配套指引。" }) });
+  const devToolsActivePort = await (options.inspectDevToolsPort
+    ? options.inspectDevToolsPort()
+    : inspectNativeDevToolsActivePort(options.devToolsPortOptions));
+  checks.push({
+    id: "devtools-active-port",
+    status: devToolsActivePort.status === "ready" ? "ok" : "warning",
+    code: devToolsActivePort.code,
+    message: devToolsActivePort.message,
+    ...(devToolsActivePort.remediation ? { nextStep: devToolsActivePort.remediation } : {})
+  });
+  const nativeDefaultConnected = Array.isArray(snapshot?.profiles)
+    ? snapshot.profiles.some((p: any) => p.profileId === "native:Default" && p.connected === true)
+    : false;
   const all = [...checks, ...profiles.flatMap(p => p.checks)];
   return { target: "browser", connection: "extension", checkedAt: new Date().toISOString(),
     status: all.some(c => c.status === "error") ? "error" : all.some(c => c.status === "warning") ? "warning" : "ok",
-    cli: RUNNING_CONTROL_BUILD, service, profiles, checks, diagnosticsDirectory: path.join(root, "control-diagnostics"),
+    cli: RUNNING_CONTROL_BUILD, service, profiles, checks,
+    devToolsActivePort,
+    routingHints: { highRiskOAuth: browserOAuthRoutingHint({ nativeDefaultConnected }) },
+    diagnosticsDirectory: path.join(root, "control-diagnostics"),
     connectionDiagnostics: readExtensionConnectionDiagnostics(root, options.profileId), observationVerified: false };
 }
 

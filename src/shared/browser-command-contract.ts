@@ -22,16 +22,16 @@ const common: Record<string, CommandContract> = {
     example: "fill-secret '@e4' --secret github-pwd --clear --submit",
     note: "仅允许使用 ppilot vault 中已保存的别名；禁止传递明文 --value。回执仅包含 redacted:true 与 lengthClass，绝不回显凭据内容或精确长度。"
   },
-  doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
+  doctor: { usage: "doctor", description: "只读检查当前路由的连接、控制准备状态、DevToolsActivePort / macOS TCC 权限状态与高风控 OAuth 路由建议。", note: "扩展连接返回 connectionDiagnostics 历史证据、devToolsActivePort（区分 DevToolsActivePort 缺失与 macOS TCC EPERM/EACCES）和 routingHints.highRiskOAuth。" },
   readiness: { usage: "readiness", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展离线或尚未上报时，版本与能力尚无法确认；不据此判定需要更新。" },
-  cdp: { usage: "cdp METHOD --params-file PARAMS.json", description: "在已授权的目标内执行 CDP；先检查实际协议能力。", note: "不确定写操作结果时检查状态，不重放。" }
+  cdp: { usage: "cdp METHOD --params-file PARAMS.json [--allow-activate]", description: "在已授权的目标内执行 CDP；服务端 --strict-background 默认拦截未授权的 Page.bringToFront / Target.activateTarget，确需激活时显式传入 --allow-activate。", note: "不确定写操作结果时检查状态，不重放。" }
 };
 const extension: Record<string, CommandContract> = {
   ...common,
   install: { usage: "install [--json]", description: "macOS：为本机 Chrome Default 准备并打开持久安装，等待 Chrome 记录安装且扩展在线。首次加载及配对由用户确认。" },
   tabs: { usage: "tabs | tabs cleanup [--close-created-tabs] [--ungroup]", description: "只读列出当前 Profile 已有标签页（不受其他 session 占锁阻塞）；tabs cleanup 清理孤儿已完成/已取消/执行异常/已暂停任务标签组。" },
   "tabs.cleanup": { usage: "tabs cleanup [--close-created-tabs] [--ungroup]", description: "回收不再属于任何活跃会话的已完成/已取消/执行异常/已暂停任务标签组，并触发过期僵尸会话回收；默认解散标签组，--close-created-tabs 同时关闭由 ProfilePilot 创建的孤儿标签页。", input: { closeCreatedTabs: "可选布尔值，关闭孤儿自建标签页", ungroup: "可选布尔值，解散剩余孤儿任务标签组（默认 true）" } },
-  claim: { usage: "claim [--tab ID | --new-tab | --new-window [--window-width W --window-height H]] [--ttl DURATION] [--controller NAME] [--task TEXT]", description: "为本次任务取得所选 Profile 指定标签页、新建标签页或后台独立窗口的控制权；--ttl 支持秒数或 30s/5m/1h，闲置超时后自动回收会话锁。", note: "支持多会话在同一 Profile 并发使用不同标签页或独立窗口（--new-window 后台创建不抢焦点）；同一标签页已被占用或 Profile 处于用户接管状态时停止，不得换 Profile 绕过。" },
+  claim: { usage: "claim [--tab ID | --new-tab | --new-window [--window-width W --window-height H]] [--ttl DURATION] [--strict-background|--no-strict-background] [--controller NAME] [--task TEXT]", description: "为本次任务取得所选 Profile 指定标签页、新建标签页或后台独立窗口的控制权；--ttl 支持秒数或 30s/5m/1h，闲置超时后自动回收会话锁；默认开启服务端 --strict-background 护栏拦截未授权切焦/窗口激活。", note: "支持多会话在同一 Profile 并发使用不同标签页或独立窗口（--new-window 后台创建不抢焦点）；同一标签页已被占用或 Profile 处于用户接管状态时停止，不得换 Profile 绕过。" },
   newTab: { usage: "newTab [URL]", description: "在当前任务中创建标签页，可指定 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   closeTab: { usage: "closeTab --tab TAB_ID | closeTab TAB_ID", description: "关闭当前任务已授权的标签页；若关闭当前页且还有其他授权页，自动切回上一授权页。", input: { tabId: "正整数标签页编号" } },
   complete: { usage: "complete [--close-created-tabs] [--ungroup]", description: "完成并释放当前任务会话；--close-created-tabs 关闭本任务新建的临时标签页并清理空组，--ungroup 解散本任务标签组。", input: { closeCreatedTabs: "可选布尔值", ungroup: "可选布尔值" } },

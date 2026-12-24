@@ -479,7 +479,6 @@ function chromeArgs({ port, tempDir, url }) {
     "--disable-default-apps",
     "--disable-dev-shm-usage",
     "--disable-extensions",
-    "--disable-popup-blocking",
     "--disable-sync",
     "--disable-translate",
     "--no-sandbox",

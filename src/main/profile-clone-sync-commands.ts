@@ -6,6 +6,7 @@ import type {
   PublicProfile
 } from "../shared/types";
 import { normalizeCdpPortInput } from "./cdp-client";
+import { browserOAuthRoutingHint } from "./control-routing";
 import { ProfileManagerError } from "./profile-manager-error";
 import type { ProfilePilotManagementCommand } from "./profilepilot-management-protocol";
 import {
@@ -14,6 +15,38 @@ import {
   toManagementProfile,
   type ProfileManagementContext
 } from "./profile-management-commands";
+
+export function buildDbscAbeGuidance(
+  platform: NodeJS.Platform,
+  options: {
+    operation: "clone" | "import" | "account-sync";
+    cloneMode?: "windows-native-template" | "account-copy";
+    nativeDefaultConnected?: boolean;
+  }
+) {
+  const abeLimited = platform === "win32" || options.cloneMode === "windows-native-template";
+  const dbscWarning = abeLimited
+    ? "Hardware-bound DBSC (Device Bound Session Credentials) and Windows Chrome ABE (App-Bound Encryption) sessions (e.g., Google / OAuth) cannot be ported across cloned profiles or machines. For Google or high-risk OAuth flows, attach directly to live `native:Default` via the ProfilePilot extension (`ppilot browser --profile native:Default ...`)."
+    : "Hardware-bound DBSC (Device Bound Session Credentials) sessions (e.g., Google / OAuth bound to Secure Enclave/TPM) cannot be ported across cloned profiles or machines. For Google or high-risk OAuth flows, attach directly to live `native:Default` via the ProfilePilot extension (`ppilot browser --profile native:Default ...`).";
+  const oauthRoutingHint = browserOAuthRoutingHint({
+    ...(typeof options.nativeDefaultConnected === "boolean" ? { nativeDefaultConnected: options.nativeDefaultConnected } : {})
+  });
+  return {
+    abeLimited,
+    dbscWarning,
+    oauthRoutingHint
+  };
+}
+
+function isNativeDefaultConnected(options: ProfileManagementContext): boolean | undefined {
+  try {
+    const states = options.getNativeBrowserStates?.();
+    if (!Array.isArray(states)) return undefined;
+    return states.some((item) => item.profileId === "native:Default" && item.connected === true);
+  } catch {
+    return undefined;
+  }
+}
 
 export async function executeProfileClone(
   command: Extract<ProfilePilotManagementCommand, { action: "profile.clone" }>,
@@ -35,6 +68,11 @@ export async function executeProfileClone(
   const prefix = String(command.namePrefix || source.name).trim().slice(0, 70) || source.name;
   const plannedNames = planCloneNames(prefix, count, state.profiles);
   const sourceRestartRequired = platform === "win32" && source.running && source.source !== "native";
+  const portabilityGuidance = buildDbscAbeGuidance(platform, {
+    operation: "clone",
+    cloneMode: mode,
+    nativeDefaultConnected: isNativeDefaultConnected(options)
+  });
 
   if (dryRun) {
     let extensionCount: number | null = null;
@@ -55,11 +93,15 @@ export async function executeProfileClone(
       ...(extensionCount !== null ? { source_extension_count: extensionCount } : {}),
       launch_after: launchAfter,
       source_restart_required: sourceRestartRequired,
+      ...portabilityGuidance,
       sync_status: {
         local_data_synced: false,
         local_data_state: "preview_only",
         live_web_auth_verified: false,
         verification_required: true,
+        abe_limited: portabilityGuidance.abeLimited,
+        dbsc_warning: portabilityGuidance.dbscWarning,
+        recommended_profile: "native:Default",
         summary: "Dry run only: no clone profile was created or copied."
       }
     };
@@ -100,12 +142,16 @@ export async function executeProfileClone(
     created_count: created.length,
     created,
     profile: created[0]?.profile ?? null,
+    ...portabilityGuidance,
     sync_status: {
       local_data_synced: true,
       local_data_state: "synced",
       data_scope: dataScope,
       live_web_auth_verified: false,
       verification_required: true,
+      abe_limited: portabilityGuidance.abeLimited,
+      dbsc_warning: portabilityGuidance.dbscWarning,
+      recommended_profile: "native:Default",
       summary: mode === "windows-native-template"
         ? `Created ${created.length} lightweight Windows native template profile(s). Sign in on target websites or verify active auth after launching.`
         : `Copied local profile/account data into ${created.length} managed clone(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`
@@ -158,6 +204,13 @@ export async function executeProfileImport(
     return { source, prefix, plannedName, mode: cloneModeForPlatform(platform, source) };
   });
 
+  const anyWindowsTemplate = plannedItems.some((item) => item.mode === "windows-native-template");
+  const portabilityGuidance = buildDbscAbeGuidance(platform, {
+    operation: "import",
+    cloneMode: anyWindowsTemplate ? "windows-native-template" : "account-copy",
+    nativeDefaultConnected: isNativeDefaultConnected(options)
+  });
+
   if (dryRun) {
     return {
       dry_run: true,
@@ -172,11 +225,15 @@ export async function executeProfileImport(
         clone_mode: item.mode,
         planned_name: item.plannedName
       })),
+      ...portabilityGuidance,
       sync_status: {
         local_data_synced: false,
         local_data_state: "preview_only",
         live_web_auth_verified: false,
         verification_required: true,
+        abe_limited: portabilityGuidance.abeLimited,
+        dbsc_warning: portabilityGuidance.dbscWarning,
+        recommended_profile: "native:Default",
         summary: `Dry run only: ${plannedItems.length} native profile(s) matched; no managed profile was created or copied.`
       }
     };
@@ -212,7 +269,6 @@ export async function executeProfileImport(
   }
   options.onMutation?.();
 
-  const anyWindowsTemplate = plannedItems.some((item) => item.mode === "windows-native-template");
   return {
     dry_run: false,
     changed: importedItems.length > 0,
@@ -220,11 +276,15 @@ export async function executeProfileImport(
     imported_count: importedItems.length,
     items: importedItems,
     profile: (importedItems[0]?.profile as Record<string, unknown> | undefined) ?? null,
+    ...portabilityGuidance,
     sync_status: {
       local_data_synced: true,
       local_data_state: "synced",
       live_web_auth_verified: false,
       verification_required: true,
+      abe_limited: portabilityGuidance.abeLimited,
+      dbsc_warning: portabilityGuidance.dbscWarning,
+      recommended_profile: "native:Default",
       summary: anyWindowsTemplate
         ? `Imported ${importedItems.length} native profile(s) using Windows lightweight template pipeline. Live third-party web auth is NOT verified until checked on target sites.`
         : `Imported local profile/account data from ${importedItems.length} native profile(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`
@@ -234,7 +294,8 @@ export async function executeProfileImport(
 
 export async function executeProfileSync(
   command: Extract<ProfilePilotManagementCommand, { action: "profile.sync" }>,
-  options: ProfileManagementContext
+  options: ProfileManagementContext,
+  platform: NodeJS.Platform = process.platform
 ): Promise<Record<string, unknown>> {
   const onlyChanged = command.onlyChanged !== false;
   const onlyExtensions = command.onlyExtensions === true;
@@ -250,6 +311,10 @@ export async function executeProfileSync(
     throw new ProfileManagerError("请选择两个不同的 Profile 进行账号同步。", "INVALID_ACCOUNT_SYNC_PROFILES");
   }
   assertCliManageable(target);
+  const portabilityGuidance = buildDbscAbeGuidance(platform, {
+    operation: "account-sync",
+    nativeDefaultConnected: isNativeDefaultConnected(options)
+  });
 
   if (dryRun) {
     let accountDiff: AccountSyncDiffResult | null = null;
@@ -289,6 +354,7 @@ export async function executeProfileSync(
       only_changed: onlyChanged,
       account_sync: accountDiff ? formatAccountDiff(accountDiff) : null,
       extension_sync: extensionDiff ? formatExtensionDiff(extensionDiff) : null,
+      ...portabilityGuidance,
       sync_status: {
         local_data_synced: false,
         local_data_state: !syncAccountPart
@@ -296,6 +362,9 @@ export async function executeProfileSync(
           : syncableCount > 0 ? "preview_changes_pending" : "preview_up_to_date",
         live_web_auth_verified: false,
         verification_required: true,
+        abe_limited: portabilityGuidance.abeLimited,
+        dbsc_warning: portabilityGuidance.dbscWarning,
+        recommended_profile: "native:Default",
         summary: !syncAccountPart
           ? "Dry run only (extensions only): no local profile/account data or extensions were modified."
           : `Dry run only: ${syncableCount} local profile/account item(s) would be synced (${accountDiff?.summary.sameCount ?? 0} already up to date). Live third-party web auth is not checked by dry run.`
@@ -381,11 +450,15 @@ export async function executeProfileSync(
       skipped_count: extensionResult?.skippedExtensions.length ?? 0,
       manual_load_count: extensionResult?.manualLoadExtensions.length ?? 0
     } : null,
+    ...portabilityGuidance,
     sync_status: {
       local_data_synced: syncAccountPart,
       local_data_state: localDataState,
       live_web_auth_verified: false,
       verification_required: true,
+      abe_limited: portabilityGuidance.abeLimited,
+      dbsc_warning: portabilityGuidance.dbscWarning,
+      recommended_profile: "native:Default",
       summary: !syncAccountPart
         ? `Extension sync completed (${extCopiedCount} copied). Local profile/account data was skipped (--only-extensions); live third-party web auth is NOT verified.`
         : copiedCount > 0

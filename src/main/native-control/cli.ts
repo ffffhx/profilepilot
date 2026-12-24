@@ -64,8 +64,8 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   tabs                           List existing ordinary tabs (always lock-free)
   tabs cleanup [--close-created-tabs] [--ungroup]
                                  Clean up orphan finished/cancelled task tab groups
-  claim --tab ID | --new-tab | --new-window [--window-width W --window-height H] [--ttl DURATION]
-                                 Claim one tab or isolated background window (default idle TTL 30m)
+  claim --tab ID | --new-tab | --new-window [--window-width W --window-height H] [--ttl DURATION] [--strict-background|--no-strict-background]
+                                 Claim one tab or isolated background window (default idle TTL 30m, server-side strict-background ON)
   --controller NAME --task TEXT  Identify the owner/task in status (claim only)
   observe | read                 Read DOM and versioned element refs
   sites                          List site adapters and their input schemas
@@ -96,7 +96,8 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
   cookies.export | cookies.import  Protocol-level decrypted cookie sync
-  cdp METHOD --params JSON       Full Chrome-supported CDP, --cdp-session ID for OOPIF
+  cdp METHOD --params JSON [--allow-activate]
+                                 Full Chrome-supported CDP, --cdp-session ID for OOPIF (--allow-activate for explicit bringToFront/activateTarget)
   extension-ui connect          Current tab's extension UI; params {extensionId}
   extension-ui status|observe    Chrome approval status / versioned button refs
   extension-ui click            params {version,ref}; no password values exposed
@@ -191,6 +192,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const cdpSessionId = flag("--cdp-session"), tabId = flag("--tab"), newTab = boolean("--new-tab"), activeTab = boolean("--active-tab");
   const newWindow = boolean("--new-window"), windowWidth = flag("--window-width"), windowHeight = flag("--window-height");
   const allowActivate = boolean("--allow-activate");
+  const strictBackgroundOn = boolean("--strict-background");
+  const strictBackgroundOff = boolean("--no-strict-background");
+  if (strictBackgroundOn && strictBackgroundOff) invalidInput("不要同时指定 --strict-background 和 --no-strict-background。");
   const controller = flag("--controller"), task = flag("--task"), ttl = flag("--ttl");
   const closeCreatedTabs = boolean("--close-created-tabs"), ungroup = boolean("--ungroup");
   const inline = flag("--params"), file = flag("--params-file"), stdin = boolean("--params-stdin");
@@ -198,11 +202,11 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   if ([inline !== undefined, file !== undefined, stdin].filter(Boolean).length > 1) invalidInput("只使用一种 params 输入方式。");
   let method = args.shift();
   if (method === "tabs" && args[0] === "cleanup") { args.shift(); method = "tabs.cleanup"; }
-  if ((controller !== undefined || task !== undefined || ttl !== undefined || newWindow || windowWidth !== undefined || windowHeight !== undefined) && method !== "claim") {
-    invalidInput("--controller、--task、--ttl、--new-window、--window-width 和 --window-height 仅用于 claim。");
+  if ((controller !== undefined || task !== undefined || ttl !== undefined || newWindow || windowWidth !== undefined || windowHeight !== undefined || strictBackgroundOn || strictBackgroundOff) && method !== "claim") {
+    invalidInput("--controller、--task、--ttl、--new-window、--window-width、--window-height 和 --strict-background 仅用于 claim。");
   }
-  if (allowActivate && !["screenshot", "observe"].includes(method || "")) {
-    invalidInput("--allow-activate 仅用于 screenshot 或 observe。");
+  if (allowActivate && !["screenshot", "observe", "cdp"].includes(method || "")) {
+    invalidInput("--allow-activate 仅用于 screenshot、observe 或 cdp。");
   }
   if ((closeCreatedTabs || ungroup) && !["complete", "release", "tabs.cleanup"].includes(method || "")) {
     invalidInput("--close-created-tabs 和 --ungroup 仅用于 complete、release 或 tabs cleanup。");
@@ -380,6 +384,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (ttl !== undefined) params.ttlMs = parseClaimTtlMs(ttl);
     else if (params.ttl !== undefined && params.ttlMs === undefined) params.ttlMs = parseClaimTtlMs(params.ttl);
     if (newWindow) params.newWindow = true;
+    if (strictBackgroundOn) params.strictBackground = true;
+    if (strictBackgroundOff) params.strictBackground = false;
     if (windowWidth !== undefined) params.windowWidth = Number(windowWidth);
     if (windowHeight !== undefined) params.windowHeight = Number(windowHeight);
     if (params.newWindow === true && (tabId !== undefined || params.tabId !== undefined)) {
@@ -387,7 +393,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     params.source ??= process.env.CODEX_THREAD_ID ? `codex:${process.env.CODEX_THREAD_ID}` : process.env.CLAUDE_CODE_SESSION_ID ? `claude:${process.env.CLAUDE_CODE_SESSION_ID}` : undefined;
   }
-  if (allowActivate && (method === "screenshot" || method === "observe")) {
+  if (allowActivate && (method === "screenshot" || method === "observe" || method === "cdp")) {
     params.allowActivate = true;
   }
   if (output && method === "observe") {
@@ -407,7 +413,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (ungroup) params.ungroup = true;
   } else if (method === "cdp") {
     if (!positional || !/^[A-Za-z]+\.[A-Za-z0-9]+$/.test(positional)) invalidInput("cdp 需要有效方法，例如 Runtime.evaluate。");
-    params = { method: positional, params, cdpSessionId };
+    params = { method: positional, params, cdpSessionId, ...(allowActivate ? { allowActivate: true } : {}) };
   } else if (method === "open" || (method === "newTab" && (positional !== undefined || params.url !== undefined))) {
     if (positional !== undefined) params.url = positional;
     if (typeof params.url !== "string") invalidInput(`${method} 需要字符串 URL；使用 ${method} URL 或 params 中的 url。`);

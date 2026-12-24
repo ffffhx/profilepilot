@@ -6,10 +6,13 @@ import { resolveLongFlagValue, splitLongFlag } from "../cli-flag-parser";
 
 export const phoneSmsHelp = `ppilot phone sms list [--device <设备ID|mac-messages|default>] [--limit <1-100>] [--since <时间戳|ISO时间|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
 ppilot phone sms wait [--device <设备ID|mac-messages|default>] [--timeout <毫秒|如30s/2m>] [--since <时间戳|ISO时间|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
+ppilot phone sms iphone-status [--json]
+ppilot phone sms iphone-sync --enabled <on|off> [--dry-run] [--json]
 
-读取或等待 Android 与 iPhone（Mac 信息转发）短信收件箱中的新短信。
+读取、等待 Android 与 iPhone（Mac 信息转发）短信收件箱，并查询或开关 macOS 信息转发同步。
 - list 为只读查询，默认返回最新 20 条（最多 100 条），并提取常见短信验证码到 code 字段。
 - wait 默认等待当前时刻之后的新短信（--since 默认为开始等待时刻）；默认超时 60000 毫秒（支持 100–300000 毫秒或 30s/2m）。
+- iphone-status / iphone-sync 查询或切换 macOS 信息（Messages）转发 iPhone 短信同步（仅 macOS 支持；iphone-sync 支持 --dry-run 预检）。
 - --code-only 仅匹配包含验证码的短信；wait 超时未收到匹配短信时返回退出码 75（timedOut: true）。
 - --device 支持 Android 设备 ID、iphone-* / mac-messages 或 default。
 `;
@@ -84,7 +87,7 @@ export async function runPhoneSmsCli(
   const maxChunkMs = options.chunkMs ?? SERVER_WAIT_CHUNK_MS;
   try {
     if (!Object.hasOwn(phoneGroupFlags.sms, method)) {
-      throw phoneFailure("PHONE_INVALID_REQUEST", "未知短信命令。请使用 ppilot phone sms list 或 ppilot phone sms wait。");
+      throw phoneFailure("PHONE_INVALID_REQUEST", "未知短信命令。请使用 ppilot phone sms list、wait、iphone-status 或 iphone-sync。");
     }
     const allowed = phoneGroupFlags.sms[method];
     const flags = new Map<string, string>();
@@ -100,8 +103,9 @@ export async function runPhoneSmsCli(
         compactJson = true;
         continue;
       }
-      if (key === "--code-only") {
-        if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", "--code-only 不接受参数值。");
+      if (key === "--code-only" || key === "--dry-run") {
+        if (!allowed.includes(key)) throw phoneFailure("PHONE_INVALID_REQUEST", `参数无效或重复：${key}`);
+        if (parsed.hasInlineValue) throw phoneFailure("PHONE_INVALID_REQUEST", `${key} 不接受参数值。`);
         if (flags.has(key)) throw phoneFailure("PHONE_INVALID_REQUEST", `参数重复：${key}`);
         flags.set(key, "on");
         continue;
@@ -116,6 +120,47 @@ export async function runPhoneSmsCli(
       });
       flags.set(key, resolved.value);
       i = resolved.nextIndex;
+    }
+
+    const writeOutput = (payload: unknown) => {
+      io.stdout.write((compactJson ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)) + "\n");
+    };
+
+    if (method === "iphone-status") {
+      dispatched = true;
+      const response = await request({ action: "phone", method: "iphone-sms-status", params: {} });
+      if (!response.ok) throw phoneResponseError(response);
+      writeOutput(response);
+      return 0;
+    }
+
+    if (method === "iphone-sync") {
+      const rawEnabled = flags.get("--enabled")?.trim().toLowerCase();
+      if (!rawEnabled || !["on", "off"].includes(rawEnabled)) {
+        throw phoneFailure("PHONE_INVALID_REQUEST", "iphone-sync 需要 --enabled on 或 --enabled off。");
+      }
+      const enabled = rawEnabled === "on";
+      dispatched = true;
+      if (flags.has("--dry-run")) {
+        const statusRes = await request({ action: "phone", method: "iphone-sms-status", params: {} });
+        if (!statusRes.ok) throw phoneResponseError(statusRes);
+        const current = statusRes.data as { enabled?: boolean; state?: string; message?: string };
+        writeOutput({
+          ok: true,
+          data: {
+            dryRun: true,
+            action: "iphone-sms-sync",
+            current,
+            next: { enabled },
+            changed: Boolean(current?.enabled) !== enabled
+          }
+        });
+        return 0;
+      }
+      const response = await request({ action: "phone", method: "iphone-sms-sync", params: { enabled } });
+      if (!response.ok) throw phoneResponseError(response);
+      writeOutput(response);
+      return 0;
     }
 
     let device = flags.get("--device");
@@ -144,10 +189,6 @@ export async function runPhoneSmsCli(
     if (flags.has("--code-only")) baseParams.codeOnly = true;
     const currentNow = now();
     if (flags.has("--since")) baseParams.since = parseSmsSince(flags.get("--since")!, currentNow);
-
-    const writeOutput = (payload: unknown) => {
-      io.stdout.write((compactJson ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)) + "\n");
-    };
 
     if (method === "list") {
       if (flags.has("--limit")) {

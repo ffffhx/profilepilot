@@ -11,6 +11,7 @@ import { runElectronCli } from "./electron-cli";
 import { runRemoteCli } from "./remote-control-cli";
 import { runDesktopCli } from "./desktop/cli";
 import { runSkydiveCli } from "./skydive/cli";
+import { runMobileCli } from "./mobile/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
 import { parseScheduleCliArgs, runScheduleCli } from "./schedule-cli";
@@ -158,6 +159,7 @@ async function runProfilePilotCommand(
   if (args[0] === "gpui") return runGpuiCli(args.slice(1), runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000)), io, runtime.stdin, effectiveHomeDir);
   if (args[0] === "desktop") return runDesktopCli(args.slice(1), runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin, effectiveHomeDir);
   if (args[0] === "skydive") return runSkydiveCli(args.slice(1), runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io, runtime.stdin);
+  if (args[0] === "mobile") return runMobileCli(args.slice(1), runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv)), io);
   const phoneAdb = args[0] === "phone" && args[1] === "adb";
   if (args[0] === "adb" || phoneAdb || (args[0] === "phone" && args[1] === "wrap")) {
     const request = runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, phoneWrapperRequestTimeout(command)));
@@ -404,8 +406,8 @@ export async function requestProfilePilotManagement(
     : command.action === "desktop" ? 4 * 1024 * 1024
     : command.action === "browser.live_view" || command.action === "browser.native.live_view" ? PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES
     : command.action.startsWith("settings.instructions.") ? PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES
-    : command.action === "phone" && (command.method === "basic-action" || (command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) ? PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES
-    : command.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method) ? PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES
+    : command.action === "phone" && (command.method === "basic-action" || command.method === "screen" || (command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) ? PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES
+    : command.action === "phone" && ["action", "wrapper-action", "preview", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method) ? PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES
     : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
   const response = await new Promise<ProfilePilotManagementResponse & { daemonBuildId?: string }>((resolve, reject) => {
     const socket = net.createConnection(socketPath);

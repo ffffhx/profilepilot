@@ -128,6 +128,7 @@ export function topLevelCliHelpText(version: string): string {
   ppilot gpui --help                          GPUI 应用元素树、交互、截图与性能调试
   ppilot remote --help                        远程电脑、浏览器、Electron 与 Windows 控件
   ppilot phone --help                         ppilot phone CLI：Android / iPhone 设备、会话与手机控制
+  ppilot mobile --help                        ProfilePilot 移动版连接服务（开启/配置、安全配对文件、已授权设备管理与撤销）
   ppilot phone wrap --help                    为脚本或工具建立手机控制会话
   ppilot phone adb --help                     ADB 兼容命令
   ppilot flow --help                          ppilot flow CLI v1.0：跨 6 端 AI 肌肉记忆（录制、编译、校验、回放、导入导出与自愈治理）

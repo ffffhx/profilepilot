@@ -33,14 +33,35 @@ export const skydiveCommands: ControlCliCommands = {
     example: ['cursor', '--x', '640', '--y', '360', '--click', '--label', '点击提交']
   },
   config: {
-    summary: '配置 Skydive 快捷键、移动节奏、虚拟光标或默认推理强度',
-    options: ['--json', '--shortcut', '--pace', '--cursor', '--effort'],
+    summary: '配置 Skydive 快捷键、移动节奏、虚拟光标、默认推理强度或默认 Profile（别名 configure）',
+    options: ['--json', '--shortcut', '--pace', '--cursor', '--effort', '--profile'],
     example: ['config', '--pace', 'balanced', '--cursor', 'on']
   },
   submit: {
     summary: '通过 Skydive 快速提交任务或向当前运行中任务发送转向指令',
     options: ['--json', '--profile', '--steer', '--effort'],
     example: ['submit', '帮我把当前页面里的表格整理成 Markdown']
+  },
+  'task-control': {
+    summary: '控制当前活动中的 Agent 任务（pause/resume/cancel/takeover）',
+    options: ['--json', '--action'],
+    example: ['task-control', 'pause']
+  },
+  'desktop-control': {
+    summary: '控制当前桌面控制会话（takeover/stop）',
+    options: ['--json', '--action'],
+    example: ['desktop-control', 'takeover']
+  },
+  'voice-state': {
+    summary: '更新 Skydive 语音监听指示状态与电平（--active on|off [--level 0..1]）',
+    options: ['--json', '--active', '--level'],
+    required: ['--active'],
+    example: ['voice-state', '--active', 'on', '--level', '0.4']
+  },
+  'open-main': {
+    summary: '唤起并打开 ProfilePilot 桌面主窗口',
+    options: ['--json'],
+    example: ['open-main']
   }
 };
 
@@ -53,10 +74,14 @@ export const skydiveHelp = `ppilot skydive · Blossom 浮窗、屏幕 Ink 标注
   clear [--json]                                   清除全部屏幕标注
   cursor --x X --y Y [--click] [--label TEXT]      显示/移动共享控制 Agent 光标
          [--pace balanced|deliberate|fast] [--hide]
-  config [--shortcut Alt+Space] [--cursor on|off]  修改 Skydive 设置
-         [--pace balanced|deliberate|fast]
+  config [--shortcut Alt+Space] [--cursor on|off]  修改 Skydive 设置（别名 configure）
+         [--pace balanced|deliberate|fast] [--profile ID]
          [--effort instant|low|medium|high|extra-high]
   submit "<PROMPT>" [--profile ID] [--steer]       从 Skydive 发起任务或转向运行中的任务
+  task-control <pause|resume|cancel|takeover>      控制当前活动中的 Agent 任务
+  desktop-control <takeover|stop>                  接管或停止当前桌面控制会话
+  voice-state --active on|off [--level 0..1]       更新语音监听指示状态与电平
+  open-main [--json]                               打开 ProfilePilot 主窗口
 
 Skydive Ink DSL 语法：
   circle CX,CY,R [COLOR] [fill COLOR] [stroke COLOR] [width N] [id NAME]
@@ -85,15 +110,15 @@ export async function runSkydiveCli(
       return 0;
     }
 
-    const method = rawArgs[0];
+    const method = rawArgs[0] === 'configure' ? 'config' : rawArgs[0];
     if (!Object.hasOwn(skydiveCommands, method)) {
-      throw new Error(`未知 Skydive 命令：${method}`);
+      throw new Error(`未知 Skydive 命令：${rawArgs[0]}`);
     }
 
     const options = new Map<string, string | true>();
     const positionals: string[] = [];
     const boolFlags = new Set(['--json', '--params-stdin', '--click', '--hide', '--steer']);
-    const valueFlags = new Set(['--space', '--ttl-ms', '--ttl', '--params', '--id', '--x', '--y', '--label', '--pace', '--shortcut', '--cursor', '--effort', '--profile']);
+    const valueFlags = new Set(['--space', '--ttl-ms', '--ttl', '--params', '--id', '--x', '--y', '--label', '--pace', '--shortcut', '--cursor', '--effort', '--profile', '--action', '--active', '--level']);
 
     for (let i = 1; i < rawArgs.length; i++) {
       const arg = rawArgs[i];
@@ -187,7 +212,45 @@ export async function runSkydiveCli(
         }
         patch.reasoningEffort = effort;
       }
+      if (options.has('--profile')) {
+        const profileId = String(options.get('--profile')).trim();
+        if (!profileId) throw new Error('--profile 不能为空。');
+        patch.selectedProfileId = profileId;
+      }
+      if (!Object.keys(patch).length) {
+        throw new Error('config 至少需要提供 --shortcut、--pace、--cursor、--effort 或 --profile 之一。');
+      }
       command = { action: 'skydive', method: 'config', patch };
+    } else if (method === 'task-control') {
+      const control = String(options.get('--action') || positionals[0] || '').trim() as 'pause' | 'resume' | 'cancel' | 'takeover';
+      if (!['pause', 'resume', 'cancel', 'takeover'].includes(control)) {
+        throw new Error('task-control 需要 pause、resume、cancel 或 takeover。');
+      }
+      command = { action: 'skydive', method: 'task-control', control };
+    } else if (method === 'desktop-control') {
+      const control = String(options.get('--action') || positionals[0] || '').trim() as 'takeover' | 'stop';
+      if (!['takeover', 'stop'].includes(control)) {
+        throw new Error('desktop-control 需要 takeover 或 stop。');
+      }
+      command = { action: 'skydive', method: 'desktop-control', control };
+    } else if (method === 'voice-state') {
+      const rawActive = options.get('--active');
+      if (typeof rawActive !== 'string') throw new Error('voice-state 需要 --active on|off。');
+      const normalized = rawActive.trim().toLowerCase();
+      let active: boolean;
+      if (normalized === 'on' || normalized === 'true' || normalized === '1') active = true;
+      else if (normalized === 'off' || normalized === 'false' || normalized === '0') active = false;
+      else throw new Error('--active 仅支持 on 或 off。');
+      let level: number | undefined;
+      if (options.has('--level')) {
+        level = Number(options.get('--level'));
+        if (!Number.isFinite(level) || level < 0 || level > 1) {
+          throw new Error('--level 必须为 0 到 1 之间的数字。');
+        }
+      }
+      command = { action: 'skydive', method: 'voice-state', active, ...(level !== undefined ? { level } : {}) };
+    } else if (method === 'open-main') {
+      command = { action: 'skydive', method: 'open-main' };
     } else {
       const prompt = positionals.join(' ').trim();
       if (!prompt) throw new Error('submit 需要提供任务描述文本。');

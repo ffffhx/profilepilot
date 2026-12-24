@@ -54,6 +54,14 @@ async function executeValidatedPhoneCommand(command: PhoneManagementCommand, ser
   }
   if (command.method === "iphone-devmode-reveal") return service.iphones.tools.revealDeveloperMode(z.object({ udid: z.string() }).strict().parse(command.params).udid);
   if (command.method === "iphone-forget") return service.iphones.forget(z.object({ id: z.string() }).strict().parse(command.params).id);
+  if (command.method === "iphone-sms-status") {
+    z.object({}).strict().parse(command.params || {});
+    return service.iphoneSmsStatus();
+  }
+  if (command.method === "iphone-sms-sync") {
+    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(command.params);
+    return service.configureIphoneSms(enabled);
+  }
   if (command.method === "sms-list") {
     const p = z.object({
       device: z.string().min(1).max(200).optional(),

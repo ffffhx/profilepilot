@@ -582,6 +582,22 @@ export class SkydiveService {
           steer: command.steer,
           reasoningEffort: command.reasoningEffort
         });
+      case 'task-control':
+        if (!['pause', 'resume', 'cancel', 'takeover'].includes(command.control)) {
+          throw new Error('task-control 仅支持 pause、resume、cancel 或 takeover。');
+        }
+        return this.controlActiveTask(command.control);
+      case 'desktop-control':
+        if (!['takeover', 'stop'].includes(command.control)) {
+          throw new Error('desktop-control 仅支持 takeover 或 stop。');
+        }
+        return this.controlDesktop(command.control);
+      case 'voice-state':
+        this.setVoiceState(Boolean(command.active), typeof command.level === 'number' ? command.level : 0);
+        return this.snapshot();
+      case 'open-main':
+        await this.openMainWindow();
+        return { opened: true };
       default:
         throw new Error(`未知 Skydive 命令：${String((command as { method?: unknown }).method)}`);
     }

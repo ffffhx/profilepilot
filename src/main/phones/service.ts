@@ -56,6 +56,7 @@ export interface PhonesSmsInbox {
   subscribe?: (listener: () => void) => () => void;
   sync?: () => Promise<void>;
   iphoneSmsStatus?: () => IphoneSmsStatus;
+  configureIphoneSms?: (enabled: boolean) => Promise<IphoneSmsStatus>;
   close(): void;
 }
 
@@ -1961,6 +1962,20 @@ export class PhonesService {
     }
     matched.sort((a, b) => b.receivedAt - a.receivedAt);
     return matched.slice(0, limit);
+  }
+
+  /** Query Mac Messages iPhone SMS forwarding status (macOS only). */
+  iphoneSmsStatus(): IphoneSmsStatus {
+    const status = this.options.smsInbox?.iphoneSmsStatus;
+    if (!status) throw phoneFailure("PHONE_OPERATION_UNSUPPORTED", "iPhone 短信转发仅适用于 Mac。");
+    return status();
+  }
+
+  /** Enable or disable Mac Messages iPhone SMS forwarding (macOS only). */
+  async configureIphoneSms(enabled: boolean): Promise<IphoneSmsStatus> {
+    const configure = this.options.smsInbox?.configureIphoneSms;
+    if (!configure) throw phoneFailure("PHONE_OPERATION_UNSUPPORTED", "iPhone 短信转发仅适用于 Mac。");
+    return await configure(enabled);
   }
 
   /** Read-only query over Android and iPhone (Mac Messages) SMS inbox entries. */

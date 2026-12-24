@@ -2336,6 +2336,7 @@ if (!app.requestSingleInstanceLock()) {
             )
           : undefined,
         getPhoneService: () => phonesService,
+        getMobileService: () => mobileService,
         getDesktopService: () => desktopService,
         getSkydiveService: () => skydiveService,
         getLocalAppsService: () => localAppsService,
@@ -2485,6 +2486,7 @@ if (!app.requestSingleInstanceLock()) {
                 )
               : undefined,
             getPhoneService: () => phonesService,
+            getMobileService: () => mobileService,
             getDesktopService: () => desktopService,
             getSkydiveService: () => skydiveService,
             getLocalAppsService: () => localAppsService,

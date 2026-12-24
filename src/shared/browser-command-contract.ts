@@ -81,6 +81,33 @@ const gateway: Record<string, CommandContract> = {
     usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--not-text STR] [--selector CSS] [--url PAT] [--title STR]",
     description: "在当前授权目标执行一键 E2E 断言；失败时返回非零退出码与结构化原因。"
   },
+  wait: {
+    usage: "wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | wait --url PATTERN | wait --load load|domcontentloaded|networkidle | wait --fn JS",
+    description: "等待元素状态、毫秒数、可见文本、URL 模式、页面加载状态或自定义 JS 条件满足，返回 {waited: true}。",
+    input: {
+      selector: "CSS 选择器或 @ref（默认 --state visible）",
+      state: "attached | detached | visible | hidden",
+      ms: "等待毫秒数（上限 300000）",
+      text: "等待匹配文本可见",
+      url: "等待 URL 匹配模式",
+      load: "load | domcontentloaded | networkidle",
+      fn: "等待自定义 JS 表达式返回真值"
+    },
+    example: "wait '[data-testid=report]' --state visible",
+    note: "超时时间由命令前全局参数 --timeout MS 控制（默认 15000ms）；Extension 路径无独立 wait 命令，请使用 batch 内的 wait 步骤。"
+  },
+  batch: {
+    usage: "batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] \"COMMAND\"...",
+    description: "单次进程调用按序执行命令数组（如 [[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]），返回 {results, failed}；任一步失败时整体退出码非零。",
+    input: {
+      stdin: "JSON 二维字符串数组（1–100 条命令）；不接受 Extension 的对象数组格式",
+      commands: "可选位置命令字符串列表",
+      bail: "可选布尔开关，遇首错立即中止",
+      observeEach: "可选布尔开关，每步后均返回观察"
+    },
+    example: "--json batch --stdin --bail <<< '[[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]'",
+    note: "Gateway batch 返回 {success, data:{results:[{command,success,data|error}], failed:boolean}}（与 Extension 的 steps[].ok 和数值 result.failed 不同）；不得切换连接/会话或嵌套 batch。"
+  },
   debug: {
     usage: "debug [start|status|stop] [--domains Network,Runtime,Log,Performance]",
     description: "管理当前授权标签页的调试采集生命周期（暂停/切换时自动解除 Fetch 与新 iframe 断点拦截）。",

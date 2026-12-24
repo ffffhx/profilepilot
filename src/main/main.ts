@@ -22,7 +22,7 @@ import { registerGpui } from "./gpui/ipc";
 import { registerFlows } from "./flow/ipc";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "./profilepilot-management-protocol";
 import { WindowsInputRuntime, closeInputControl } from "./desktop/input-runtime";
-import { initializeAppUpdates, finishRequestedAppUpdate } from './app-update';
+import { initializeAppUpdates, finishRequestedAppUpdate, getAppUpdateStatus } from './app-update';
 import { createRuntimeDesktopAdmission, createWindowsDesktopDiscovery } from "./desktop/runtime-admission";
 import type { WindowsControlSample } from "./windows-platform";
 import { closeWindowsSampler } from "./windows-sampler";
@@ -2340,6 +2340,8 @@ if (!app.requestSingleInstanceLock()) {
         getSkydiveService: () => skydiveService,
         getLocalAppsService: () => localAppsService,
         getGpuiService: () => gpuiService,
+        getStartupSettingsManager: () => startupSettingsManager,
+        getAppUpdateStatus,
         appVersion: app.getVersion(),
         appLifecycle: {
           status: () => ({channel: app.isPackaged ? 'stable' : 'development', sourceRoot: app.isPackaged ? null : app.getAppPath(), watching: !app.isPackaged && process.env.PROFILEPILOT_DEV_WATCH !== '0'}),

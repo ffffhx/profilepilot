@@ -9,10 +9,12 @@ import type { LocalAppManagementCommand } from "./local-apps/management";
 import type { SkydiveManagementCommand } from "../shared/skydive";
 import { profileAdvancedCommandTimeoutMs, type ProfileAdvancedManagementCommand } from "./profile-advanced-protocol";
 import type { BrowserExtensionManagementCommand } from "./browser-extensions-management";
+import type { ProfilePilotSettingsCommand } from "./settings-management";
 
 export const PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION = 1;
 export const PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES = 1024 * 1024;
 export const PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+export const PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES = 2 * 1024 * 1024;
 // Two calibration templates and one frame, each capped at 4 million base64 bytes.
 export const PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES = 13 * 1024 * 1024;
 export const PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES = 9 * 1024 * 1024;
@@ -36,6 +38,9 @@ export function profilePilotManagementCommandTimeoutMs(
   if (command?.action === "desktop") return Math.max(defaultTimeoutMs, 60_000);
   if (command?.action === "gpui" || command?.action === "local-app") return Math.max(defaultTimeoutMs, 90_000);
   if (command?.action === "task.compact" || command?.action === "task.connection.test" || command?.action === "task.jev.test") return Math.max(defaultTimeoutMs, 120_000);
+  if (command?.action === "settings.cli.set" || command?.action === "settings.cli_skill.set" || command?.action === "settings.input_guard.request_permission") {
+    return Math.max(defaultTimeoutMs, 45_000);
+  }
   if (
     command?.action === "profile.clone" ||
     command?.action === "profile.import" ||
@@ -137,8 +142,8 @@ export type ManagementTaskSummary = Pick<ManagementTask,
 
 export interface ManagementTaskPage { task: ManagementTask; events: TaskEvent[]; cursor: number; hasMore: boolean; stream?: TaskStream; revision?: number; reset?: boolean; }
 
-export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand | ProfileAdvancedManagementCommand | BrowserExtensionManagementCommand
-  | { action: "app"; method: "status" | "quit" | "restart" }
+export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand | ProfileAdvancedManagementCommand | BrowserExtensionManagementCommand | ProfilePilotSettingsCommand
+  | { action: "app"; method: "status" | "quit" | "restart" | "update-status" }
   | { action: "ping" }
   | { action: "profile.list" }
   | { action: "profile.default"; selector?: string | null }

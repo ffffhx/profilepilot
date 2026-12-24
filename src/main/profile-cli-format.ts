@@ -139,7 +139,8 @@ export function topLevelCliHelpText(version: string): string {
   ppilot material list [--json]
   ppilot chat --help
   ppilot status [--json]
-  ppilot app <status|quit|restart> [--json]
+  ppilot app <status|quit|restart|update-status> [--json]
+  ppilot settings --help                      应用设置、开机自启动、Overlay、Shell/Agent 集成、全局指令与更新状态
   ppilot trace report [--since 14d] [--task-kind real|verification] [--json]
   控制命令的路由前可加 --task-kind real|verification --task-id TASK --operation-id STEP；恢复步骤可加 --recovery-of STEP。
   ppilot doctor [--profile ID | --device ID | --electron NAME_OR_ID | --window ID | --gpui TARGET_ID]

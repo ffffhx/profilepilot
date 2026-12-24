@@ -5,6 +5,7 @@ import path from "node:path";
 import { renameWithWindowsRetry, writeTextFileAtomic } from "./fs-util";
 import {
   AgentIntegrationDiagnostic,
+  AgentSkillKey,
   AgentToolDiagnostic,
   AgentWrapperDiagnostic,
   ProfilePilotCliDiagnostic,
@@ -534,7 +535,7 @@ export async function setProfilePilotCliSkillEnabled(enabled: boolean): Promise<
 }
 
 export async function setAgentSkillEnabled(
-  key: AgentToolDiagnostic["key"],
+  key: AgentSkillKey,
   enabled: boolean
 ): Promise<AgentIntegrationDiagnostic> {
   // Compatibility for old per-tool IPC. Instructions have no CLI prerequisite.

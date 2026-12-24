@@ -39,9 +39,20 @@ import {
 } from "./browser-extensions-management";
 import type { CdpLiveView, CdpLiveViewOptions } from "../shared/types";
 import {
+  executeSettingsManagementCommand,
+  isSettingsManagementAction,
+  isSettingsRedactedErrorAction,
+  settingsCommandLogMetadata,
+  type ProfilePilotSettingsCommand,
+  type SettingsManagementDependencies,
+  type StartupSettingsPort
+} from "./settings-management";
+import type { AppUpdateState } from "../shared/app-update";
+import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
   PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES,
+  PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES,
   PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES,
@@ -72,6 +83,9 @@ export interface ProfilePilotManagementServerOptions {
   getGpuiService?: () => GpuiService | undefined;
   getLocalAppsService?: () => LocalAppsService | undefined;
   getSkydiveService?: () => SkydiveService | undefined;
+  getStartupSettingsManager?: () => StartupSettingsPort | undefined;
+  getAppUpdateStatus?: () => AppUpdateState | undefined;
+  settingsDeps?: Partial<SettingsManagementDependencies>;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   requestTimeoutMs?: number;
@@ -133,11 +147,14 @@ export async function startProfilePilotManagementServer(
       try {
         const { command } = JSON.parse(line);
         const follow = command?.action === "phone" && command.method === "follow-command";
-        if (!follow && Buffer.byteLength(line, "utf8") > PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES) {
+        const isInstructions = typeof command?.action === "string" && command.action.startsWith("settings.instructions.");
+        const maxRequestBytes = isInstructions ? PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
+        if (!follow && Buffer.byteLength(line, "utf8") > maxRequestBytes) {
           writeResponse(socket, errorResponse("unknown", "MANAGEMENT_REQUEST_TOO_LARGE", "管理请求超过大小限制。")); return;
         }
         const serverTimeoutMs = profilePilotManagementServerTimeoutMs(command, requestTimeoutMs);
         if (serverTimeoutMs > requestTimeoutMs) socket.setTimeout(serverTimeoutMs);
+        if (isInstructions) maxResponseBytes = PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES;
         if (command?.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method)) maxResponseBytes = PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES;
         if (command?.action === "phone" && (command.method === "basic-action" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) maxResponseBytes = PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES;
         if (command?.action === "desktop") maxResponseBytes = 4 * 1024 * 1024;
@@ -198,16 +215,22 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getBrowserConnectionService" | "captureCdpLiveView" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getBrowserConnectionService" | "captureCdpLiveView" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService" | "getStartupSettingsManager" | "getAppUpdateStatus" | "settingsDeps">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
+    if (command.method === "update-status") {
+      return executeSettingsManagementCommand({ action: "settings.update_status" }, options);
+    }
     if (!["status", "quit", "restart"].includes(command.method)) throw new ProfileManagerError("不支持的应用命令。", "APP_COMMAND_INVALID");
     if (!options.appLifecycle) throw new ProfileManagerError("当前应用未提供退出/重启接口，请先正常退出旧版并重新启动。", "APP_LIFECYCLE_UNAVAILABLE");
     const status = {pid: process.pid, ...options.appLifecycle.status()};
     if (command.method === "status") return status;
     options.appLifecycle.request(command.method);
     return {...status, accepted: true, operation: command.method};
+  }
+  if (isSettingsManagementAction(command.action)) {
+    return executeSettingsManagementCommand(command as ProfilePilotSettingsCommand, options);
   }
   if (command.action === "gpui") {
     const service = options.getGpuiService?.();
@@ -307,9 +330,9 @@ async function handleRequestLine(
       duration_ms: Date.now() - startedAt,
       error_code: typeof candidate?.code === "string" ? candidate.code : null,
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
-      // Task, phone, and native bridge errors can contain model text, user answers,
-      // or pairing credentials. Diagnostic logs only record the error code for these commands.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action.startsWith("browser.native.") ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
+      // Task, phone, settings instruction, and native bridge errors can contain model text,
+      // user answers, instruction content, or pairing credentials. Diagnostic logs only record the error code.
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action.startsWith("browser.native.") || isSettingsRedactedErrorAction(request.command.action) ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
     });
     return responseFromError(id, error);
   } finally {
@@ -327,6 +350,9 @@ async function handleRequestLine(
 }
 
 function managementCommandMetadata(command: ProfilePilotManagementCommand): Record<string, unknown> {
+  if (isSettingsManagementAction(command.action)) {
+    return settingsCommandLogMetadata(command as ProfilePilotSettingsCommand);
+  }
   if (command.action === "local-app") {
     return {
       action: command.action,

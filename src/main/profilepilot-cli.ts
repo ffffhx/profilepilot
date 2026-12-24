@@ -13,6 +13,8 @@ import { runDesktopCli } from "./desktop/cli";
 import { runSkydiveCli } from "./skydive/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
+import { parseScheduleCliArgs, runScheduleCli } from "./schedule-cli";
+import { parseReviewCliArgs, runReviewCli } from "./review-cli";
 import {
   HeadlessProfileService,
   isHeadlessLinuxCliMode,
@@ -121,6 +123,18 @@ async function runProfilePilotCommand(
       env: effectiveEnv,
       stdin: runtime.stdin,
       request: runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv))
+    });
+  }
+  if (args[0] === "schedule" || args[0] === "schedules") {
+    return runScheduleCli(args.slice(1), io, {
+      stdin: runtime.stdin,
+      request: runtime.request || ((command, signal) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, REQUEST_TIMEOUT_MS, signal))
+    });
+  }
+  if (args[0] === "review" || args[0] === "reviews") {
+    return runReviewCli(args.slice(1), io, {
+      pollIntervalMs: runtime.pollIntervalMs,
+      request: runtime.request || ((command, signal) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, REQUEST_TIMEOUT_MS, signal))
     });
   }
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
@@ -274,12 +288,14 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
     return { json, command: { action: "app", method: verb as "status" | "quit" | "restart" } };
   }
   if (noun === "schedule" || noun === "schedules") {
-    if (verb === "list" && positionals.length === 2) return { json, command: { action: "schedule.list" } };
-    if (verb === "delete" && positionals.length === 3) {
-      if (!yes) throw new Error("schedule delete 需要显式传入 --yes。");
-      return { json, command: { action: "schedule.delete", id: String(positionals[2] || "").trim() } };
-    }
-    throw new Error("用法：ppilot schedule <list|delete <ID> --yes> [--json]。");
+    const parsedSchedule = parseScheduleCliArgs(args.slice(1));
+    if (!parsedSchedule.command) throw new Error("用法：ppilot schedule --help");
+    return { json: parsedSchedule.json, command: parsedSchedule.command };
+  }
+  if (noun === "review" || noun === "reviews") {
+    const parsedReview = parseReviewCliArgs(args.slice(1));
+    if (!parsedReview.command) throw new Error("用法：ppilot review --help");
+    return { json: parsedReview.json, command: parsedReview.command };
   }
   if (noun === "template" || noun === "templates") {
     if (verb === "list" && positionals.length === 2) return { json, command: { action: "template.list" } };

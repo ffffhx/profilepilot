@@ -8,7 +8,12 @@ import type { TaskService } from "./service";
 import { createTaskSchema, nativeAccessSchema } from "./store";
 import { contextDescription } from "./conversation";
 import { normalizeNativeAccess } from "./native-access";
-import { reviewSettingsPatchSchema } from "../review/service";
+import {
+  executeScheduleReviewManagementCommand,
+  isScheduleOrReviewAction,
+  parseScheduleReviewManagementCommand,
+  type ScheduleReviewManagementCommand
+} from "./schedule-review-management";
 
 // Leave room for the protocol envelope, JSON escaping, and event pagination.
 const TASK_BYTES = 256 * 1024;
@@ -22,39 +27,7 @@ const taskInputBodySchema = createTaskSchema.omit({ profileId: true }).extend({
   limits: createTaskSchema.shape.limits.removeDefault().strict().optional(),
   grant: createTaskSchema.shape.grant.unwrap().strict().optional()
 }).strict();
-const scheduleTaskBodySchema = taskInputBodySchema.extend({
-  profileId: z.string().trim().min(1).max(200).optional()
-}).strict();
-const scheduleSavePayloadSchema = z.object({
-  id: uuid.optional(),
-  name: z.string().trim().min(1).max(100),
-  profile: z.string().trim().min(1).max(200).optional(),
-  task: scheduleTaskBodySchema,
-  at: z.string().datetime(),
-  timezone: z.string().min(1).max(100),
-  repeat: z.enum(["once", "daily", "weekdays", "weekly"]).default("once"),
-  catchUpPolicy: z.enum(["skip", "run_within_window"]).optional(),
-  enabled: z.boolean().default(true)
-}).strict();
-const scheduleSaveFields = {
-  input: scheduleSavePayloadSchema.optional(),
-  id: uuid.optional(),
-  name: z.string().trim().min(1).max(100).optional(),
-  profile: z.string().trim().min(1).max(200).optional(),
-  task: scheduleTaskBodySchema.optional(),
-  at: z.string().datetime().optional(),
-  timezone: z.string().min(1).max(100).optional(),
-  repeat: z.enum(["once", "daily", "weekdays", "weekly"]).optional(),
-  catchUpPolicy: z.enum(["skip", "run_within_window"]).optional(),
-  enabled: z.boolean().optional()
-};
 const commandSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("task.review.status") }).strict(),
-  z.object({ action: z.literal("task.review.configure"), input: reviewSettingsPatchSchema }).strict(),
-  z.object({ action: z.literal("task.review.run"), kind: z.enum(["daily", "weekly"]) }).strict(),
-  z.object({ action: z.literal("task.review.report"), id: uuid }).strict(),
-  z.object({ action: z.literal("task.review.feedback"), id: uuid, findingId: z.string().regex(/^[a-f0-9]{24}$/), value: z.enum(["accepted", "dismissed", "existing", "pending"]), note: z.string().max(1000).optional() }).strict(),
-  z.object({ action: z.literal("task.review.save_template"), id: uuid, findingId: z.string().regex(/^[a-f0-9]{24}$/) }).strict(),
   z.object({ action: z.literal("task.create"), profile: z.string().trim().min(1).max(200).default(DEVICE_ONLY_PROFILE_ID), input: taskInputBodySchema }).strict(),
   z.object({ action: z.literal("task.list"), limit: z.number().int().min(1).max(100).optional(), offset: cursor.optional() }).strict(),
   z.object({ action: z.literal("task.get"), id: uuid, after: cursor.optional(), revision: cursor.optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
@@ -80,31 +53,22 @@ const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("task.model"), id: uuid, model: z.string().trim().min(1).max(200) }).strict(),
   z.object({ action: z.literal("task.permissions"), id: uuid, revokeId: z.union([uuid, z.literal("all")]).optional() }).strict(),
   z.object({ action: z.literal("task.status"), id: uuid }).strict(),
-  z.object({ action: z.literal("schedule.list") }).strict(),
-  z.object({ action: z.literal("task.schedule.list") }).strict(),
-  z.object({ action: z.literal("schedule.save"), ...scheduleSaveFields }).strict(),
-  z.object({ action: z.literal("task.schedule.save"), ...scheduleSaveFields }).strict(),
-  z.object({ action: z.literal("schedule.delete"), id: uuid }).strict(),
-  z.object({ action: z.literal("task.schedule.delete"), id: uuid }).strict(),
   z.object({ action: z.literal("template.list") }).strict(),
   z.object({ action: z.literal("task.template.list") }).strict(),
   z.object({ action: z.literal("material.list") }).strict(),
   z.object({ action: z.literal("task.material.list") }).strict()
 ]);
 
-export type ExtendedTaskManagementCommand = ProfilePilotTaskCommand | z.infer<typeof commandSchema>;
+export type ExtendedTaskManagementCommand = ProfilePilotTaskCommand | ScheduleReviewManagementCommand | z.infer<typeof commandSchema>;
 
 export function parseTaskManagementCommand(input: unknown): ExtendedTaskManagementCommand {
+  if (input && typeof input === "object" && isScheduleOrReviewAction((input as { action?: unknown }).action)) {
+    return parseScheduleReviewManagementCommand(input);
+  }
   try {
     const parsed = commandSchema.parse(input);
     if (parsed.action === "task.metadata" && parsed.title === undefined && parsed.pinned === undefined && parsed.archived === undefined) {
       throw new Error("empty metadata");
-    }
-    if (parsed.action === "schedule.save" || parsed.action === "task.schedule.save") {
-      const { action, input: nested, ...flat } = parsed;
-      if (nested && Object.values(flat).some(v => v !== undefined)) throw new Error("ambiguous schedule payload");
-      const normalized = scheduleSavePayloadSchema.parse(nested ?? flat);
-      return { action, input: normalized };
     }
     return parsed;
   }
@@ -112,43 +76,19 @@ export function parseTaskManagementCommand(input: unknown): ExtendedTaskManageme
 }
 
 export async function executeTaskManagementCommand(
-  command: ExtendedTaskManagementCommand,
+  rawCommand: ExtendedTaskManagementCommand,
   service: TaskService,
   resolveProfileId: (selector: string) => Promise<string>
 ): Promise<unknown> {
-  if (command.action === "task.review.status") return service.reviews.snapshot();
-  if (command.action === "task.review.configure") return service.reviews.configure(command.input);
-  if (command.action === "task.review.report") return service.reviews.report(command.id);
-  if (command.action === "task.review.feedback") return service.reviews.feedback(command.id, command.findingId, command.value, command.note);
-  if (command.action === "task.review.save_template") return { template: service.reviews.saveAsTemplate(command.id, command.findingId) };
-  if (command.action === "task.review.run") {
-    if (service.reviews.snapshot().running) throw new Error("已有复盘正在进行，请读取状态等待完成。");
-    // Analysis outlives one socket request. Reconcile through status/report;
-    // a transport timeout never launches a second analysis automatically.
-    void service.reviews.run(command.kind).catch(() => {});
-    return service.reviews.snapshot();
+  if (isScheduleOrReviewAction(rawCommand.action)) {
+    return executeScheduleReviewManagementCommand(
+      rawCommand as ScheduleReviewManagementCommand,
+      service,
+      resolveProfileId,
+      { toSummary: toManagementTaskSummary, toTask: toManagementTask }
+    );
   }
-  if (command.action === "schedule.list" || command.action === "task.schedule.list") {
-    return { schedules: structuredClone(service.store.data.schedules) };
-  }
-  if (command.action === "schedule.save" || command.action === "task.schedule.save") {
-    const rawPayload = "input" in command && command.input ? command.input : scheduleSavePayloadSchema.parse((() => {
-      const { action: _action, ...rest } = command as Record<string, unknown>;
-      return rest;
-    })());
-    const selector = rawPayload.profile ?? rawPayload.task.profileId ?? DEVICE_ONLY_PROFILE_ID;
-    const profileId = isDeviceOnlyProfile(selector) ? DEVICE_ONLY_PROFILE_ID : await resolveProfileId(selector);
-    const { profile: _profile, ...scheduleRest } = rawPayload;
-    const schedule = service.saveSchedule({
-      ...scheduleRest,
-      task: { ...rawPayload.task, profileId }
-    });
-    return { schedule };
-  }
-  if (command.action === "schedule.delete" || command.action === "task.schedule.delete") {
-    service.deleteSchedule(command.id);
-    return { deleted: true, id: command.id };
-  }
+  const command = rawCommand as z.infer<typeof commandSchema>;
   if (command.action === "template.list" || command.action === "task.template.list") {
     service.store.refreshCatalog();
     const meta = service.store.listMetadata();

@@ -128,6 +128,7 @@ export class TaskService {
       tasks: () => store.data.tasks,
       settings: () => store.data.settings,
       apiKey: dependencies.apiKey,
+      clock: dependencies.clock,
       notify: (title, message) => dependencies.notify(title, message),
       onUsage: entry => {
         store.data.tokenRecords = recordReviewTokenUsage(store.data.tokenRecords || [], entry);
@@ -1511,6 +1512,18 @@ export class TaskService {
     z.string().uuid().parse(id);
     this.store.data.schedules = this.store.data.schedules.filter(entry => entry.id !== id);
     this.publish([]);
+  }
+  async runScheduleNow(id: string): Promise<{ schedule: TaskSchedule; task: BrowserTask }> {
+    z.string().uuid().parse(id);
+    const schedule = this.store.data.schedules.find(entry => entry.id === id);
+    if (!schedule) throw new Error("计划不存在。");
+    const task = await this.create(schedule.task);
+    task.scheduledBy = schedule.id;
+    schedule.lastTaskId = task.id;
+    schedule.lastRunAt = now();
+    schedule.missedAt = undefined;
+    this.publish([task]);
+    return { schedule: structuredClone(schedule), task };
   }
   private async scheduleDue(): Promise<void> {
     const nowMs = this.dependencies.clock?.() ?? Date.now();

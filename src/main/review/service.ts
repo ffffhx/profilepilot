@@ -8,10 +8,13 @@ import { collectReviewSources, redactReviewText, type ReviewSourceOptions } from
 import { analyzeReview, type AnalysisInput } from "./analyze";
 import { localDate, reviewWindow } from "./schedule";
 
+const reviewSourcesSchema = z.object({ profilepilot: z.boolean(), codex: z.boolean(), claude: z.boolean(), trace: z.boolean() }).strict();
 const settingsSchema = z.object({ enabled: z.boolean(), time: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
   timezone: z.string().min(1).max(100).refine(value => { try { new Intl.DateTimeFormat("en", { timeZone: value }); return true; } catch { return false; } }, "时区无效"),
-  weeklyDay: z.number().int().min(0).max(6), sources: z.object({ profilepilot: z.boolean(), codex: z.boolean(), claude: z.boolean(), trace: z.boolean() }).strict(), enabledAt: z.string().datetime().optional() }).strict();
-export const reviewSettingsPatchSchema = settingsSchema.omit({ enabledAt: true }).partial();
+  weeklyDay: z.number().int().min(0).max(6), sources: reviewSourcesSchema, enabledAt: z.string().datetime().optional() }).strict();
+export const reviewSettingsPatchSchema = settingsSchema.omit({ enabledAt: true, sources: true }).extend({
+  sources: reviewSourcesSchema.partial().strict().optional()
+}).partial().strict();
 const infoSchema = z.object({ id: z.string().uuid(), key: z.string(), kind: z.enum(["daily", "weekly"]), from: z.string().datetime(), until: z.string().datetime(),
   createdAt: z.string().datetime(), status: z.enum(["complete", "failed", "running"]), summary: z.string() });
 const feedbackSchema = z.object({ key: z.string().min(1).max(120), value: z.enum(["accepted", "dismissed", "existing", "pending"]), note: z.string().max(1000), at: z.string().datetime(), title: z.string() });
@@ -88,12 +91,18 @@ export class ReviewService {
     return structuredClone({ settings: this.state.settings, reports: this.state.reports, feedback: this.state.feedback,
       running: Boolean(this.active), model: settings.model, configured: settings.hasApiKey, directory: this.directory, error: this.error });
   }
-  configure(patch: unknown): ReviewSnapshot {
+  previewConfigure(patch: unknown): { current: ReviewSettings; proposed: ReviewSettings; changed: boolean } {
     if (this.loadError) throw new Error(this.error);
     const input = reviewSettingsPatchSchema.parse(patch);
-    const settings = settingsSchema.parse({ ...this.state.settings, ...input });
-    if (!Object.values(settings.sources).some(Boolean)) throw new Error("至少选择一个复盘来源。");
-    if (settings.enabled && !this.state.settings.enabled) settings.enabledAt = new Date(this.clock()).toISOString();
+    const sources = input.sources ? { ...this.state.settings.sources, ...input.sources } : this.state.settings.sources;
+    const proposed = settingsSchema.parse({ ...this.state.settings, ...input, sources });
+    if (!Object.values(proposed.sources).some(Boolean)) throw new Error("至少选择一个复盘来源。");
+    if (proposed.enabled && !this.state.settings.enabled) proposed.enabledAt = new Date(this.clock()).toISOString();
+    const changed = JSON.stringify({ ...this.state.settings, enabledAt: undefined }) !== JSON.stringify({ ...proposed, enabledAt: undefined });
+    return { current: structuredClone(this.state.settings), proposed: structuredClone(proposed), changed };
+  }
+  configure(patch: unknown): ReviewSnapshot {
+    const { proposed: settings } = this.previewConfigure(patch);
     this.commit({ ...this.state, settings });
     if (!settings.enabled) this.abort?.abort(new Error("已关闭自动复盘。"));
     return this.snapshot();

@@ -51,10 +51,15 @@ export function profilePilotManagementServerTimeoutMs(
 
 export type ProfilePilotTaskCommand =
   | { action: "task.review.status" }
-  | { action: "task.review.configure"; input: Partial<Omit<import("../shared/review").ReviewSettings, "enabledAt">> }
-  | { action: "task.review.run"; kind: import("../shared/review").ReviewKind }
+  | { action: "task.review.configure"; input: Partial<Omit<import("../shared/review").ReviewSettings, "enabledAt" | "sources">> & { sources?: Partial<import("../shared/review").ReviewSettings["sources"]> }; dryRun?: boolean }
+  | { action: "task.review.reset"; dryRun?: boolean }
+  | { action: "task.review.run"; kind: import("../shared/review").ReviewKind; dryRun?: boolean }
+  | { action: "task.review.reports"; kind?: import("../shared/review").ReviewKind; status?: "complete" | "failed" | "running"; limit?: number }
   | { action: "task.review.report"; id: string }
   | { action: "task.review.feedback"; id: string; findingId: string; value: import("../shared/review").ReviewFeedback; note?: string }
+  | { action: "task.review.save_template"; id: string; findingId: string; dryRun?: boolean }
+  | { action: "task.review.export_workflow"; id: string; findingId: string; redacted?: boolean; dryRun?: boolean }
+  | { action: "task.review.export"; id?: string; latest?: boolean; scope?: "report" | "snapshot"; format?: "json" | "markdown"; includeEvidence?: boolean; dryRun?: boolean }
   | { action: "task.create"; profile: string; input: Omit<CreateTaskInput, "profileId"> }
   | { action: "task.list"; limit?: number; offset?: number }
   | { action: "task.get"; id: string; after?: number; limit?: number; revision?: number }
@@ -75,8 +80,12 @@ export type ProfilePilotTaskCommand =
   | { action: "task.model"; id: string; model: string }
   | { action: "task.permissions"; id: string; revokeId?: string }
   | { action: "task.status"; id: string }
-  | { action: "schedule.list" }
-  | { action: "schedule.delete"; id: string }
+  | { action: "schedule.list"; enabled?: boolean; missed?: boolean }
+  | { action: "schedule.get"; id: string }
+  | { action: "schedule.save"; input?: Record<string, unknown>; id?: string; name?: string; profile?: string; task?: Partial<CreateTaskInput>; at?: string; timezone?: string; repeat?: import("../shared/tasks").ScheduleRepeat; catchUpPolicy?: import("../shared/tasks").ScheduleCatchUpPolicy; enabled?: boolean; dryRun?: boolean }
+  | { action: "schedule.set_enabled"; id: string; enabled: boolean; dryRun?: boolean }
+  | { action: "schedule.run"; id: string; dryRun?: boolean }
+  | { action: "schedule.delete"; id: string; dryRun?: boolean }
   | { action: "template.list" }
   | { action: "material.list" };
 

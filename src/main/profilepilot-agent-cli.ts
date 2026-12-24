@@ -1,10 +1,26 @@
 import { promises as fs } from "node:fs";
-import { createInterface, type Interface } from "node:readline";
 import { runInteractiveChat } from "./cli/chat";
+import { runLineChat } from "./cli/agent-line-chat";
 import { safeText } from "./cli/markdown";
+import {
+  EXTENDED_AGENT_VERBS,
+  parseExtendedAgentCliArgs,
+  parseGrantOption,
+  parseListFilterOptions,
+  parseSkillSelection,
+  type ExtendedAgentVerb,
+  type ParsedExtendedAgentCommand
+} from "./cli/agent-management-parser";
+import {
+  EXTENDED_HELP,
+  extendedAgentHelpOverview,
+  finalizeExtendedAgentResult,
+  formatExtendedAgentOutput,
+  prepareExtendedAgentCommand
+} from "./cli/agent-management-format";
 import { randomUUID } from "node:crypto";
-import type { Readable, Writable } from "node:stream";
-import type { CreateTaskInput, TaskEvent, TaskStream } from "../shared/tasks";
+import type { Readable } from "node:stream";
+import type { CreateTaskInput, TaskEvent, TaskPermissionMode, TaskStream } from "../shared/tasks";
 import type { ManagementTask, ProfilePilotManagementCommand, ProfilePilotManagementResponse, ProfilePilotTaskCommand } from "./profilepilot-management-protocol";
 
 export interface AgentCliIo {
@@ -18,8 +34,10 @@ export interface AgentCliRuntime {
   pollIntervalMs?: number;
   homeDir?: string;
   cwd?: string;
+  env?: NodeJS.ProcessEnv;
 }
-type AgentVerb = "run" | "chat" | "list" | "show" | "watch" | "reply" | "resume" | "pause" | "cancel" | "takeover" | "send";
+type CoreAgentVerb = "run" | "chat" | "list" | "show" | "watch" | "reply" | "resume" | "pause" | "cancel" | "takeover" | "send";
+type AgentVerb = CoreAgentVerb | ExtendedAgentVerb;
 export interface ParsedAgentCliCommand {
   local: "agent";
   verb: AgentVerb | "help";
@@ -31,28 +49,42 @@ export interface ParsedAgentCliCommand {
   promptFile?: string;
   authorization?: string;
   limits?: CreateTaskInput["limits"];
+  mode?: TaskPermissionMode;
+  model?: string;
+  items?: string[];
+  materialIds?: string[];
+  attachmentIds?: string[];
+  skill?: CreateTaskInput["skill"];
+  grant?: CreateTaskInput["grant"];
   id?: string;
   follow?: boolean;
   screenReader?: boolean;
   reducedMotion?: boolean;
+  deferred?: ParsedExtendedAgentCommand["deferred"];
 }
 
-const VERBS = new Set<AgentVerb>(["run", "chat", "list", "show", "watch", "reply", "resume", "pause", "cancel", "takeover", "send"]);
-const COMMAND_OPTIONS: Record<AgentVerb, string[]> = {
-  run: ["profile", "prompt-file", "authorization", "minutes", "actions", "budget", "follow", "json"],
+const VERBS = new Set<CoreAgentVerb>(["run", "chat", "list", "show", "watch", "reply", "resume", "pause", "cancel", "takeover", "send"]);
+const COMMAND_OPTIONS: Record<CoreAgentVerb, string[]> = {
+  run: ["profile", "device-only", "prompt-file", "authorization", "mode", "model", "item", "material", "attachment", "skill", "skill-param", "grant-origin", "grant-effects", "grant-max-actions", "minutes", "actions", "budget", "follow", "json"],
   chat: ["profile", "resume", "prompt-file", "authorization", "minutes", "actions", "budget", "screen-reader", "reduced-motion"],
-  list: ["limit", "offset", "json"], show: ["after", "limit", "json"], watch: ["after", "json"],
-  reply: ["decision", "message", "approve", "reject", "follow", "json"],
-  resume: ["message", "follow", "json"], pause: ["json"], cancel: ["json"], takeover: ["json"],
-  send: ["follow", "json", "queue", "now"]
+  list: ["limit", "offset", "status", "profile", "pinned", "unpinned", "archived", "active", "json"], show: ["after", "limit", "json"], watch: ["after", "json"],
+  reply: ["decision", "message", "approve", "reject", "scope", "attachment", "follow", "json"],
+  resume: ["message", "attachment", "follow", "json"], pause: ["json"], cancel: ["json"], takeover: ["json"],
+  send: ["attachment", "follow", "json", "queue", "now"]
 };
-const BOOLEAN_OPTIONS = new Set(["follow", "json", "approve", "reject", "queue", "now", "screen-reader", "reduced-motion"]);
+const REPEATABLE_OPTIONS = new Set(["item", "material", "attachment", "skill-param"]);
+const BOOLEAN_OPTIONS = new Set(["follow", "json", "approve", "reject", "queue", "now", "screen-reader", "reduced-motion", "device-only", "pinned", "unpinned", "archived", "active"]);
 
 export function parseAgentCliArgs(args: string[]): ParsedAgentCliCommand {
   if (!args.length || args[0] === "--help" || args[0] === "-h") return { local: "agent", verb: "help", json: false };
-  const verb = args[0] as AgentVerb;
-  if (!VERBS.has(verb)) throw new Error(`不支持的 Agent 命令：${verb}。运行 ppilot --help 查看用法。`);
+  const rawVerb = args[0];
+  if (EXTENDED_AGENT_VERBS.has(rawVerb as ExtendedAgentVerb)) {
+    return parseExtendedAgentCliArgs(rawVerb as ExtendedAgentVerb, args.slice(1));
+  }
+  const verb = rawVerb as CoreAgentVerb;
+  if (!VERBS.has(verb)) throw new Error(`不支持的 Agent 命令：${rawVerb}。运行 ppilot --help 查看用法。`);
   const values = new Map<string, string>();
+  const multi = new Map<string, string[]>();
   const positionals: string[] = [];
   let literal = false;
   for (let index = 1; index < args.length; index += 1) {
@@ -63,12 +95,22 @@ export function parseAgentCliArgs(args: string[]): ParsedAgentCliCommand {
     if (!arg.startsWith("-")) { positionals.push(arg); continue; }
     const key = arg === "-f" ? "follow" : arg.slice(2);
     if (!arg.startsWith("--") && arg !== "-f" || !COMMAND_OPTIONS[verb].includes(key)) throw new Error(`${verb} 不支持参数：${arg}`);
-    if (values.has(key)) throw new Error(`参数重复：--${key}`);
-    if (BOOLEAN_OPTIONS.has(key)) { values.set(key, "true"); continue; }
+    if (BOOLEAN_OPTIONS.has(key)) {
+      if (values.has(key)) throw new Error(`参数重复：--${key}`);
+      values.set(key, "true");
+      continue;
+    }
     const value = args[++index];
     if (value === undefined || value.startsWith("--") || value === "-h") throw new Error(`--${key} 需要一个值。`);
     if (!value.trim()) throw new Error(`--${key} 不能为空。`);
-    values.set(key, value);
+    if (REPEATABLE_OPTIONS.has(key)) {
+      const list = multi.get(key) || [];
+      list.push(value);
+      multi.set(key, list);
+    } else {
+      if (values.has(key)) throw new Error(`参数重复：--${key}`);
+      values.set(key, value);
+    }
   }
   const parsed: ParsedAgentCliCommand = { local: "agent", verb, json: values.has("json") };
   const number = (key: string, min: number, max: number, integer = false): number | undefined => {
@@ -90,7 +132,9 @@ export function parseAgentCliArgs(args: string[]): ParsedAgentCliCommand {
   if (verb === "run" || verb === "chat") {
     count(0, 1);
     const resume = values.get("resume");
-    const profile = values.get("profile");
+    const deviceOnly = values.has("device-only");
+    if (deviceOnly && values.has("profile")) throw new Error("--profile 与 --device-only 不能同时使用。");
+    const profile = deviceOnly ? "__device__" : values.get("profile");
     const promptFile = values.get("prompt-file");
     if (positionals.length && promptFile) throw new Error("任务文本和 --prompt-file 不能同时使用。");
     if (resume && (profile || positionals.length || promptFile || ["authorization", "minutes", "actions", "budget"].some(key => values.has(key)))) {
@@ -99,21 +143,29 @@ export function parseAgentCliArgs(args: string[]): ParsedAgentCliCommand {
     if (verb === "run" && !profile) required("profile");
     if (verb === "run" && !positionals.length && !promptFile) throw new Error("run 需要任务文本或 --prompt-file。");
     if (verb === "chat" && promptFile === "-") throw new Error("chat 需要交互终端；请使用文件路径，或使用 run --prompt-file - 读取管道。");
+    const mode = values.get("mode");
+    if (mode !== undefined && !["manual", "plan", "acceptEdits"].includes(mode)) throw new Error("--mode 只支持 manual、plan 或 acceptEdits。");
     const minutes = number("minutes", 1, 1440, true);
     const actions = number("actions", 1, 10000, true);
     const budgetUsd = number("budget", Number.MIN_VALUE, 1000);
     const limits = { ...(minutes === undefined ? {} : { minutes }), ...(actions === undefined ? {} : { actions }), ...(budgetUsd === undefined ? {} : { budgetUsd }) };
+    const skill = parseSkillSelection(values.get("skill"), multi.get("skill-param"));
+    const grant = parseGrantOption(values.get("grant-origin"), values.get("grant-effects"), number("grant-max-actions", 1, 500, true));
     return { ...parsed, ...(profile ? { profile } : {}), ...(resume ? { id: resume } : {}),
       ...(values.has("screen-reader") ? { screenReader: true } : {}), ...(values.has("reduced-motion") ? { reducedMotion: true } : {}),
       ...(positionals.length ? { prompt: positionals[0] } : {}), ...(promptFile ? { promptFile } : {}),
       ...(values.has("authorization") ? { authorization: values.get("authorization") } : {}),
+      ...(mode ? { mode: mode as TaskPermissionMode } : {}), ...(values.has("model") ? { model: values.get("model") } : {}),
+      ...(multi.has("item") ? { items: multi.get("item") } : {}), ...(multi.has("material") ? { materialIds: multi.get("material") } : {}),
+      ...(multi.has("attachment") ? { attachmentIds: multi.get("attachment") } : {}), ...(skill ? { skill } : {}), ...(grant ? { grant } : {}),
       ...(Object.keys(limits).length ? { limits } : {}), ...(values.has("follow") ? { follow: true } : {}) };
   }
   if (verb === "list") {
     count(0);
     const limit = number("limit", 1, 100, true);
     const offset = number("offset", 0, Number.MAX_SAFE_INTEGER, true);
-    return { ...parsed, command: { action: "task.list", ...(limit === undefined ? {} : { limit }), ...(offset === undefined ? {} : { offset }) } };
+    const filters = parseListFilterOptions(values, new Set([...values.keys()].filter(key => BOOLEAN_OPTIONS.has(key))));
+    return { ...parsed, command: { action: "task.list", ...(limit === undefined ? {} : { limit }), ...(offset === undefined ? {} : { offset }), ...filters } };
   }
   count(verb === "send" ? 2 : 1);
   const id = positionals[0].trim();
@@ -125,36 +177,43 @@ export function parseAgentCliArgs(args: string[]): ParsedAgentCliCommand {
     return { ...parsed, command: { action: "task.get", id, ...(after === undefined ? {} : { after }), ...(limit === undefined ? {} : { limit }) } };
   }
   if (values.has("follow")) parsed.follow = true;
+  const attachmentIds = multi.get("attachment");
   if (verb === "reply") {
     if (values.has("approve") && values.has("reject")) throw new Error("--approve 与 --reject 不能同时使用。");
     if (!["message", "approve", "reject"].some(key => values.has(key))) throw new Error("reply 需要 --message、--approve 或 --reject。确认操作必须明确指定 --approve 或 --reject。");
+    const scope = values.get("scope");
+    if (scope !== undefined && scope !== "once" && scope !== "session") throw new Error("--scope 只支持 once 或 session。");
     return { ...parsed, command: { action: "task.reply", id, decisionId: required("decision"), answer: values.get("message") || "",
-      ...(values.has("approve") ? { approved: true } : values.has("reject") ? { approved: false } : {}) } };
+      ...(values.has("approve") ? { approved: true } : values.has("reject") ? { approved: false } : {}),
+      ...(scope ? { scope } : {}), ...(attachmentIds?.length ? { attachmentIds } : {}) } };
   }
   const message = verb === "send" ? positionals[1] : values.get("message");
   if (verb === "send" && !message?.trim()) throw new Error("send 需要补充说明文本。");
   if (values.has("queue") && values.has("now")) throw new Error("--queue 与 --now 不能同时使用。");
   return { ...parsed, command: { action: "task.control", id, control: verb === "send" ? values.has("now") ? "steer" : "queue" : verb,
-    ...(message === undefined ? {} : { message }) } };
+    ...(message === undefined ? {} : { message }), ...(attachmentIds?.length ? { attachmentIds } : {}) } };
 }
 
 export function agentCliHelp(topic?: AgentVerb): string {
   const common = `\n复用桌面应用中配置的模型、凭据、权限与任务记录；交互聊天会尝试自动启动已安装的应用。\n任务文本包含以 - 开头的参数时，放在 -- 之后。文本文件使用 UTF-8。\n退出码：0 成功/任务已提交，1 失败或取消，2 参数错误，3 等待输入/暂停/部分完成，69 应用未运行，130 中断。\n全屏聊天中 Ctrl+C 暂停执行并保留对话；watch/run --follow 中 Ctrl+C 退出跟随。\n用 ppilot watch <任务ID> 或 ppilot --resume <任务ID> 重新连接。\n`;
-  const help: Record<AgentVerb, string> = {
-    run: `ppilot run --profile <名称|ID> <任务文本> [--follow] [--json]\n  用 --prompt-file <路径|-> 代替任务文本，- 从标准输入读取。\n  可选：--authorization <授权说明> --minutes <1..1440> --actions <1..10000> --budget <大于 0、最多 1000 USD>\n  默认提交后返回任务 ID；--follow 持续显示事件直到需要输入或任务结束。`,
+  if (topic && EXTENDED_AGENT_VERBS.has(topic as ExtendedAgentVerb)) {
+    return `ProfilePilot CLI · Agent commands\n\n${EXTENDED_HELP[topic as ExtendedAgentVerb]}\n${common}\n后台任务依赖 ProfilePilot APP 服务持续运行；关闭窗口不等于退出 APP，完全退出 APP 会停止执行。\n`;
+  }
+  const help: Record<CoreAgentVerb, string> = {
+    run: `ppilot run (--profile <名称|ID>|--device-only) <任务文本> [--follow] [--json]\n  用 --prompt-file <路径|-> 代替任务文本，- 从标准输入读取。\n  可选：--authorization <授权说明> --mode <manual|plan|acceptEdits> --model <模型> --item <项>... --material <ID>... --attachment <ID>... --skill <ID> [--skill-param k=v]... --grant-origin <来源> --grant-effects <submit,send,delete> --grant-max-actions <N> --minutes <1..1440> --actions <1..10000> --budget <0..1000>\n  默认提交后返回任务 ID；--follow 持续显示事件直到需要输入或任务结束。`,
     chat: `ppilot\nppilot --profile <名称|ID> [任务文本]\nppilot --resume <任务ID>\n  直接运行 ppilot 进入全屏对话；未指定 Profile 时沿用已保存的选择，或在终端选择。\n  新任务支持 --prompt-file <路径>、--authorization、--minutes、--actions、--budget。\n  输入 / 浏览命令，? 查看快捷键；Ctrl+J / Shift+Enter 换行，@ 选择文件。\n  /resume 恢复历史，/continue 继续当前任务，/model 选择模型，/permissions 管理权限。\n  运行中发送的消息排队；确认操作通过菜单明确选择，/exit 可暂停或保留后台执行。`,
-    list: `ppilot list [--limit <1..100>] [--offset <数量>] [--json]`,
+    list: `ppilot list [--limit <1..100>] [--offset <数量>] [--status <状态>] [--profile <名称|ID>] [--pinned|--unpinned] [--archived|--active] [--json]`,
     show: `ppilot show <任务ID> [--after <事件游标>] [--limit <1..200>] [--json]\n  返回任务详情、一页事件和下一页 cursor；hasMore 表示还有事件。`,
     watch: `ppilot watch <任务ID> [--after <事件游标>] [--json]\n  自动分页并跟随新事件；--json 输出 NDJSON：task、event、end、interrupted 或 error 记录。\n  游标为已读取事件数量；重新连接时可传上次的 cursor。`,
-    reply: `ppilot reply <任务ID> --decision <确认ID> [--message <回复>] [--approve|--reject] [--follow] [--json]\n  普通问题用 --message；操作确认必须 --approve 或 --reject；完成浏览器接管后用 --approve 交还。`,
-    resume: `ppilot resume <任务ID> [--message <补充说明>] [--follow] [--json]\n  继续暂停/结束的任务；待确认操作请先使用 reply。`,
+    reply: `ppilot reply <任务ID> --decision <确认ID> [--message <回复>] [--approve|--reject] [--scope once|session] [--attachment <ID>]... [--follow] [--json]\n  普通问题用 --message；操作确认必须 --approve 或 --reject；完成浏览器接管后用 --approve 交还。`,
+    resume: `ppilot resume <任务ID> [--message <补充说明>] [--attachment <ID>]... [--follow] [--json]\n  继续暂停/结束的任务；待确认操作请先使用 reply。`,
     pause: `ppilot pause <任务ID> [--json]`, cancel: `ppilot cancel <任务ID> [--json]`,
     takeover: `ppilot takeover <任务ID> [--json]\n  接管后通过 reply --decision <确认ID> --approve 交还浏览器。`,
-    send: `ppilot send <任务ID> <补充说明> [--queue|--now] [--follow] [--json]\n  默认 --queue 持久排队并按顺序执行；--now 中断当前执行后立即处理，待确认时需先处理确认。`
+    send: `ppilot send <任务ID> <补充说明> [--queue|--now] [--attachment <ID>]... [--follow] [--json]\n  默认 --queue 持久排队并按顺序执行；--now 中断当前执行后立即处理，待确认时需先处理确认。`
   };
   help.chat += "\n  /queue 查看、取回或撤回持久队列；Ctrl+Enter 立即发送最早排队消息。\n  --screen-reader 线性读屏，--reduced-motion 减少动态效果，也可 /accessibility 设置。\n  /agents 持续管理真实任务会话；SDK 内嵌子 Agent 仅支持观察。";
   help.watch += "\n  流式新增 NDJSON stream（id/delta/reset）与 reset（历史修订）；event 是同一 id 的最终记录。";
-  return `ProfilePilot CLI · Agent commands\n\n${topic ? help[topic] : Object.values(help).join("\n\n")}\n${common}\n后台任务依赖 ProfilePilot APP 服务持续运行；关闭窗口不等于退出 APP，完全退出 APP 会停止执行。\n`;
+  return `ProfilePilot CLI · Agent commands\n\n${topic ? help[topic as CoreAgentVerb] : `${Object.values(help).join("\n\n")}\n\n${extendedAgentHelpOverview()}`}\n${common}\n后台任务依赖 ProfilePilot APP 服务持续运行；关闭窗口不等于退出 APP，完全退出 APP 会停止执行。\n`;
 }
 
 type TaskPage = { task: ManagementTask; events: TaskEvent[]; cursor: number; hasMore: boolean; stream?: TaskStream; revision?: number; reset?: boolean };
@@ -306,135 +365,12 @@ function cleanPrompt(value: string): string {
 }
 function createCommand(parsed: ParsedAgentCliCommand, prompt: string): ProfilePilotTaskCommand {
   return { action: "task.create", profile: parsed.profile!, input: { prompt,
-    ...(parsed.authorization ? { authorization: parsed.authorization } : {}), ...(parsed.limits ? { limits: parsed.limits } : {}) } };
-}
-
-class ChatInput {
-  readonly lines: Array<{ text: string; decisionId?: string }> = [];
-  decisionId?: string;
-  closed = false;
-  private wake?: () => void;
-  private reader: Interface;
-  constructor(private stdin: Readable & { isTTY?: boolean }, io: AgentCliIo, interrupt: () => void) {
-    this.reader = createInterface({ input: stdin, output: io.stdout as Writable, terminal: Boolean(stdin.isTTY && io.stdout.isTTY) });
-    this.reader.on("line", text => { this.lines.push({ text, decisionId: this.decisionId }); this.wake?.(); });
-    this.reader.on("close", () => { this.closed = true; this.wake?.(); });
-    this.reader.on("SIGINT", interrupt);
-  }
-  async wait(signal: AbortSignal, ms?: number): Promise<void> {
-    checkSignal(signal);
-    if (this.lines.length || this.closed) return;
-    await new Promise<void>((resolve, reject) => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const cleanup = (): void => { clearTimeout(timer); this.wake = undefined; signal.removeEventListener("abort", cancel); };
-      const finish = (): void => { cleanup(); resolve(); };
-      const cancel = (): void => { cleanup(); reject(aborted()); };
-      this.wake = finish;
-      signal.addEventListener("abort", cancel, { once: true });
-      if (ms !== undefined) timer = setTimeout(finish, ms);
-    });
-  }
-  close(): void { this.reader.close(); this.reader.removeAllListeners(); this.stdin.pause(); }
-}
-
-async function chooseChatProfile(session: Session, input: ChatInput): Promise<string | undefined> {
-  const result = await requestData<{ profiles: Array<{ id: string; name: string; source: string; agent_access: string }> }>(session, { action: "profile.list" });
-  const profiles = result.profiles.filter(profile => profile.agent_access !== "blocked" && ["isolated", "native"].includes(profile.source));
-  if (!profiles.length) throw new AgentCliError("没有可用的 Agent Profile。请先在桌面应用中创建 Profile 或允许 Agent 连接。", "NO_AGENT_PROFILE");
-  session.io.stdout.write(`选择本次对话使用的 Profile：\n${profiles.map((profile, index) => `  ${index + 1}. ${profile.name} (${profile.id})`).join("\n")}\n`);
-  for (;;) {
-    session.io.stdout.write("Profile 编号或名称（/exit 退出）> ");
-    while (!input.lines.length && !input.closed) await input.wait(session.signal);
-    checkSignal(session.signal);
-    if (!input.lines.length) return;
-    const choice = input.lines.shift()!.text.trim();
-    if (choice === "/exit") return;
-    if (choice === "/help") { session.io.stdout.write("输入列表编号、唯一名称或完整 ID 选择 Profile；选择后即可输入任务并与 Agent 对话。\n"); continue; }
-    const number = /^[1-9]\d*$/.test(choice) ? Number(choice) : NaN;
-    const byId = profiles.find(profile => profile.id === choice);
-    const matches = profiles.filter(profile => profile.name === choice);
-    const selected = byId || (Number.isSafeInteger(number) ? profiles[number - 1] : matches.length === 1 ? matches[0] : undefined);
-    if (selected) { session.io.stdout.write(`已选择：${selected.name}\n`); return selected.id; }
-    session.io.stderr.write("请选择列表中的编号、唯一名称或完整 ID。\n");
-  }
-}
-
-async function chat(parsed: ParsedAgentCliCommand, prompt: string | undefined, session: Session, stdin: Readable & { isTTY?: boolean }, interrupt: () => void, rememberId: (id: string) => void): Promise<number> {
-  const input = new ChatInput(stdin, session.io, interrupt);
-  let id = parsed.id;
-  let task: ManagementTask | undefined;
-  let view = new TaskView(session);
-  let promptKey = "";
-  session.io.stdout.write("ppilot · ProfilePilot Agent\n输入 /help 查看命令，Ctrl+C 或 /exit 退出连接。\n");
-  try {
-    if (!id && !parsed.profile) {
-      const profile = await chooseChatProfile(session, input);
-      if (!profile) return 0;
-      parsed = { ...parsed, profile };
-    }
-    if (id) rememberId(id);
-    else if (prompt) {
-      task = (await requestData<{ task: ManagementTask }>(session, createCommand(parsed, prompt))).task;
-      id = task.id; rememberId(id);
-    }
-    for (;;) {
-      checkSignal(session.signal);
-      let more = false;
-      if (id) { const page = await view.read(id); task = page.task; more = page.hasMore; }
-      if (more) continue;
-      if (input.closed && !input.lines.length) return task ? taskExit(task) : 0;
-      const ready = !task || stopped(task);
-      const key = ready ? task?.pending?.id || task?.status || "new" : "running";
-      input.decisionId = ready ? task?.pending?.id : undefined;
-      if (key !== promptKey) {
-        const message = !task ? "任务 > " : task.pending?.kind === "confirmation" ? "确认操作？输入 yes 或 no > "
-          : task.pending?.kind === "handoff" ? "请完成浏览器操作，输入 yes 交还浏览器 > "
-          : task.pending ? "回复 > " : ready ? "继续任务的消息（或 /exit）> " : "运行中，可输入补充说明或 /pause。\n";
-        session.io.stdout.write(message); promptKey = key;
-      }
-      if (!input.lines.length) { await input.wait(session.signal, session.pollMs); continue; }
-      const submitted = input.lines.shift()!;
-      const line = submitted.text.trim();
-      if (!line) { promptKey = ""; continue; }
-      const [slash, ...rest] = line.split(/\s+/);
-      if (slash === "/exit") return task ? taskExit(task) : 0;
-      if (slash === "/help") { session.io.stdout.write("/pause 暂停 · /resume [说明] 继续 · /cancel 取消任务 · /exit 退出连接\n普通文本会创建任务、回复问题或继续当前任务；确认操作需输入 yes/no。\n"); promptKey = ""; continue; }
-      try {
-        let command: ProfilePilotTaskCommand;
-        // A queued answer belongs to the decision shown when it was typed.
-        // After another answer clears that decision it must not become a new
-        // instruction that resumes or steers the task.
-        if (!line.startsWith("/") && submitted.decisionId && submitted.decisionId !== task?.pending?.id) {
-          throw new AgentCliError("刚才的问题已处理，旧的回复不会作为新任务指令执行。请根据当前状态重新输入。", "STALE_CHAT_DECISION", 2);
-        }
-        if (line.startsWith("/")) {
-          if (!["/pause", "/resume", "/cancel"].includes(slash)) throw new AgentCliError("未知命令，输入 /help 查看帮助。", "INVALID_CHAT_COMMAND", 2);
-          if (!id) throw new AgentCliError("请先输入任务文本。", "NO_ACTIVE_TASK", 2);
-          if (slash !== "/resume" && rest.length) throw new AgentCliError(`${slash} 不接受参数。`, "INVALID_CHAT_COMMAND", 2);
-          command = { action: "task.control", id, control: slash.slice(1) as "pause" | "resume" | "cancel", ...(rest.length ? { message: rest.join(" ") } : {}) };
-        } else if (!id) command = createCommand(parsed, line);
-        else if (task?.pending) {
-          if (!ready) throw new AgentCliError("正在结束当前执行，请等待出现回复提示后再操作。", "TASK_DRAINING");
-          const pending = task.pending;
-          if (submitted.decisionId !== pending.id) throw new AgentCliError("待回复的问题已改变，请阅读当前问题后重新输入。之前输入的文本不会批准新操作。", "STALE_CHAT_DECISION", 2);
-          if (pending.kind === "confirmation" || pending.kind === "handoff") {
-            if (!/^(yes|no)$/i.test(line) || pending.kind === "handoff" && !/^yes$/i.test(line)) {
-              throw new AgentCliError(pending.kind === "handoff" ? "交还浏览器需要明确输入 yes；尚未完成可用 /exit 离开。" : "请明确输入 yes 或 no；空白和其他文本不会批准操作。", "EXPLICIT_APPROVAL_REQUIRED", 2);
-            }
-            command = { action: "task.reply", id, decisionId: pending.id, answer: "", approved: /^yes$/i.test(line) };
-          } else command = { action: "task.reply", id, decisionId: pending.id, answer: line };
-        } else command = { action: "task.control", id, control: ready ? "resume" : "queue", message: line, requestId: randomUUID() };
-        input.decisionId = undefined;
-        const result = await requestData<{ task: ManagementTask }>(session, command);
-        task = result.task;
-        if (!id) { id = task.id; rememberId(id); view = new TaskView(session); }
-      } catch (error) {
-        if (!(error instanceof AgentCliError)) throw error;
-        session.io.stderr.write(`[ProfilePilot] ${error.message} (${error.code})\n`);
-      }
-      promptKey = "";
-    }
-  } finally { input.close(); }
+    ...(parsed.authorization ? { authorization: parsed.authorization } : {}),
+    ...(parsed.mode ? { mode: parsed.mode } : {}), ...(parsed.model ? { model: parsed.model } : {}),
+    ...(parsed.items?.length ? { items: parsed.items } : {}), ...(parsed.materialIds?.length ? { materialIds: parsed.materialIds } : {}),
+    ...(parsed.attachmentIds?.length ? { attachmentIds: parsed.attachmentIds } : {}),
+    ...(parsed.skill ? { skill: parsed.skill } : {}), ...(parsed.grant ? { grant: parsed.grant } : {}),
+    ...(parsed.limits ? { limits: parsed.limits } : {}) } };
 }
 
 export async function runAgentCli(parsed: ParsedAgentCliCommand, io: AgentCliIo, request: AgentCliTransport, runtime: AgentCliRuntime = {}): Promise<number> {
@@ -458,20 +394,44 @@ export async function runAgentCli(parsed: ParsedAgentCliCommand, io: AgentCliIo,
       if (typeof (stdin as NodeJS.ReadStream).setRawMode === "function" && io.stdout.isTTY) {
         return await runInteractiveChat({ parsed, prompt, io: terminalIo, stdin, request, signal: controller.signal, homeDir: runtime.homeDir, cwd: runtime.cwd, pollMs: runtime.pollIntervalMs });
       }
-      const code = await chat(parsed, prompt, session, stdin, interrupt, id => { activeId = id; });
+      const code = await runLineChat({ id: parsed.id, profile: parsed.profile, prompt }, {
+        signal: session.signal, io: session.io, pollMs: session.pollMs,
+        requestData: command => requestData(session, command),
+        createCommand: (profile, text) => createCommand({ ...parsed, profile }, text),
+        createTaskView: () => new TaskView(session),
+        stopped, taskExit,
+        createError: (message, code, exitCode) => new AgentCliError(message, code, exitCode),
+        isCliError: (error): error is AgentCliError => error instanceof AgentCliError
+      }, stdin, interrupt, id => { activeId = id; });
       if (activeId) io.stdout.write(`已退出连接。重新连接：ppilot --resume ${activeId}\n`);
       return code;
     }
     if (parsed.verb === "watch") return await watchTask(parsed.id!, session, parsed.command?.action === "task.get" ? parsed.command.after : undefined);
-    const command = parsed.verb === "run" ? createCommand(parsed, prompt!) : parsed.command!;
+    const isExtended = EXTENDED_AGENT_VERBS.has(parsed.verb as ExtendedAgentVerb);
+    let command: ProfilePilotTaskCommand;
+    if (parsed.verb === "run") command = createCommand(parsed, prompt!);
+    else if (isExtended && parsed.deferred) {
+      try { command = await prepareExtendedAgentCommand(parsed as ParsedExtendedAgentCommand, { stdin, signal: controller.signal, cwd: runtime.cwd, env: runtime.env }); }
+      catch (error) {
+        if ((error as Error).name === "AbortError") throw error;
+        throw new AgentCliError((error as Error).message, "INVALID_INPUT", 2);
+      }
+    } else command = parsed.command!;
     if ((command.action === "task.control" && command.message || command.action === "task.reply") && !("requestId" in command && command.requestId)) Object.assign(command, { requestId: randomUUID() });
-    const data = await requestData<Record<string, unknown>>(session, command);
+    const rawData = await requestData<Record<string, unknown>>(session, command);
+    const data = isExtended ? await finalizeExtendedAgentResult(parsed as ParsedExtendedAgentCommand, rawData, runtime.cwd) : rawData;
     const task = data.task as ManagementTask | undefined;
     if (task) activeId = task.id;
     if (parsed.json) record(io, parsed.follow ? { type: "task", task } : { ok: true, data });
-    else if (command.action === "task.list") {
+    else if (isExtended && !(["fork", "retry-items"].includes(parsed.verb) && task && !data.dryRun)) {
+      if (["rename", "pin", "unpin", "archive", "unarchive", "mode", "model", "limits"].includes(parsed.verb) && task) {
+        io.stdout.write(formatTask(task));
+      } else {
+        io.stdout.write(formatExtendedAgentOutput(parsed.verb as ExtendedAgentVerb, data));
+      }
+    } else if (command.action === "task.list") {
       const tasks = data.tasks as ManagementTask[];
-      io.stdout.write(tasks.length ? `${tasks.map(item => `${item.id} · ${item.status} · ${item.profileName} · ${item.title}`).join("\n")}\n` : "没有任务。\n");
+      io.stdout.write(tasks.length ? `${tasks.map(item => `${item.id} · ${item.status}${item.pinnedAt ? " [置顶]" : ""}${item.archivedAt ? " [归档]" : ""} · ${item.profileName} · ${item.title}`).join("\n")}\n` : "没有任务。\n");
       io.stdout.write(`共 ${data.total} 个任务。\n`);
     } else if (task) {
       io.stdout.write(formatTask(task));

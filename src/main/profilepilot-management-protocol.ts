@@ -32,7 +32,7 @@ export function profilePilotManagementCommandTimeoutMs(
   }
   if (command?.action === "desktop") return Math.max(defaultTimeoutMs, 60_000);
   if (command?.action === "gpui" || command?.action === "local-app") return Math.max(defaultTimeoutMs, 90_000);
-  if (command?.action === "task.compact" || command?.action === "task.connection.test") return Math.max(defaultTimeoutMs, 120_000);
+  if (command?.action === "task.compact" || command?.action === "task.connection.test" || command?.action === "task.jev.test") return Math.max(defaultTimeoutMs, 120_000);
   if (command?.action === "profile.clone" || command?.action === "profile.import" || command?.action === "profile.sync") {
     return Math.max(defaultTimeoutMs, 180_000);
   }
@@ -61,8 +61,10 @@ export type ProfilePilotTaskCommand =
   | { action: "task.review.export_workflow"; id: string; findingId: string; redacted?: boolean; dryRun?: boolean }
   | { action: "task.review.export"; id?: string; latest?: boolean; scope?: "report" | "snapshot"; format?: "json" | "markdown"; includeEvidence?: boolean; dryRun?: boolean }
   | { action: "task.create"; profile: string; input: Omit<CreateTaskInput, "profileId"> }
-  | { action: "task.list"; limit?: number; offset?: number }
+  | { action: "task.list"; limit?: number; offset?: number; status?: BrowserTask["status"]; profile?: string; pinned?: boolean; archived?: boolean }
   | { action: "task.get"; id: string; after?: number; limit?: number; revision?: number }
+  | { action: "task.detail"; id: string; after?: number; limit?: number; revision?: number }
+  | { action: "task.search"; query: string; limit?: number }
   | ({ action: "task.control"; id: string; control: "pause" | "resume" | "takeover" | "cancel" | "steer" | "queue"; message?: string } & TaskMessageOptions)
   | ({ action: "task.reply"; id: string; decisionId: string; answer: string; approved?: boolean; scope?: "once" | "session" } & TaskMessageOptions)
   | { action: "task.queue"; id: string; removeId?: string }
@@ -71,15 +73,33 @@ export type ProfilePilotTaskCommand =
   | { action: "task.settings.update"; input: Partial<TaskSettings> & { apiKey?: string } }
   | { action: "task.models" }
   | { action: "task.connection.test" }
+  | { action: "task.jev.get" }
+  | { action: "task.jev.update"; input: { enabled: boolean; provider?: import("../shared/tasks").JevProvider; mode?: "driver" | "advisory"; apiKey?: string } }
+  | { action: "task.jev.test" }
+  | { action: "task.attachments.list"; id?: string }
   | { action: "task.attachments.import"; paths: string[]; id?: string }
-  | { action: "task.metadata"; id: string; title: string }
+  | { action: "task.attachments.delete"; id: string; dryRun?: boolean }
+  | { action: "task.artifact.preview"; id: string; taskId?: string }
+  | { action: "task.metadata"; id: string; title?: string; pinned?: boolean; archived?: boolean }
+  | { action: "task.archive"; id: string; archived?: boolean }
+  | { action: "task.pin"; id: string; pinned?: boolean }
+  | { action: "task.delete"; id: string; dryRun?: boolean }
   | { action: "task.fork"; id: string; title?: string; eventId?: string }
-  | { action: "task.rewind"; id: string; eventId: string }
+  | { action: "task.rewind"; id: string; eventId: string; dryRun?: boolean }
   | { action: "task.compact"; id: string; instructions?: string }
+  | { action: "task.retry_items"; id: string; itemIds?: string[]; allUnfinished?: boolean; dryRun?: boolean }
   | { action: "task.mode"; id: string; mode: TaskPermissionMode; model?: string }
   | { action: "task.model"; id: string; model: string }
-  | { action: "task.permissions"; id: string; revokeId?: string }
+  | { action: "task.permissions"; id: string; revokeId?: string; dryRun?: boolean }
   | { action: "task.status"; id: string }
+  | { action: "task.focus"; id: string }
+  | { action: "task.usage"; source?: import("../shared/task-token-usage").TokenSource; taskId?: string }
+  | { action: "task.export"; kind: "task" | "task-markdown" | "diagnostics"; id?: string }
+  | { action: "task.skills" }
+  | { action: "task.memory.get"; profile: string }
+  | { action: "task.memory.toggle"; profile: string; enabled: boolean }
+  | { action: "task.memory.write"; profile: string; name: string; content: string; revision?: string | null }
+  | { action: "task.memory.delete"; profile: string; name: string; revision?: string; dryRun?: boolean }
   | { action: "schedule.list"; enabled?: boolean; missed?: boolean }
   | { action: "schedule.get"; id: string }
   | { action: "schedule.save"; input?: Record<string, unknown>; id?: string; name?: string; profile?: string; task?: Partial<CreateTaskInput>; at?: string; timezone?: string; repeat?: import("../shared/tasks").ScheduleRepeat; catchUpPolicy?: import("../shared/tasks").ScheduleCatchUpPolicy; enabled?: boolean; dryRun?: boolean }
@@ -87,15 +107,21 @@ export type ProfilePilotTaskCommand =
   | { action: "schedule.run"; id: string; dryRun?: boolean }
   | { action: "schedule.delete"; id: string; dryRun?: boolean }
   | { action: "template.list" }
-  | { action: "material.list" };
+  | { action: "task.template.list" }
+  | { action: "template.save" | "task.template.save"; id?: string; name?: string; fromTaskId?: string; profile?: string; task?: Omit<CreateTaskInput, "profileId"> & { profileId?: string } }
+  | { action: "template.delete" | "task.template.delete"; id: string; dryRun?: boolean }
+  | { action: "material.list" }
+  | { action: "task.material.list" }
+  | { action: "material.save" | "task.material.save"; id?: string; name: string; scope?: string; content: string }
+  | { action: "material.delete" | "task.material.delete"; id: string; dryRun?: boolean };
 
 export type ManagementTask = Pick<BrowserTask,
-  "id" | "title" | "prompt" | "profileId" | "profileName" | "status" | "createdAt" | "updatedAt" |
+  "id" | "title" | "prompt" | "profileId" | "profileName" | "status" | "createdAt" | "updatedAt" | "pinnedAt" | "archivedAt" |
   "pending" | "result" | "plan" | "items" | "usage" | "limits" | "outputs" | "needsReconciliation" | "mode" | "model" | "messageQueue" | "historyRevision"
 > & { running: boolean; truncated?: string[]; checkpoints?: Array<{ eventId: string; at: string; prompt: string }> };
 
 export type ManagementTaskSummary = Pick<ManagementTask,
-  "id" | "title" | "profileId" | "profileName" | "status" | "createdAt" | "updatedAt" |
+  "id" | "title" | "profileId" | "profileName" | "status" | "createdAt" | "updatedAt" | "pinnedAt" | "archivedAt" | "mode" | "model" |
   "usage" | "limits" | "needsReconciliation" | "running"
 >;
 

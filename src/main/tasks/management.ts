@@ -14,6 +14,14 @@ import {
   parseScheduleReviewManagementCommand,
   type ScheduleReviewManagementCommand
 } from "./schedule-review-management";
+import {
+  HANDLED_EXTENDED_ACTIONS,
+  executeExtendedTaskManagementCommand,
+  extendedTaskManagementSchemas,
+  previewPermissionsRevoke,
+  previewTaskDelete,
+  previewTaskRewind
+} from "./management-actions";
 
 // Leave room for the protocol envelope, JSON escaping, and event pagination.
 const TASK_BYTES = 256 * 1024;
@@ -29,7 +37,7 @@ const taskInputBodySchema = createTaskSchema.omit({ profileId: true }).extend({
 }).strict();
 const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("task.create"), profile: z.string().trim().min(1).max(200).default(DEVICE_ONLY_PROFILE_ID), input: taskInputBodySchema }).strict(),
-  z.object({ action: z.literal("task.list"), limit: z.number().int().min(1).max(100).optional(), offset: cursor.optional() }).strict(),
+  z.object({ action: z.literal("task.list"), limit: z.number().int().min(1).max(100).optional(), offset: cursor.optional(), status: z.enum(["queued", "running", "waiting_user", "paused", "completed", "partial", "failed", "cancelled"]).optional(), profile: z.string().trim().min(1).max(200).optional(), pinned: z.boolean().optional(), archived: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("task.get"), id: uuid, after: cursor.optional(), revision: cursor.optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
   z.object({ action: z.literal("task.detail"), id: uuid, after: cursor.optional(), revision: cursor.optional(), limit: z.number().int().min(1).max(200).optional() }).strict(),
   z.object({ action: z.literal("task.search"), query: z.string().trim().min(1).max(1000), limit: z.number().int().min(1).max(100).optional() }).strict(),
@@ -45,18 +53,19 @@ const commandSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("task.metadata"), id: uuid, title: z.string().trim().min(1).max(120).optional(), pinned: z.boolean().optional(), archived: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("task.archive"), id: uuid, archived: z.boolean().default(true) }).strict(),
   z.object({ action: z.literal("task.pin"), id: uuid, pinned: z.boolean().default(true) }).strict(),
-  z.object({ action: z.literal("task.delete"), id: uuid }).strict(),
+  z.object({ action: z.literal("task.delete"), id: uuid, dryRun: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("task.fork"), id: uuid, title: z.string().trim().min(1).max(120).optional(), eventId: uuid.optional() }).strict(),
-  z.object({ action: z.literal("task.rewind"), id: uuid, eventId: uuid }).strict(),
+  z.object({ action: z.literal("task.rewind"), id: uuid, eventId: uuid, dryRun: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("task.compact"), id: uuid, instructions: z.string().max(5000).optional() }).strict(),
   z.object({ action: z.literal("task.mode"), id: uuid, mode: z.enum(["manual", "plan", "acceptEdits"]), model: z.string().trim().min(1).max(200).optional() }).strict(),
   z.object({ action: z.literal("task.model"), id: uuid, model: z.string().trim().min(1).max(200) }).strict(),
-  z.object({ action: z.literal("task.permissions"), id: uuid, revokeId: z.union([uuid, z.literal("all")]).optional() }).strict(),
+  z.object({ action: z.literal("task.permissions"), id: uuid, revokeId: z.union([uuid, z.literal("all")]).optional(), dryRun: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("task.status"), id: uuid }).strict(),
   z.object({ action: z.literal("template.list") }).strict(),
   z.object({ action: z.literal("task.template.list") }).strict(),
   z.object({ action: z.literal("material.list") }).strict(),
-  z.object({ action: z.literal("task.material.list") }).strict()
+  z.object({ action: z.literal("task.material.list") }).strict(),
+  ...extendedTaskManagementSchemas
 ]);
 
 export type ExtendedTaskManagementCommand = ProfilePilotTaskCommand | ScheduleReviewManagementCommand | z.infer<typeof commandSchema>;
@@ -87,6 +96,9 @@ export async function executeTaskManagementCommand(
       resolveProfileId,
       { toSummary: toManagementTaskSummary, toTask: toManagementTask }
     );
+  }
+  if (HANDLED_EXTENDED_ACTIONS.has(rawCommand.action)) {
+    return executeExtendedTaskManagementCommand(rawCommand as Record<string, unknown>, service, resolveProfileId, toManagementTask);
   }
   const command = rawCommand as z.infer<typeof commandSchema>;
   if (command.action === "template.list" || command.action === "task.template.list") {
@@ -137,7 +149,19 @@ export async function executeTaskManagementCommand(
   }
   if (command.action === "task.list") {
     const tasks: ManagementTaskSummary[] = [];
-    const all = service.store.data.tasks;
+    let resolvedProfileFilter: string | undefined;
+    if (command.profile !== undefined) {
+      resolvedProfileFilter = isDeviceOnlyProfile(command.profile)
+        ? DEVICE_ONLY_PROFILE_ID
+        : await resolveProfileId(command.profile).catch(() => command.profile!);
+    }
+    const all = service.store.data.tasks.filter(task => {
+      if (command.status !== undefined && task.status !== command.status) return false;
+      if (command.pinned !== undefined && Boolean(task.pinnedAt) !== command.pinned) return false;
+      if (command.archived !== undefined && Boolean(task.archivedAt) !== command.archived) return false;
+      if (resolvedProfileFilter !== undefined && task.profileId !== resolvedProfileFilter && task.profileName !== command.profile) return false;
+      return true;
+    });
     const offset = command.offset ?? 0;
     if (offset > all.length) throw new ProfileManagerError("任务分页位置超出范围。", "TASK_CURSOR_INVALID");
     for (const task of all.slice(offset, offset + (command.limit ?? 30))) {
@@ -150,6 +174,7 @@ export async function executeTaskManagementCommand(
     }
     return { tasks, total: all.length };
   }
+  if (!("id" in command) || typeof command.id !== "string") throw new ProfileManagerError("任务命令参数无效。", "TASK_COMMAND_INVALID");
   const task = service.store.data.tasks.find(task => task.id === command.id);
   if (!task) throw new ProfileManagerError("任务不存在。", "TASK_NOT_FOUND");
   if (command.action === "task.get" || command.action === "task.detail") {
@@ -175,6 +200,7 @@ export async function executeTaskManagementCommand(
   if (command.action === "task.status") return { task: toManagementTask(task, service.runs.has(task.id)), processes: service.terminal.list(task.id),
     subagents: task.agentActivities || [], relatedTasks: service.store.data.tasks.filter(other => other.sourceTaskId === task.id).map(other => toManagementTaskSummary(other, service.runs.has(other.id))), context: contextDescription(task) };
   if (command.action === "task.delete") {
+    if ("dryRun" in command && command.dryRun) return previewTaskDelete(task, service);
     service.deleteTask(task.id);
     return { deleted: true, id: task.id };
   }
@@ -188,11 +214,18 @@ export async function executeTaskManagementCommand(
   }
   if (command.action === "task.metadata") await service.updateTaskMetadata(task.id, { title: command.title, ...("pinned" in command && command.pinned !== undefined ? { pinned: command.pinned } : {}), ...("archived" in command && command.archived !== undefined ? { archived: command.archived } : {}) });
   else if (command.action === "task.fork") return { task: toManagementTask(service.forkConversation(task.id, command.title, command.eventId), false) };
-  else if (command.action === "task.rewind") { const draft = service.rewindConversation(task.id, command.eventId); return { task: toManagementTask(task, false), draft }; }
+  else if (command.action === "task.rewind") {
+    if ("dryRun" in command && command.dryRun) return previewTaskRewind(task, command.eventId);
+    const draft = service.rewindConversation(task.id, command.eventId);
+    return { task: toManagementTask(task, false), draft };
+  }
   else if (command.action === "task.compact") { const result = await service.compactConversation(task.id, command.instructions); return { task: toManagementTask(task, false), ...result }; }
   else if (command.action === "task.mode") service.setMode(task.id, command.mode, command.model);
   else if (command.action === "task.model") service.setModel(task.id, command.model);
-  else if (command.action === "task.permissions") return { rules: service.permissions(task.id, command.revokeId) };
+  else if (command.action === "task.permissions") {
+    if ("dryRun" in command && command.dryRun) return previewPermissionsRevoke(task, command.revokeId);
+    return { rules: service.permissions(task.id, command.revokeId) };
+  }
   else if (command.action === "task.queue") return { queue: service.queue(task.id, command.removeId) };
   else if (command.action === "task.limits") service.setLimits(task.id, command.limits);
   else if (command.action === "task.control") {
@@ -221,6 +254,10 @@ function toManagementTaskSummary(task: BrowserTask, running: boolean): Managemen
   return {
     id: task.id, title: task.title.slice(0, 256), profileId: task.profileId, profileName: task.profileName.slice(0, 256),
     status: task.status, createdAt: task.createdAt, updatedAt: task.updatedAt, running,
+    ...(task.pinnedAt ? { pinnedAt: task.pinnedAt } : {}),
+    ...(task.archivedAt ? { archivedAt: task.archivedAt } : {}),
+    ...(task.mode ? { mode: task.mode } : {}),
+    ...(task.model ? { model: task.model } : {}),
     usage: structuredClone(task.usage), limits: { ...task.limits }, needsReconciliation: task.needsReconciliation
   };
 }

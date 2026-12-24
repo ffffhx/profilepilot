@@ -155,15 +155,20 @@ test('pure admission does not mutate providers and cannot reserve against a late
   const s = gateway(base(), binding()), before = structuredClone(s); evaluate(s, 'available'); assert.deepEqual(s, before);
   s.gateway.value.profiles[0] = owned({ controlGeneration: 2 }); evaluate(s, 'occupied');
 });
+// These tests settle within a few milliseconds and never mean to time out. The
+// limit is a real timer, so a short one fails them whenever the runner stalls.
+const BOUND_MS = 30000;
 function providersFor(s, extra = {}) { return Object.fromEntries(Object.keys(s).map(name => [name, extra[name] || (() => s[name])])); }
 test('async wrapper reads injected providers once, performs no retries, and preserves known mapping on failure', async () => {
   const s = gateway(base(), owned()); let calls = 0, fail = false;
-  const check = createDesktopAdmission(providersFor(s, { gateway: () => { calls++; if (fail) throw new Error('private path/token'); return s.gateway; } }), { now: () => 1000, timeoutMs: 100 });
+  const check = createDesktopAdmission(providersFor(s, { gateway: () => { calls++; if (fail) throw new Error('private path/token'); return s.gateway; } }), { now: () => 1000, timeoutMs: BOUND_MS });
   assert.equal((await check(target)).status, 'occupied'); fail = true;
   const result = await check(target); assert.equal(result.status, 'unknown'); assert.equal(result.matches[0].profileId, 'isolated:a');
   assert.equal(calls, 2); assert.equal(JSON.stringify(result).includes('private path/token'), false);
 });
-test('provider timeout is bounded, keeps old associations, and ignores late success for caching', async () => {
+test('provider timeout is bounded, keeps old associations, and ignores late success for caching', async t => {
+  // The limit is expired by hand, so a slow runner cannot time out the reads that are meant to succeed.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const s = gateway(base(), owned()); let read = 0, late;
   const check = createDesktopAdmission(providersFor(s, { gateway: () => {
     read++;
@@ -172,13 +177,16 @@ test('provider timeout is bounded, keeps old associations, and ignores late succ
     return unavailable();
   } }), { now: () => 1000, timeoutMs: 20 });
   await check(target);
-  const result = await check(target); assert.equal(result.status, 'unknown'); assert.ok(result.gaps.includes('gateway:provider_timeout'));
+  const pending = check(target);
+  while (read < 2) await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(20);
+  const result = await pending; assert.equal(result.status, 'unknown'); assert.ok(result.gaps.includes('gateway:provider_timeout'));
   late(ready({ profiles: [], ports: [] })); await new Promise(resolve => setImmediate(resolve));
   const after = await check(target); assert.equal(after.matches[0].profileId, 'isolated:a'); assert.equal(read, 3);
 });
 test('wrapper keeps source unavailability and does not refresh a stale provider timestamp', async () => {
   const s = base(); s.catalog.capturedAt = -10000;
-  const check = createDesktopAdmission(providersFor(s), { now: () => 1000, timeoutMs: 100 });
+  const check = createDesktopAdmission(providersFor(s), { now: () => 1000, timeoutMs: BOUND_MS });
   assert.ok((await check(target)).gaps.includes('catalog:stale_snapshot'));
 });
 test('discovery-first samples a new owner after slow PID discovery instead of retaining an earlier idle result', async () => {
@@ -190,7 +198,7 @@ test('discovery-first samples a new owner after slow PID discovery instead of re
       apps: () => stamp([]),
       gateway: () => { gatewayReads++; return stamp({ profiles: [becameOwned ? owned() : binding()], ports: [9224] }); },
       native: () => { nativeReads++; return stamp([]); }
-    }, { now: () => now, maxAgeMs: 10000, controlMaxAgeMs: 2500, discoveryFirst, timeoutMs: 100 });
+    }, { now: () => now, maxAgeMs: 10000, controlMaxAgeMs: 2500, discoveryFirst, timeoutMs: BOUND_MS });
     const pending = check(target); await new Promise(resolve => setImmediate(resolve));
     assert.equal(gatewayReads, discoveryFirst ? 0 : 1); assert.equal(nativeReads, discoveryFirst ? 0 : 1);
     now = 3000; becameOwned = true; releaseCatalog();
@@ -206,7 +214,7 @@ test('ownership freshness rejects an early control response while a second contr
     catalog: () => stamp(catalog(now)), apps: () => stamp([]),
     gateway: () => stamp({ profiles: [binding()], ports: [9224] }),
     native: () => new Promise(resolve => { releaseNative = () => resolve(stamp([])); })
-  }, { now: () => now, maxAgeMs: 10000, controlMaxAgeMs: 2500, discoveryFirst: true, timeoutMs: 100 });
+  }, { now: () => now, maxAgeMs: 10000, controlMaxAgeMs: 2500, discoveryFirst: true, timeoutMs: BOUND_MS });
   const pending = check(target); await new Promise(resolve => setImmediate(resolve));
   now = 3501; releaseNative();
   const result = await pending;
@@ -226,7 +234,7 @@ test('discovery-first preserves original mapping timestamps instead of refreshin
   const check = createDesktopAdmission({
     catalog: () => { const capturedAt = now; return new Promise(resolve => { releaseCatalog = () => resolve({ state: 'ready', capturedAt, value: catalog(capturedAt) }); }); },
     apps: () => stamp([]), gateway: () => stamp({ profiles: [], ports: [] }), native: () => stamp([])
-  }, { now: () => now, maxAgeMs: 3000, controlMaxAgeMs: 2500, discoveryFirst: true, timeoutMs: 100 });
+  }, { now: () => now, maxAgeMs: 3000, controlMaxAgeMs: 2500, discoveryFirst: true, timeoutMs: BOUND_MS });
   const pending = check(target); await new Promise(resolve => setImmediate(resolve)); now = 4001; releaseCatalog();
   const result = await pending;
   assert.equal(result.status, 'unknown'); assert.ok(result.gaps.includes('catalog:stale_snapshot'));

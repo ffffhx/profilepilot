@@ -19,6 +19,9 @@ export function electronRouting(app?: any, session?: string) {
     '未登记不代表 Electron 不可控制。先核查 list --all，确认目标后可通过 register 登记；不得改用其他入口绕过占用。',
     { availableOperations: ['list', 'inspect', 'register'], discoveryCommand: suggestedCommand(['electron', 'list', '--all']) });
   const id = app.id, port = app.port, agent = app.agent;
+  if (app.mode === 'service') return guidance('electron', 'unsupported', ['electron', 'logs', id],
+    '此目标为后台服务（service 模式），没有可供 Agent 操作的应用窗口；可使用 start/stop/restart/logs 管理进程。',
+    { availableOperations: ['inspect', 'start', 'stop', 'restart', 'logs', 'update', 'remove'] });
   const inspect = ['electron', 'inspect', id, ...(session ? ['--session', session] : [])];
   const operations = ['inspect', 'configure', 'connect'];
   if (agent?.sessionId && agent.sessionId !== session) return guidance('electron', 'wait-for-owner', inspect,

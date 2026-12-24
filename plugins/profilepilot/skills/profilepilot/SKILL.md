@@ -40,7 +40,7 @@ Load only the reference for the selected route:
 | Task | Reference |
 | --- | --- |
 | Work with existing Chrome tabs through the connected ProfilePilot extension | [Browser extension](references/browser-extension.md) |
-| Work with a managed browser or registered Electron app through its ProfilePilot logical port | [Gateway](references/agent-browser.md) |
+| Work with a managed browser or manage & control registered Electron apps/services (`register`, `update`, `start`/`stop`/`restart`, `remove`, `connect`, `logs`, `preview`, `show`, `--cdp`) via ProfilePilot | [Gateway](references/agent-browser.md) |
 | List, create, clone, import, sync (`account-sync`), or manage browser profiles | [Profiles](references/profiles.md) |
 | Control this computer's Windows or macOS desktop, native windows or system dialogs | [Local desktop](references/desktop.md) |
 | Debug an instrumented GPUI native application with ppilot gpui | [GPUI debugging](references/gpui.md) |

@@ -58,7 +58,7 @@ Confirm the target from actual Profile IDs, extension connections or Gateway bin
 | --- | --- |
 | List, inspect, create, clone, import, sync (`account-sync`), rename, start, stop or delete Profiles | [ProfilePilot CLI: Profile management](references/profiles.md) |
 | Control the actual default Profile or another connected Profile using the ProfilePilot extension | [ProfilePilot Browser CLI](references/browser-extension.md) |
-| Control a managed Profile with ppilot browser or a registered Electron app with ppilot electron | [Gateway connection and Electron apps](references/agent-browser.md) |
+| Control a managed Profile with ppilot browser or manage & control registered Electron apps/services (`register`, `update`, `start`/`stop`/`restart`, `remove`, `connect`, `logs`, `preview`, `show`, `--cdp`) with ppilot electron | [Gateway connection and Electron apps](references/agent-browser.md) |
 | Record, compile, validate, dry-run or deterministically replay cross-platform Flows (`ppilot flow`) | [ppilot flow: Cross-platform AI Flows v1.0](references/flow.md) |
 | User explicitly selects ChatGPT `@Chrome` | [ChatGPT Chrome integration](references/chatgpt-chrome.md) |
 

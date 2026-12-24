@@ -6,8 +6,9 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { LocalAppAgentState, LocalAppConfig, LocalAppInput, LocalAppView, LocalDebugTarget } from "../../shared/local-apps";
+import type { LocalAppAgentState, LocalAppConfig, LocalAppInput, LocalAppPreview, LocalAppView, LocalDebugTarget } from "../../shared/local-apps";
 import { LocalAppGateway } from "./gateway";
+import { LocalAppWindows } from "./preview";
 import { atomicJson, idleRuntime, parseEnvironment, workerRequest, type LocalAppWorkerRecord } from "./protocol";
 import { processRuntime, invalidateProcessRuntime } from "./service-runtime";
 import { resolveAppRuntime, type DebugState } from "./runtime";
@@ -65,6 +66,8 @@ export class LocalAppsService {
   private agentStates = new Map<string, LocalAppAgentState>();
   private agentSync?: Promise<void>;
   private views = new Map<string, { config: LocalAppConfig; view: LocalAppView; checkedAt: number }>();
+  private windows?: LocalAppWindows;
+  private previews = new Map<string, Promise<LocalAppPreview>>();
   private connector = new LocalAppConnector({
     config: id => this.get(id), inspect: config => this.inspect(config),
     renderer: async config => (await probeDebugPort(config.cdpPort, "renderer")).state,
@@ -83,6 +86,7 @@ export class LocalAppsService {
     preflight: config => this.validateLaunch(config), launch: id => this.launch(id)
   });
   constructor(readonly root: string, private reservedPorts: () => Promise<Set<number>> = async () => new Set(), private gateway?: LocalAppGateway) {
+    this.windows = gateway ? new LocalAppWindows(gateway) : undefined;
     fs.mkdirSync(root, { recursive: true });
     this.storePath = path.join(root, "apps.json");
     if (fs.existsSync(this.storePath)) {
@@ -421,6 +425,22 @@ export class LocalAppsService {
       if (!lines.length) return "";
       return lines.join("\n") + (hadTrailingNewline ? "\n" : "");
     } finally { fs.closeSync(descriptor); }
+  }
+  async preview(id: string): Promise<LocalAppPreview> {
+    const config = this.get(id);
+    if (!this.windows) return { screenshot: null, title: "", capturedAt: new Date().toISOString(), error: "应用尚未连接。" };
+    let pending = this.previews.get(id);
+    if (!pending) {
+      pending = this.windows.preview(config).finally(() => this.previews.delete(id));
+      this.previews.set(id, pending);
+    }
+    return pending;
+  }
+  async showWindow(id: string): Promise<void> {
+    const config = this.get(id);
+    if (process.env.CPM_E2E_MODE === "background") return;
+    if (!this.windows) throw new Error("应用尚未连接，请先连接应用。");
+    return this.windows.show(config);
   }
   async debuggerUrl(id: string, kind: "renderer" | "main", targetId: string): Promise<string> {
     const config = this.get(id);

@@ -197,7 +197,9 @@ export async function executeProfilePilotManagementCommand(
     const service = options.getLocalAppsService?.();
     if (!service) throw new ProfileManagerError("本地应用服务尚未就绪，请更新并重新打开 ProfilePilot。", "LOCAL_APP_SERVICE_UNAVAILABLE");
     const result = await executeLocalAppManagementCommand(command, service);
-    if (command.method === "connect" || command.method === "configure") options.onMutation?.();
+    const mutating = ["register", "configure", "update", "remove", "start", "stop", "restart", "connect"].includes(command.method)
+      && !("dryRun" in command && command.dryRun === true);
+    if (mutating) options.onMutation?.();
     return result;
   }
   if (command.action === "desktop") {
@@ -301,6 +303,14 @@ async function handleRequestLine(
 }
 
 function managementCommandMetadata(command: ProfilePilotManagementCommand): Record<string, unknown> {
+  if (command.action === "local-app") {
+    return {
+      action: command.action,
+      method: command.method,
+      ...("selector" in command ? { app_selector: command.selector } : {}),
+      ...("dryRun" in command && command.dryRun === true ? { dry_run: true } : {})
+    };
+  }
   if (command.action === "phone" || command.action === "skydive") return { action: command.action, method: command.method };
   if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.")) return { action: command.action };
   if (command.action === "ping" || command.action === "profile.list") return { action: command.action };

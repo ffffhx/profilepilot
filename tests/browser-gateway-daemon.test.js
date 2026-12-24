@@ -897,7 +897,9 @@ process.exit(fs.existsSync(process.env.READY_PATH) ? 0 : 8);
 `);
   chmodSync(fakeAgentBrowser, 0o755);
   const port = await freePort();
-  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 3_000 });
+  // Default reconnect grace: the three connect attempts share one deadline, and the
+  // wrapper's own backoff plus four process starts already take about 2.5s.
+  const daemon = testGatewayDaemon(home);
   await daemon.start();
   try {
     await requestBrowserGateway({
@@ -1682,7 +1684,8 @@ process.exit(1);
 `);
   chmodSync(fakeAgentBrowser, 0o755);
   const port = await freePort();
-  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 3_000 });
+  // Default reconnect grace: the fake connect command alone may wait two seconds.
+  const daemon = testGatewayDaemon(home);
   await daemon.start();
   try {
     await requestBrowserGateway({

@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { hiddenPagePointerOptions, mergeStorageState, verifyHiddenPageInput } = require("../dist/main/browser-engine/engine");
+const { hiddenPagePointerOptions, mergeStorageState, verifyHiddenPageInput, setCheckedSequentially, SEQUENTIAL_POINTER } = require("../dist/main/browser-engine/engine");
 
 const page = (hidden) => ({ evaluate: async () => hidden });
 const locator = (visible, enabled) => ({ isVisible: async () => visible, isEnabled: async () => enabled });
@@ -111,4 +111,63 @@ test("a forced action on a hidden page keeps its own result when input arrived o
   const unarmed = probeLocator({ arm: new Error("detached"), seen: movesOnly });
   assert.equal(await verifyHiddenPageInput(unarmed, async () => "ran"), "ran");
   assert.equal(unarmed.calls, 1);
+});
+
+// The Gateway once forwarded a pipelined click as release, move, press: the page saw mouseup
+// before mousedown, the element got no click, and the command still reported success.
+const releasedFirst = { press: 2, move: 1, hit: 2, releaseFirst: true };
+const onTarget = { press: 2, move: 1, hit: 2, releaseFirst: false };
+const onAnotherElement = { press: 2, move: 1, hit: 0, releaseFirst: false };
+
+test("a forced click whose release reached the page before its press is reported as failed", async () => {
+  const outOfOrder = { code: "BROWSER_PAGE_INPUT_UNAVAILABLE", message: /release before the press/ };
+  await assert.rejects(() => verifyHiddenPageInput(probeLocator({ seen: releasedFirst }), async () => "clicked"), outOfOrder);
+  await assert.rejects(() => verifyHiddenPageInput(probeLocator({ seen: releasedFirst }), async () => "clicked", { judgeTarget: true }), outOfOrder);
+  // check/uncheck report their own unchanged state; the order explains it.
+  await assert.rejects(
+    () => verifyHiddenPageInput(probeLocator({ seen: releasedFirst }), async () => { throw new Error("Clicking the checkbox did not change its state"); }, { judgeSuccess: false }),
+    outOfOrder
+  );
+  // check/uncheck that did change the state judge themselves.
+  assert.equal(await verifyHiddenPageInput(probeLocator({ seen: releasedFirst }), async () => "checked", { judgeSuccess: false }), "checked");
+  // hover has no press to order.
+  assert.equal(await verifyHiddenPageInput(probeLocator({ seen: { press: 0, move: 2, hit: 0, releaseFirst: true } }), async () => "hovered", { expect: "move" }), "hovered");
+  assert.equal(await verifyHiddenPageInput(probeLocator({ seen: onTarget }), async () => "clicked", { judgeTarget: true }), "clicked");
+});
+
+test("a forced click taken by an element on top of the target is reported as failed", async () => {
+  const intercepted = { code: "BROWSER_CLICK_INTERCEPTED" };
+  await assert.rejects(() => verifyHiddenPageInput(probeLocator({ seen: onAnotherElement }), async () => "clicked", { judgeTarget: true }), intercepted);
+  // Only click and dblclick ask for it: a styled checkbox is often toggled through what covers it.
+  assert.equal(await verifyHiddenPageInput(probeLocator({ seen: onAnotherElement }), async () => "checked", { judgeSuccess: false }), "checked");
+  assert.equal(await verifyHiddenPageInput(probeLocator({ seen: onAnotherElement }), async () => "clicked"), "clicked");
+  // The action's own failure is kept.
+  await assert.rejects(() => verifyHiddenPageInput(probeLocator({ seen: onAnotherElement }), async () => { throw new Error("own failure"); }, { judgeTarget: true }), /own failure/);
+});
+
+function checkbox(states) {
+  const clicks = [];
+  let reads = 0;
+  return { clicks, isChecked: async () => states[Math.min(reads++, states.length - 1)], click: async (options) => { clicks.push(options); } };
+}
+
+test("check and uncheck click with one event at a time and verify the resulting state", async () => {
+  // With a delay Playwright waits for each event's reply instead of sending move, press and release at once.
+  assert.ok(SEQUENTIAL_POINTER.delay > 0);
+  const unchecked = checkbox([false, true]);
+  await setCheckedSequentially(unchecked, true, { force: true });
+  assert.deepEqual(unchecked.clicks, [{ force: true, ...SEQUENTIAL_POINTER }]);
+  const checked = checkbox([true, false]);
+  await setCheckedSequentially(checked, false);
+  assert.deepEqual(checked.clicks, [{ ...SEQUENTIAL_POINTER }]);
+  // Already in the requested state: no input at all.
+  for (const [state, want] of [[true, true], [false, false]]) {
+    const same = checkbox([state]);
+    await setCheckedSequentially(same, want);
+    assert.deepEqual(same.clicks, []);
+  }
+  // The click did not change it: fail, never report success.
+  const stuck = checkbox([false, false]);
+  await assert.rejects(() => setCheckedSequentially(stuck, true), /did not change its state/);
+  assert.equal(stuck.clicks.length, 1);
 });

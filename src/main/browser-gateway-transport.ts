@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import type { Readable, Writable } from "node:stream";
+import { sanitizeGatewayChromeLaunchArgs } from "./chrome-launch";
 import { spawnPortableCommand } from "./portable-command";
 
 export interface GatewayCdpBackend {
@@ -15,6 +16,7 @@ export interface ChromePipeLaunchOptions {
   args: string[];
   env?: NodeJS.ProcessEnv;
   cwd?: string;
+  preserveAutomationControlled?: boolean;
 }
 
 // Chrome --remote-debugging-pipe 使用 fd3/fd4 传输以 NUL 分隔的 JSON CDP 消息。
@@ -42,7 +44,10 @@ export class ChromePipeTransport implements GatewayCdpBackend {
   }
 
   static async launch(options: ChromePipeLaunchOptions): Promise<ChromePipeTransport> {
-    const args = options.args.filter((arg) => !arg.startsWith("--remote-debugging-port"));
+    const args = sanitizeGatewayChromeLaunchArgs(options.args, {
+      suppressAutomationControlled: options.preserveAutomationControlled !== true,
+      env: options.env ?? process.env
+    });
     if (!args.includes("--remote-debugging-pipe")) {
       args.push("--remote-debugging-pipe");
     }

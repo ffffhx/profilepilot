@@ -29,13 +29,13 @@ ppilot browser profile stop "isolated:ID" --json
 - **`import`**: Imports one native system browser Profile (`source: "native"`, e.g. `native:Default`) or `--all` discovered native Profiles into new managed Profile(s) via the same safe desktop pipeline. Passing a non-native source returns `PROFILE_IMPORT_NATIVE_REQUIRED` (use `clone` for managed profiles or `sync` to update an existing managed profile).
 - **`sync`** (alias **`account-sync`**): Runs the desktop Account Sync flow from a source Profile (`native:*` or `isolated:*`) into an existing **manageable** target Profile (`manageable: true`, `isolated:*`). Defaults to incremental diff-based sync (`onlyChanged: true`); pass `--all` for full overwrite, `--include-extensions` to also migrate extensions, `--only-extensions` to migrate only extensions, `--launch` to launch/relaunch target after sync, and `--dry-run` to run a non-destructive diff preview (`inspectAccountSyncDiff` / `inspectExtensionMigrationDiff`).
 
-### Local data sync vs live web authentication
+### Local data sync vs live web authentication (DBSC / ABE transparency)
 
-Every `clone`, `import`, and `sync` response includes `data.sync_status`:
+Every `clone`, `import`, and `sync` response includes `data.sync_status`, `data.dbscWarning`, `data.abeLimited`, and `data.oauthRoutingHint`:
 
 - `sync_status.local_data_synced` / `sync_status.local_data_state` report whether local Profile/account files (or protocol cookies) were copied or already up to date (always `false` on `--dry-run` or `--only-extensions`).
 - `sync_status.live_web_auth_verified` is **always `false`** (`verification_required: true`). Copying or syncing local browser data does not prove active third-party website authentication; open and verify login on target site(s) before claiming the user is authenticated.
-- On Windows, native Chrome sources use `clone_mode: "windows-native-template"` (bookmarks + optional extensions + protocol cookies when connected) because Chrome App-Bound encrypted cookies cannot be decrypted across `user-data-dir` boundaries.
+- `dbscWarning` & `abeLimited`: Hardware-bound DBSC (Device Bound Session Credentials, e.g., Google / Secure Enclave / TPM) sessions cannot be ported across clones or machines on any OS. On Windows (`abeLimited: true`), native Chrome sources use `clone_mode: "windows-native-template"` (bookmarks + optional extensions + protocol cookies when connected) because Chrome App-Bound Encryption (ABE) binds cookie encryption keys to Chrome's elevation service and `user-data-dir`. ProfilePilot never attempts to bypass Chrome ABE/DBSC; for Google or high-risk OAuth flows, follow `oauthRoutingHint` and attach directly to live `native:Default` via the ProfilePilot extension (`ppilot browser --profile native:Default ...`).
 
 ## Defaults, selection, and mutability
 
@@ -51,9 +51,9 @@ List before selecting and use exact IDs when names repeat. Mutate or sync into o
 - If the Profile is already running, `profile start "isolated:ID"` (without `--cdp`) keeps it running in its existing mode without restarting (`changed: false`, `launch_mode_reason: "already_running_preserved"`, `effective_launch_mode: "cdp" | "standard"`).
 - Pass `--cdp` (optionally with a port `1024-65535`, e.g. `--cdp 9223`) to launch a managed Profile through ProfilePilot Gateway and read the assigned logical port from `data.profile.cdp_port` for subsequent `ppilot browser --session TASK --cdp PORT ...` calls. If the Profile is already running without CDP, `--cdp` returns `PROFILE_CDP_RESTART_REQUIRED` instead of forcefully restarting it; if it is already running on a different CDP port, it returns `PROFILE_CDP_PORT_MISMATCH`.
 
-## Browser settings, deletion, and common errors
+## Browser settings, clean Gateway flags, deletion, and common errors
 
-`configure --hide-automation on|off` saves a per-Profile Chromium `AutomationControlled` override for the next launch. It affects `navigator.webdriver`, not Gateway ownership or Agent access, and does not guarantee CAPTCHA clearance. Inspect `hide_automation` with `profile get`; restart a running Profile only within the user's authorized task and after checking occupancy and unsaved work.
+Gateway pipe launches apply subtractive launch-flag hygiene (`sanitizeGatewayChromeLaunchArgs`): detectable anti-feature switches (`--disable-popup-blocking`, `--disable-ipc-flooding-protection`, `--disable-features=ThirdPartyStoragePartitioning`, `--enable-automation`) are stripped, and `--disable-blink-features=AutomationControlled` is applied by default on `--remote-debugging-pipe` launches so normal browsing does not needlessly trip `AutomationControlled` (set `PROFILEPILOT_GATEWAY_KEEP_AUTOMATION_CONTROLLED=1` only when testing raw Chromium behavior). `configure --hide-automation on|off` still persists per-Profile Chromium `AutomationControlled` preferences for standard/non-CDP launches. It affects `navigator.webdriver`, not Gateway ownership or Agent access, and does not guarantee CAPTCHA clearance. Inspect `hide_automation` with `profile get`; restart a running Profile only within the user's authorized task and after checking occupancy and unsaved work.
 
 ## Advanced Proxy, Bifrost, Policy, Ordering, Readiness, Takeover & Clone Fleet (`P08-26`)
 

@@ -1,10 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
 import { CdpBrowserClient } from '../cdp-client';
-import { nativeChromeUserDataDir } from '../chrome-launch';
-import { parseNativeDebugEndpoint } from '../tasks/native-installer';
 import type { NativeBrowserTransport } from '../tasks/native-bridge';
+import { inspectNativeDevToolsActivePort, type DevToolsActivePortInspection } from './devtools-port-diagnostics';
 import { NativeControlError } from './errors';
 
 type Client = Pick<CdpBrowserClient, 'send' | 'close' | 'onDisconnect'>;
@@ -29,6 +26,7 @@ export class NativeExtensionUi {
   private connections = new Map<string, Connection>();
   constructor(private readonly bridge: NativeBrowserTransport, private readonly options: {
     endpoint?: () => Promise<string>;
+    inspectDevToolsPort?: () => Promise<DevToolsActivePortInspection>;
     connect?: typeof CdpBrowserClient.connect;
   } = {}) {}
   has(sessionId: string): boolean { return this.connections.has(sessionId); }
@@ -73,8 +71,18 @@ export class NativeExtensionUi {
     if (this.has(sessionId)) failure('NATIVE_EXTENSION_UI_ACTIVE', '已有扩展界面连接，请先查询 status 或 disconnect。');
     if (!this.bridge.states().find(s => s.profileId === profileId)?.capabilities?.includes('extensionUi')) failure('NATIVE_EXTENSION_UPDATE_REQUIRED', '扩展界面功能需要 ProfilePilot 扩展 0.2.13 或更新版本。');
     const endpoint = await (this.options.endpoint || (async () => {
-      try { return parseNativeDebugEndpoint(await readFile(path.join(nativeChromeUserDataDir(), 'DevToolsActivePort'), 'utf8')); }
-      catch { return failure('NATIVE_EXTENSION_UI_NOT_READY', '请在当前 Chrome 的 chrome://inspect/#remote-debugging 开启远程调试后重试。'); }
+      const inspected = await (this.options.inspectDevToolsPort || inspectNativeDevToolsActivePort)();
+      if (inspected.status === 'ready' && inspected.endpoint) return inspected.endpoint;
+      if (inspected.status === 'permission_denied') {
+        return failure(
+          'NATIVE_TCC_PERMISSION_DENIED',
+          `${inspected.message}${inspected.remediation ? ` ${inspected.remediation}` : ''}`
+        );
+      }
+      return failure(
+        'NATIVE_EXTENSION_UI_NOT_READY',
+        `${inspected.message}${inspected.remediation ? ` ${inspected.remediation}` : ''}`
+      );
     }))();
     const c: Connection = { profileId, sessionId, extensionId, token: randomBytes(32).toString('hex'), abort: new AbortController(), stage: 'authorizing', refs: new Map(), children: new Map() };
     this.connections.set(sessionId, c);

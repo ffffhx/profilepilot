@@ -40,6 +40,8 @@ export interface NativeSessionConnectionState {
   tabs?: number[];
   ownership: "agent" | "user";
   pausedByBrowser?: boolean;
+  tabClosedByUser?: boolean;
+  debuggerState?: "detached" | "attaching" | "attached" | "stuck" | "releasing";
   controlGeneration?: string;
   controlIssue?: { code: string; message: string };
   dialogPending?: NativeDialogPending;
@@ -53,6 +55,8 @@ export type NativeConnectionState = NativeBrowserState & {
   installationMode?: string;
   capabilities?: string[];
   dialogPending?: NativeDialogPending;
+  tabClosedByUser?: boolean;
+  debuggerState?: "detached" | "attaching" | "attached" | "stuck" | "releasing";
   sessions?: NativeSessionConnectionState[];
 };
 /** The pairing token was valid but could not be persisted (e.g. macOS Keychain or
@@ -87,6 +91,7 @@ export class NativeBrowserBridge {
   private connections = new Map<string, Connection>();
   private pairings = new Map<string, Pairing>();
   private tokens: Record<string, string> = {};
+  private primaryProfileBinding?: string;
   private listeners = new Set<(event: NativeEvent) => void>();
   private nextId = 0;
   private generation = 0;
@@ -119,6 +124,7 @@ export class NativeBrowserBridge {
   start(): Promise<void> {
     return this.starting ||= (async () => {
       this.tokens = this.secrets.read();
+      this.loadPrimaryProfileBinding();
       mkdirSync(this.root, { recursive: true, mode: 0o700 });
       const file = path.join(this.root, "extension-listener.json");
       let preferred = 0;
@@ -163,6 +169,47 @@ export class NativeBrowserBridge {
     return [...new Set([...Object.keys(this.tokens), ...this.connections.keys()])].map(profileId => ({
       profileId, connected: false, ownership: "user", ...this.connections.get(profileId)?.state
     }));
+  }
+  primaryProfileId(): string | undefined {
+    if (this.primaryProfileBinding && (this.tokens[this.primaryProfileBinding] || this.connections.has(this.primaryProfileBinding))) {
+      return this.primaryProfileBinding;
+    }
+    if (this.tokens["native:Default"] || this.connections.has("native:Default")) return "native:Default";
+    return Object.keys(this.tokens)[0];
+  }
+  private primaryBindingFile(): string {
+    return path.join(this.root, "primary-profile-binding.json");
+  }
+  private loadPrimaryProfileBinding(): void {
+    try {
+      const file = this.primaryBindingFile();
+      if (existsSync(file)) {
+        const parsed = JSON.parse(readFileSync(file, "utf8"));
+        if (typeof parsed?.profileId === "string" && /^native:[^/\\]{1,100}$/.test(parsed.profileId) && this.tokens[parsed.profileId]) {
+          this.primaryProfileBinding = parsed.profileId;
+          return;
+        }
+      }
+    } catch {
+      // Fall back to deterministic primary selection from stored tokens.
+    }
+    if (this.tokens["native:Default"]) this.primaryProfileBinding = "native:Default";
+    else this.primaryProfileBinding = Object.keys(this.tokens)[0];
+  }
+  private persistPrimaryProfileBinding(): void {
+    try {
+      const file = this.primaryBindingFile();
+      if (!this.primaryProfileBinding) {
+        rmSync(file, { force: true });
+        return;
+      }
+      mkdirSync(this.root, { recursive: true, mode: 0o700 });
+      const tmp = `${file}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, profileId: this.primaryProfileBinding }), { mode: 0o600 });
+      renameSync(tmp, file);
+    } catch {
+      // Best-effort metadata persistence; never break authentication.
+    }
   }
   authorize(profileId: string, profileName: string): Promise<{ url: string; expiresAt: string }> {
     const connected = this.connections.get(profileId)?.state;
@@ -229,6 +276,15 @@ export class NativeBrowserBridge {
         throw new PairingStorageError(cause);
       }
       this.tokens = tokens; this.pairings.delete(profileId);
+      // Guard primary profile binding: authorizing a secondary profile must never
+      // silently overwrite an existing (even currently disconnected) primary binding.
+      const existingPrimary = this.primaryProfileBinding && this.tokens[this.primaryProfileBinding]
+        ? this.primaryProfileBinding
+        : undefined;
+      if (!existingPrimary) {
+        this.primaryProfileBinding = profileId;
+        this.persistPrimaryProfileBinding();
+      }
     }
     const connection: Connection = { peer, state: { profileId, connected: true, taskTabs: false, ownership: "user" }, generation: ++this.generation, lastSeen: Date.now(), pending: new Map() };
     this.connections.set(profileId, connection);
@@ -290,6 +346,8 @@ export class NativeBrowserBridge {
               tabs: Array.isArray(item.tabs) ? item.tabs.filter(Number.isSafeInteger).slice(0, 128) : undefined,
               ownership: item.ownership,
               pausedByBrowser: item.pausedByBrowser === true,
+              ...(item.tabClosedByUser === true ? { tabClosedByUser: true } : {}),
+              ...(["detached", "attaching", "attached", "stuck", "releasing"].includes(item.debuggerState) ? { debuggerState: item.debuggerState } : {}),
               controlGeneration:
                 typeof item.controlGeneration === "string" && /^[a-z0-9-]{1,80}:[0-9]{1,16}$/i.test(item.controlGeneration)
                   ? item.controlGeneration
@@ -303,7 +361,7 @@ export class NativeBrowserBridge {
               url: typeof item.url === "string" ? item.url.slice(0, 2000) : undefined
             }))
         : undefined;
-      connection.state = { profileId, connected: true, extensionVersion: typeof state.extensionVersion === "string" ? state.extensionVersion.slice(0, 40) : undefined, installationType: typeof state.installationType === "string" ? state.installationType.slice(0, 40) : undefined, installationMode: typeof state.installationMode === "string" ? state.installationMode.slice(0, 40) : undefined, capabilities: Array.isArray(state.capabilities) ? state.capabilities.filter((s: unknown) => typeof s === "string").slice(0, 30) : undefined, taskTabs: false, pausedByBrowser: state.pausedByBrowser === true, tabId: Number.isSafeInteger(state.tabId) ? state.tabId : undefined, ownership: state.ownership, ownerSessionId: typeof state.sessionId === "string" ? state.sessionId : undefined,
+      connection.state = { profileId, connected: true, extensionVersion: typeof state.extensionVersion === "string" ? state.extensionVersion.slice(0, 40) : undefined, installationType: typeof state.installationType === "string" ? state.installationType.slice(0, 40) : undefined, installationMode: typeof state.installationMode === "string" ? state.installationMode.slice(0, 40) : undefined, capabilities: Array.isArray(state.capabilities) ? state.capabilities.filter((s: unknown) => typeof s === "string").slice(0, 30) : undefined, taskTabs: false, pausedByBrowser: state.pausedByBrowser === true, ...(state.tabClosedByUser === true ? { tabClosedByUser: true } : {}), ...(["detached", "attaching", "attached", "stuck", "releasing"].includes(state.debuggerState) ? { debuggerState: state.debuggerState } : {}), tabId: Number.isSafeInteger(state.tabId) ? state.tabId : undefined, ownership: state.ownership, ownerSessionId: typeof state.sessionId === "string" ? state.sessionId : undefined,
         controlGeneration: typeof state.controlGeneration === "string" && /^[a-z0-9-]{1,80}:[0-9]{1,16}$/i.test(state.controlGeneration) ? state.controlGeneration : undefined,
         controlIssue: state.ownership === "user" && /^NATIVE_[A-Z_]{1,64}$/.test(state.controlIssue?.code) && typeof state.controlIssue?.message === "string"
           ? { code: state.controlIssue.code, message: state.controlIssue.message.slice(0, 1000) } : undefined,
@@ -350,6 +408,10 @@ export class NativeBrowserBridge {
     await this.request(profileId, "disconnect").catch(() => {});
     this.connections.get(profileId)?.peer.close(1000, "Disconnected by user");
     delete this.tokens[profileId]; this.pairings.delete(profileId); this.secrets.write(this.tokens);
+    if (this.primaryProfileBinding === profileId) {
+      this.primaryProfileBinding = this.tokens["native:Default"] ? "native:Default" : Object.keys(this.tokens)[0];
+      this.persistPrimaryProfileBinding();
+    }
   }
   close(): void {
     this.connectionJournal.record('service-stopping', { port: this.port });

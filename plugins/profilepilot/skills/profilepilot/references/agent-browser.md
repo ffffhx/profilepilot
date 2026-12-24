@@ -17,7 +17,7 @@ ppilot browser --session research --cdp 9223 click @e3
 ppilot browser --session research --cdp 9223 status
 ```
 
-The CLI acquires the session and may start the bound Profile. It translates the logical port to Gateway's authenticated transport. Do not probe `/json/*`, copy a WebSocket URL, add Chrome debugging flags, replace the session, or launch a separate browser after a stop. Conflicts do not automatically select another Profile or connection. If the bundled driver is missing, update/reinstall the CLI through ProfilePilot's tool setup.
+The CLI acquires the session and may start the bound Profile. It translates the logical port to Gateway's authenticated transport using subtractive launch-flag hygiene (stripping detectable anti-feature switches such as `--disable-popup-blocking`, `--disable-ipc-flooding-protection`, `--disable-features=ThirdPartyStoragePartitioning`, and suppressing `AutomationControlled` by default on `--remote-debugging-pipe` launches). For Google or high-risk OAuth flows protected by hardware-bound DBSC/ABE sessions, prefer attaching directly to live `native:Default` via the ProfilePilot extension (`ppilot browser --profile native:Default ...`) instead of cloned Gateway Profiles. Do not probe `/json/*`, copy a WebSocket URL, add Chrome debugging flags, replace the session, or launch a separate browser after a stop. Conflicts do not automatically select another Profile or connection. If the bundled driver is missing, update/reinstall the CLI through ProfilePilot's tool setup.
 
 ## Handoff and finish
 

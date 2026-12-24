@@ -157,7 +157,7 @@ export async function executeProfileManagementCommand(
 
   if (command.action === "profile.clone") return executeProfileClone(command, options, platform);
   if (command.action === "profile.import") return executeProfileImport(command, options, platform);
-  if (command.action === "profile.sync") return executeProfileSync(command, options);
+  if (command.action === "profile.sync") return executeProfileSync(command, options, platform);
 
   const before = await manager.getState();
   const profile = resolveProfile(before, command.selector);

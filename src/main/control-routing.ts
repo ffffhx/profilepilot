@@ -13,6 +13,149 @@ export function unavailableRouting(route: ControlRoute, message: string) {
   return guidance(route, 'repair-required', ['doctor', '--route', route], message, { availableOperations: ['doctor', 'schema'], runtimeVerified: false });
 }
 
+const HIGH_RISK_OAUTH_HOST_PATTERNS = [
+  /^accounts\.google\.com$/i,
+  /^myaccount\.google\.com$/i,
+  /^accounts\.youtube\.com$/i,
+  /^mail\.google\.com$/i,
+  /^drive\.google\.com$/i,
+  /^docs\.google\.com$/i,
+  /^console\.cloud\.google\.com$/i,
+  /^admin\.google\.com$/i,
+  /^workspace\.google\.com$/i,
+  /^login\.microsoftonline\.com$/i,
+  /^login\.live\.com$/i,
+  /^appleid\.apple\.com$/i,
+  /^idmsa\.apple\.com$/i,
+  /\.okta\.com$/i,
+  /\.auth0\.com$/i
+];
+
+const HIGH_RISK_OAUTH_PATH_PATTERNS = [
+  /^\/(?:o\/oauth2|oauth2?|signin|ServiceLogin|v3\/signin|AccountChooser|InteractiveLogin)/i
+];
+
+export function isHighRiskOAuthUrl(rawUrl: unknown): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (HIGH_RISK_OAUTH_HOST_PATTERNS.some((pattern) => pattern.test(host))) return true;
+    if ((host === 'google.com' || host.endsWith('.google.com')) &&
+      HIGH_RISK_OAUTH_PATH_PATTERNS.some((pattern) => pattern.test(parsed.pathname))) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export interface BrowserOAuthRoutingHint {
+  highRiskOAuth: boolean;
+  recommendedRoute: 'browser';
+  recommendedConnection: 'extension';
+  recommendedProfile: 'native:Default';
+  nativeDefaultConnected: boolean | null;
+  reason: string;
+  nextCommand: ReturnType<typeof suggestedCommand>;
+}
+
+export function browserOAuthRoutingHint(options: {
+  url?: string;
+  nativeDefaultConnected?: boolean;
+  currentConnection?: 'extension' | 'gateway';
+  profileId?: string;
+} = {}): BrowserOAuthRoutingHint {
+  const highRiskOAuth = options.url ? isHighRiskOAuthUrl(options.url) : true;
+  const nativeDefaultConnected = typeof options.nativeDefaultConnected === 'boolean'
+    ? options.nativeDefaultConnected
+    : null;
+  const reason = nativeDefaultConnected === false
+    ? 'Google / 高风控 OAuth 登录态受硬件绑定 DBSC（Secure Enclave / TPM）或 Chrome ABE 保护，克隆或隔离 Gateway Profile 无法移植；建议先连接并附着到实机 Chrome 的 native:Default 扩展桥。'
+    : 'Google / 高风控 OAuth 登录态受硬件绑定 DBSC 或 Chrome ABE 保护，克隆 Profile 无法移植；优先直接附着到实机 Chrome 的 live native:Default（扩展桥），避免无谓触发登录风控。';
+  const nextCommand = nativeDefaultConnected === false
+    ? suggestedCommand(['browser', 'connect', '--profile', 'native:Default'])
+    : suggestedCommand(['browser', '--profile', 'native:Default', 'status', '--json']);
+  return {
+    highRiskOAuth,
+    recommendedRoute: 'browser',
+    recommendedConnection: 'extension',
+    recommendedProfile: 'native:Default',
+    nativeDefaultConnected,
+    reason,
+    nextCommand
+  };
+}
+
+export function browserRouting(options: {
+  url?: string;
+  profiles?: Array<{ profileId: string; connected?: boolean; ownership?: string; pausedByBrowser?: boolean; capabilities?: string[]; sessions?: Array<{ sessionId: string; ownership?: string; pausedByBrowser?: boolean }> }>;
+  profileId?: string;
+  sessionId?: string;
+} = {}) {
+  const profiles = Array.isArray(options.profiles) ? options.profiles : [];
+  const nativeDefault = profiles.find((p) => p.profileId === 'native:Default');
+  const nativeDefaultConnected = Boolean(nativeDefault?.connected);
+  const highRisk = isHighRiskOAuthUrl(options.url);
+  if (highRisk) {
+    const hint = browserOAuthRoutingHint({
+      url: options.url,
+      nativeDefaultConnected,
+      profileId: options.profileId
+    });
+    if (nativeDefaultConnected) {
+      return guidance(
+        'browser',
+        'available',
+        options.sessionId
+          ? ['browser', '--profile', 'native:Default', '--session', options.sessionId, 'claim', '--new-tab', '--ttl', '10m']
+          : ['browser', '--profile', 'native:Default', 'status', '--json'],
+        hint.reason,
+        {
+          preferredProfile: 'native:Default',
+          preferredConnection: 'extension',
+          oauthRoutingHint: hint,
+          availableOperations: ['status', 'doctor', 'tabs', 'claim']
+        }
+      );
+    }
+    return guidance(
+      'browser',
+      'prepare-required',
+      ['browser', 'connect', '--profile', 'native:Default'],
+      hint.reason,
+      {
+        preferredProfile: 'native:Default',
+        preferredConnection: 'extension',
+        oauthRoutingHint: hint,
+        availableOperations: ['status', 'doctor', 'connect']
+      }
+    );
+  }
+  const target = (options.profileId && profiles.find((p) => p.profileId === options.profileId))
+    || (nativeDefaultConnected ? nativeDefault : profiles.find((p) => p.connected));
+  if (!target?.connected) {
+    return guidance(
+      'browser',
+      'prepare-required',
+      ['browser', 'connect', '--profile', options.profileId || 'native:Default'],
+      '尚未检测到已连接的 Chrome 扩展 Profile；连接后即可通过扩展桥在后台操作。',
+      { availableOperations: ['status', 'doctor', 'connect'] }
+    );
+  }
+  return guidance(
+    'browser',
+    'available',
+    options.sessionId
+      ? ['browser', '--profile', target.profileId, '--session', options.sessionId, 'claim', '--new-tab', '--ttl', '10m']
+      : ['browser', '--profile', target.profileId, 'status', '--json'],
+    `已检测到在线的 ${target.profileId} 扩展连接；建议先 claim 独立后台标签页再执行页面操作。`,
+    { preferredProfile: target.profileId, preferredConnection: 'extension', availableOperations: ['status', 'doctor', 'tabs', 'claim'] }
+  );
+}
+
 /** Catalog rows are connection evidence, never a grant to take over an owner. */
 export function electronRouting(app?: any, session?: string) {
   if (!app) return guidance('electron', 'prepare-required', ['electron', 'register', '--help'],

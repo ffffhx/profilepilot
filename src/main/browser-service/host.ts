@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import type { NativeBrowserBridge, NativeEvent } from '../tasks/native-bridge';
 import type { NativeInstallDriver } from '../tasks/native-installer';
-import { nativeFailurePayload } from '../native-control/errors';
+import { NativeControlError, nativeFailurePayload } from '../native-control/errors';
 import { BROWSER_SERVICE_VERSION } from './connection';
 import { RUNNING_CONTROL_BUILD } from '../runtime-identity';
 
@@ -107,9 +107,43 @@ export class BrowserServiceHost {
         if (!profileSet) { profileSet = new Set(); clientMap.set(profileId, profileSet); }
         profileSet.add(params.sessionId);
       }
+      // Server-side strict-background enforcement on browser service requests:
+      // unapproved focus/activation requests are rejected unless allowActivate is explicit.
+      let guardedParams: Record<string, unknown> = params;
+      if (params.strictBackground !== false && params.allowActivate !== true) {
+        if (command === 'focus') {
+          throw new NativeControlError(
+            'NATIVE_STRICT_BACKGROUND_BLOCKED',
+            '服务端 --strict-background 已阻止未授权的窗口激活请求（focus）。确需置前激活时请显式传入 allowActivate: true。'
+          );
+        }
+        if (command === 'preparePointer' && params.foreground === true) {
+          const { foreground: _fg, ...safeParams } = params;
+          guardedParams = safeParams;
+        }
+        if (command === 'cdp' && typeof params.method === 'string') {
+          if (['Page.bringToFront', 'Target.activateTarget'].includes(params.method)) {
+            throw new NativeControlError(
+              'NATIVE_STRICT_BACKGROUND_BLOCKED',
+              `服务端 --strict-background 已阻止未授权的焦点激活 CDP 请求（${params.method}）。`
+            );
+          }
+          if (params.method === 'Page.captureScreenshot') {
+            const nested = params.params && typeof params.params === 'object' && !Array.isArray(params.params)
+              ? params.params as Record<string, unknown>
+              : undefined;
+            if (nested?.safeActivate === true || nested?.foreground === true || nested?.activate === true) {
+              throw new NativeControlError(
+                'NATIVE_STRICT_BACKGROUND_BLOCKED',
+                '服务端 --strict-background 已阻止未授权的切焦截图 CDP 请求（Page.captureScreenshot:safeActivate）。确需短暂切焦时请显式传入 allowActivate: true。'
+              );
+            }
+          }
+        }
+      }
       if (command === 'claim') this.pendingClaims++;
       let result;
-      try { result = await this.bridge.request(profileId, command, params, timeoutMs); }
+      try { result = await this.bridge.request(profileId, command, guardedParams, timeoutMs); }
       finally { if (command === 'claim') this.pendingClaims--; }
       if (!this.clients.has(clientId) && command === 'claim') {
         // A claim may finish after its desktop disappears. Stop that exact

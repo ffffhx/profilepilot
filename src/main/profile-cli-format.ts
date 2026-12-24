@@ -40,28 +40,31 @@ export function formatProfileCliSuccess(
   }
   if (action === "profile.clone") {
     const syncStatus = data.sync_status as { summary?: string } | undefined;
+    const dbscNote = typeof data.dbscWarning === "string" && data.dbscWarning ? `提示：${data.dbscWarning}\n` : "";
     if (data.dry_run) {
       const names = Array.isArray(data.planned_names) ? data.planned_names.join("、") : "";
-      return `[Dry Run] 计划克隆 ${String(data.planned_count || 0)} 份（模式：${String(data.clone_mode)}）：${names}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}`;
+      return `[Dry Run] 计划克隆 ${String(data.planned_count || 0)} 份（模式：${String(data.clone_mode)}）：${names}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}${dbscNote}`;
     }
     const created = Array.isArray(data.created) ? data.created as Array<Record<string, unknown>> : [];
     const lines = created.map((item) => `  - ${String(item.name)} · ${String(item.profile_id)}${item.port ? ` · CDP ${item.port}` : ""}${item.launched ? " · 已启动" : ""}`);
-    return `克隆完成（${created.length} 份）：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}`;
+    return `克隆完成（${created.length} 份）：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}${dbscNote}`;
   }
   if (action === "profile.import") {
     const syncStatus = data.sync_status as { summary?: string } | undefined;
+    const dbscNote = typeof data.dbscWarning === "string" && data.dbscWarning ? `提示：${data.dbscWarning}\n` : "";
     const items = Array.isArray(data.items) ? data.items as Array<Record<string, unknown>> : [];
     if (data.dry_run) {
       const lines = items.map((item) => `  - ${String((item.source_profile as Record<string, unknown>)?.id || "")} -> ${String(item.planned_name || "")} (${String(item.clone_mode || "")})`);
-      return `[Dry Run] 计划导入 ${items.length} 个原生 Profile：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}`;
+      return `[Dry Run] 计划导入 ${items.length} 个原生 Profile：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}${dbscNote}`;
     }
     const lines = items.map((item) => `  - ${String(item.name)} · ${String(item.profile_id)}${item.port ? ` · CDP ${item.port}` : ""}${item.launched ? " · 已启动" : ""}`);
-    return `导入完成（${items.length} 个原生 Profile）：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}`;
+    return `导入完成（${items.length} 个原生 Profile）：\n${lines.join("\n")}\n${syncStatus?.summary ? `${syncStatus.summary}\n` : ""}${dbscNote}`;
   }
   if (action === "profile.sync") {
     const syncStatus = data.sync_status as { summary?: string } | undefined;
+    const dbscNote = typeof data.dbscWarning === "string" && data.dbscWarning ? `提示：${data.dbscWarning}\n` : "";
     const prefix = data.dry_run ? "[Dry Run] 账号同步预览" : "账号同步完成";
-    return `${prefix}：${syncStatus?.summary || "完成"}\n`;
+    return `${prefix}：${syncStatus?.summary || "完成"}\n${dbscNote}`;
   }
   const profile = data.profile as Record<string, unknown>;
   const changed = data.changed === false ? "无需变更" : "完成";
@@ -106,6 +109,7 @@ export function profileCliHelpText(): string {
 ${profileAdvancedHelpSection()}
 重要说明：
   - clone / import / sync 复制或同步的是本地 Profile/账号数据（sync_status.local_data_synced），不会自动验证第三方网站实时登录态（live_web_auth_verified: false）；仍需打开目标站点确认登录是否有效。
+  - DBSC/ABE 提示：硬件绑定的 DBSC/ABE 登录态（如 Google / 高风控 OAuth）无法跨克隆或跨机移植；涉及 Google/OAuth 登录流时，优先附着实时运行的 native:Default（ppilot browser --profile native:Default）。
   - start 响应会返回 effective_launch_mode 与 launch_mode_reason：若已迁移的未打包扩展在 Chrome 137+ 需要运行时加载，普通 start 也会自动开启 CDP；若 Profile 已在运行，则保持原模式不强行重启。
   - 修改/同步目标仅支持 ProfilePilot 创建的独立 Profile（manageable: true）；系统原生 Profile 只能作为查询或 clone/import/sync 的来源。
 `;

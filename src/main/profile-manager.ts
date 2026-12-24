@@ -14,7 +14,7 @@ import { canHotUpdateProfileBifrostProxy, destroyProfileBifrostProxy, directConn
 import { clearBrowserGatewayDaemonIdentity, ensureBrowserGatewayDaemon, requestBrowserGateway, type GatewayControlResponse } from "./browser-gateway-client";
 import { CdpBrowserClient, describePortOwner, findAvailableCdpPort, isPortAvailable, normalizeCdpPortInput, requestCdpVersionInfo, waitForCdp } from "./cdp-client";
 import { appendUniqueExtraUrls, bringCdpPageToFront, closeFreshBlankPagesOverCdp, loadUnpackedExtensionsOverCdp, snapshotPageTargetIds, snapshotRestorableTabUrls } from "./cdp-page";
-import { browserKindDisplayName, cleanStaleSingletonLocks, focusProfileWindow, getDirectChromeCommand, isAnyMacProcessFrontmost, launchBrowser, launchChrome, launchDetached, makeIsolatedProfileId, makeIsolatedSubProfileId, makeNativeProfileId, nativeChromeUserDataDir, normalizeBrowserKind, openChromeUrl, parseProfileId, removeNativeProfileFromLocalState, removeProfileFromLocalStateIn, resolveBrowserExecutable, resolveIsolatedProfileDataPath, scanNativeChromeProfiles } from "./chrome-launch";
+import { browserKindDisplayName, cleanStaleSingletonLocks, focusProfileWindow, getDirectChromeCommand, isAnyMacProcessFrontmost, launchBrowser, launchChrome, launchDetached, makeIsolatedProfileId, makeIsolatedSubProfileId, makeNativeProfileId, nativeChromeUserDataDir, normalizeBrowserKind, openChromeUrl, parseProfileId, removeNativeProfileFromLocalState, removeProfileFromLocalStateIn, resolveBrowserExecutable, resolveIsolatedProfileDataPath, sanitizeGatewayChromeLaunchArgs, scanNativeChromeProfiles } from "./chrome-launch";
 import { canAutoLoadUnpackedExtensions, canLoadLocalExtensionViaCdp, canPersistExtensionInstall, copyExtensionDataPath, copyExtensionPackageToProfile, extensionDataDiffers, getMigratedExtensionLaunchPlan, getProtectedDeveloperModeRecord, hasSecurePreferencesSuperMac, inspectExtensionMigrationItem, isExtensionMigrationActionItem, isManualLoadSkipReason, isProfileRelativeExtensionSetting, makeStoredMigratedExtensionId, manualLoadExtensionReason, readProtectedExtensionInstallRecord, removeExtensionReferencesFromProfilePreferences, summarizeExtensionMigrationDiff, writeProtectedExtensionInstallRecord } from "./extension-migration";
 import { extensionDeleteRelativePaths, isLikelyExtensionId, scanProfileExtensions } from "./extension-scan";
 import { copyPath, throwIfAborted, waitIfPaused } from "./fs-copy";
@@ -3113,7 +3113,7 @@ export class ProfileManager {
       await cleanStaleSingletonLocks(profilePath);
     }
 
-    const chromeArgs = [
+    const rawChromeArgs = [
       `--user-data-dir=${profilePath}`,
       "--no-first-run",
       ...(profile.hideAutomation === true ? ["--disable-blink-features=AutomationControlled"] : []),
@@ -3123,6 +3123,7 @@ export class ProfileManager {
       ...(options.urls || [])
     ];
     if (cdpPort !== null) {
+      const chromeArgs = sanitizeGatewayChromeLaunchArgs(rawChromeArgs);
       const executable = resolveBrowserExecutable(browserKind);
       if (!executable) {
         throw new ProfileManagerError(
@@ -3141,7 +3142,7 @@ export class ProfileManager {
         args: chromeArgs
       }, { timeoutMs: 8_000 });
     } else {
-      await launchBrowser(chromeArgs, browserKind);
+      await launchBrowser(rawChromeArgs, browserKind);
     }
 
     if (cdpPort !== null) {

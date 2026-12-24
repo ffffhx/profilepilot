@@ -27,6 +27,84 @@ import { spawnPortableCommand } from "./portable-command";
 
 const STALE_SINGLETON_LOCK_FILES = ["SingletonLock", "SingletonSocket", "SingletonCookie"] as const;
 
+/**
+ * Behaviorally detectable anti-feature switches that are never required for
+ * ProfilePilot Gateway operation and unnecessarily trip anti-bot / risk checks.
+ * Hygiene is strictly subtractive: never inject forged JS properties or attempt
+ * to bypass Chrome ABE/DBSC or default user-data-dir protections.
+ */
+export const DETECTABLE_GATEWAY_CHROME_FLAGS = new Set([
+  "--disable-popup-blocking",
+  "--disable-ipc-flooding-protection",
+  "--enable-automation"
+]);
+
+export const DETECTABLE_GATEWAY_DISABLED_FEATURES = new Set([
+  "ThirdPartyStoragePartitioning"
+]);
+
+export interface SanitizeGatewayChromeArgsOptions {
+  /**
+   * Chromium maps `--remote-debugging-pipe` to `AutomationControlled` in
+   * `content/child/runtime_features.cc`. Suppressing that blink feature by
+   * default on Gateway launches avoids needlessly exposing `navigator.webdriver`
+   * during normal browsing unless the caller explicitly disables it.
+   */
+  suppressAutomationControlled?: boolean;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function sanitizeGatewayChromeLaunchArgs(
+  rawArgs: readonly string[],
+  options: SanitizeGatewayChromeArgsOptions = {}
+): string[] {
+  const sanitized: string[] = [];
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg === "--remote-debugging-port") {
+      if (i + 1 < rawArgs.length && !rawArgs[i + 1].startsWith("-")) i += 1;
+      continue;
+    }
+    if (arg.startsWith("--remote-debugging-port=")) {
+      continue;
+    }
+    if (DETECTABLE_GATEWAY_CHROME_FLAGS.has(arg)) {
+      continue;
+    }
+    if (arg.startsWith("--disable-features=")) {
+      const features = arg
+        .slice("--disable-features=".length)
+        .split(",")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && !DETECTABLE_GATEWAY_DISABLED_FEATURES.has(item));
+      if (features.length > 0) {
+        sanitized.push(`--disable-features=${features.join(",")}`);
+      }
+      continue;
+    }
+    sanitized.push(arg);
+  }
+
+  const env = options.env ?? process.env;
+  const keepAutomationEnv = parseOptionalBooleanEnv(env.PROFILEPILOT_GATEWAY_KEEP_AUTOMATION_CONTROLLED) === true;
+  const suppressAutomation = options.suppressAutomationControlled !== false && !keepAutomationEnv;
+  if (suppressAutomation && !hasDisableBlinkFeature(sanitized, "AutomationControlled")) {
+    sanitized.push("--disable-blink-features=AutomationControlled");
+  }
+  return sanitized;
+}
+
+function hasDisableBlinkFeature(args: readonly string[], feature: string): boolean {
+  return args.some((arg) => {
+    if (!arg.startsWith("--disable-blink-features=")) return false;
+    return arg
+      .slice("--disable-blink-features=".length)
+      .split(",")
+      .map((item) => item.trim())
+      .includes(feature);
+  });
+}
+
 export function normalizeBrowserKind(value: unknown): BrowserKind {
   return value === "edge" || value === "brave" || value === "chromium" || value === "chrome" ? value : "chrome";
 }

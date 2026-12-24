@@ -2,15 +2,16 @@ import { z } from "zod";
 import { phoneActionSchema } from "./actions";
 import { wirelessPairSchema } from "./wireless";
 import { phoneFailure } from "./errors";
+import { statusUrl } from "./cloud";
 import { cameraCommandSchema, cameraStartSchema, cameraLeaseSchema } from "./screen-camera";
 import { followCommandSchema } from "./game-follow";
 
-export const phoneBooleanFlags = new Set(["--stored", "--save", "--forget", "--params-stdin", "--clear", "--no-observe", "--code-only", "--wait", "--json"]);
+export const phoneBooleanFlags = new Set(["--stored", "--save", "--forget", "--params-stdin", "--clear", "--no-observe", "--code-only", "--wait", "--json", "--yes", "--dry-run"]);
 const jsonFlags = ["--params-file", "--params-stdin"];
 export const phoneCommandFlags: Record<string, string[]> = {
   list: [], default: ["--device", "--clear"], "emulator-list": [], "emulator-connect": ["--name"],
   readiness: ["--device", "--backend"], connect: ["--device"], disconnect: ["--device"], update: ["--device"],
-  "accessibility-repair": ["--device", "--auto-restore"], inspect: ["--device", "--package"],
+  "accessibility-repair": ["--device", "--auto-restore"], settings: ["--device", "--setting"], inspect: ["--device", "--package"],
   packages: ["--device", "--scope", "--filter"], diagnose: ["--device"],
   start: ["--device", "--controller", "--task", "--mode", "--keep-screen-on", "--backend"],
   pause: ["--device", "--backend"], resume: ["--device", "--backend"], stop: ["--device", "--backend"],
@@ -25,6 +26,27 @@ export const phoneCommandFlags: Record<string, string[]> = {
   unlock: ["--device", "--pattern", "--pattern-geometry", "--stored", "--save", "--forget", "--kind", "--allow-agent"]
 };
 export const phoneGroupFlags: Record<string, Record<string, string[]>> = {
+  device: {
+    discover: [],
+    "add-nearby": ["--id"],
+    "add-code": [...jsonFlags],
+    forget: ["--device", "--yes", "--dry-run"],
+    recheck: ["--device"]
+  },
+  cloud: {
+    pair: ["--output", "--url"],
+    forget: ["--device", "--yes", "--dry-run"]
+  },
+  emulator: {
+    list: [],
+    connect: ["--name"],
+    status: [],
+    catalog: [],
+    "setup-env": ["--license-token", "--wait", "--timeout", "--dry-run"],
+    "download-image": ["--image", "--license-token", "--wait", "--timeout", "--dry-run"],
+    create: ["--name", "--image", "--memory-mb", "--storage-gb", "--wait", "--timeout", "--dry-run"],
+    cancel: ["--job"]
+  },
   internet: { status: [], configure: [...jsonFlags], pair: ["--output"], forget: ["--device"], "install-status": ["--device", "--job"] },
   camera: { probe: ["--device"], sources: [], start: [...jsonFlags], status: [...jsonFlags], apps: [...jsonFlags], launch: [...jsonFlags], tap: [...jsonFlags], key: [...jsonFlags], stop: [...jsonFlags], preview: [...jsonFlags, "--output"], frame: [...jsonFlags, "--file"] },
   follow: { runtime: [], setup: [], status: [], load: [], save: ["--config"], start: ["--device", "--mode", "--backend", "--config", "--recover-transport"], stop: ["--run-id"], analyze: [...jsonFlags], "camera-sample": ["--device", "--x", "--y", "--output", "--steps-file"] },
@@ -41,9 +63,32 @@ export const phoneAppParamsSchema = z.discriminatedUnion("operation", [
 ]);
 export const phoneActionParamsSchema = z.object({ id: z.string().min(1), sessionId: z.string().min(1).max(100), generation: z.number().int().nonnegative(), requestId: z.string().uuid(), action: phoneActionSchema, observeAfter: z.boolean().optional() }).strict();
 export const phoneHostParamsSchema = z.object({ args: z.array(z.string()).min(1).max(10) }).strict();
+export const phoneDeviceAddCodeParamsSchema = z.object({
+  code: z.string().max(40).refine(value => /^[A-HJ-NP-Z2-9]{12}$/.test(value.replace(/[\s-]/g, "").toUpperCase()), "无效设备码"),
+  url: z.string().max(2000).refine(value => {
+    try { statusUrl(value); return true; } catch { return false; }
+  }, "状态服务器地址必须为 HTTPS 且不含凭据、查询参数或片段").optional()
+}).strict();
 const paramsSchemas: Record<string, z.ZodType> = { action: phoneActionParamsSchema, exec: phoneExecParamsSchema, app: phoneAppParamsSchema, host: phoneHostParamsSchema, "wireless-pair": wirelessPairSchema,
+  "device add-code": phoneDeviceAddCodeParamsSchema,
   "internet configure": z.object({ enabled: z.boolean(), port: z.number().int().min(0).max(65535).optional(), advertisedUrl: z.string().max(2048).optional() }).strict() };
 const notes: Record<string, string> = {
+  "device discover": "扫描同一局域网内开启「允许局域网发现」的 ProfilePilot 手机 App；结果缓存 30 秒，不触发 ADB 连接。",
+  "device add-nearby": "根据 device discover 返回的临时 UUID 登记真实设备；只保存登记元数据，不建立控制会话。",
+  "device add-code": "通过 12 位一次性设备码跨网络添加真实设备。code 与可选 HTTPS url 通过参数文件或标准输入传入，不放在命令行。",
+  "device forget": "移除已登记的 registered-* 设备。破坏性操作，必须显式传入 --yes 确认，或使用 --dry-run 预检。",
+  "device recheck": "清除配套 App 安装检测缓存并刷新设备状态（对应手机页「重新检测」）。",
+  "cloud pair": "创建跨网络状态同步配对通道，将包含敏感配对链接与二维码的 JSON 写入 --output 新文件（0600 权限），不输出令牌。",
+  "cloud forget": "撤销并移除指定的 cloud-* 状态同步通道。破坏性操作，必须显式传入 --yes 确认，或使用 --dry-run 预检。",
+  "emulator list": "列出本机可用 Android AVD（Windows 下若安装腾讯手游助手也会包含 Tencent_GameLoop）；与 emulator-list 等价。",
+  "emulator connect": "启动或复用指定模拟器（含 Windows 腾讯手游助手），自动校核内存与窗口位置；与 emulator-connect 等价。",
+  "emulator status": "只读查询 Android 模拟器环境（Java、cmdline-tools、ADB、emulator）就绪态、已下载镜像与当前后台任务进度。",
+  "emulator catalog": "刷新本机环境并拉取官方 Android SDK 组件与系统镜像目录、许可协议文本及 licenseToken。",
+  "emulator setup-env": "自动安装 Android 命令行工具、Temurin Java 21、ADB 与模拟器。需先读取 emulator catalog 并在用户同意许可后传入 --license-token；支持 --dry-run 与 --wait。",
+  "emulator download-image": "下载并安装指定稳定版系统镜像（需先完成环境准备并传入当前 --license-token）；支持 --dry-run 与 --wait。",
+  "emulator create": "基于已安装系统镜像创建 Pixel 6 规格虚拟设备（默认内存 2048 MB、存储 8 GB，不覆盖同名 AVD）；支持 --dry-run 与 --wait。",
+  "emulator cancel": "取消正在运行的模拟器环境安装、镜像下载或 AVD 创建任务（已完成安装的组件会保留）。",
+  settings: "在已连接的 Android 设备上直接打开指定系统设置页（需先结束当前任务）；不适用于 iPhone 或外网通道。",
   "iphone renew-wda": "macOS：Xcode 为所选 iPhone 的原 WDA bundle ID 更新描述文件，重签并安装。先结束 USB 任务。",
   "iphone usb-start": "优先连接已运行的 WDA。auto 在有完整 Xcode 的 Mac 使用 Xcode，其他环境使用 go-ios。加 --wait 可等待直至就绪或失败，否则用 usb-status 查看阶段。",
   "sms list": "只读列出 Android 与 iPhone（Mac 信息）短信收件箱。支持 --device、--limit(1-100)、--since、--sender、--query、--code-only、--json。",
@@ -67,7 +112,7 @@ const notes: Record<string, string> = {
   readiness: "只读查看连接、权限、屏幕、占用和下一步；doctor 是同义命令。",
   run: "从 --file 读取流程。创建独占会话，完成或失败后结束；仅重复观察，不重放输入。"
 };
-const values: Record<string, string[]> = { "--launcher": ["auto", "xcode", "go-ios"], "--backend": ["app", "basic"], "--mode": ["view", "control"], "--scope": ["all", "user", "system"], "--auto-restore": ["on", "off"], "--keep-screen-on": ["on", "off"], "--allow-agent": ["on", "off"], "--op": ["on", "off", "status"], "--kind": ["pattern", "credential"] };
+const values: Record<string, string[]> = { "--launcher": ["auto", "xcode", "go-ios"], "--backend": ["app", "basic"], "--mode": ["view", "control"], "--scope": ["all", "user", "system"], "--auto-restore": ["on", "off"], "--keep-screen-on": ["on", "off"], "--allow-agent": ["on", "off"], "--op": ["on", "off", "status"], "--kind": ["pattern", "credential"], "--setting": ["accessibility", "overlay", "notifications", "developerOptions", "usbDebugging", "wirelessDebugging"] };
 const withoutOp = (schema: z.ZodObject<z.ZodRawShape>) => schema.omit({ op: true });
 
 export function phoneCommandContract(command: string) {
@@ -76,9 +121,14 @@ export function phoneCommandContract(command: string) {
   const flags = phoneCommandFlags[method] || phoneGroupFlags[group]?.[op];
   if (!flags) throw phoneFailure("PHONE_INVALID_REQUEST", `未知手机命令：${command}。运行 ppilot phone schema 查看命令列表。`);
   const required = flags.includes("--device") && !["default", "wireless-discover", "wireless-connect", "sms list", "sms wait"].includes(method) ? ["--device"] : [];
-  if (method === "emulator-connect" || method === "rename") required.push("--name");
+  if (method === "emulator-connect" || method === "emulator connect" || method === "emulator create" || method === "rename") required.push("--name");
+  if (method === "device add-nearby") required.push("--id");
+  if (method === "cloud pair" || method === "internet pair") required.push("--output");
+  if (method === "emulator setup-env" || method === "emulator download-image") required.push("--license-token");
+  if (method === "emulator download-image" || method === "emulator create") required.push("--image");
+  if (method === "emulator cancel") required.push("--job");
+  if (method === "settings") required.push("--setting");
   if (method === "install") required.push("--apk");
-  if (method === "internet pair") required.push("--output");
   if (method === "internet install-status") required.push("--job");
   if (method === "run") required.push("--file");
   if (group === "iphone" && flags.length) required.push(flags[0]);
@@ -94,8 +144,9 @@ export function phoneCommandContract(command: string) {
   return {
     version: 1, command: `ppilot phone ${command}`, method,
     options: flags.map(name => ({ name, type: phoneBooleanFlags.has(name) ? "boolean" : "string", required: required.includes(name), ...(name === "--mode" && group === "follow" ? { enum: ["observe", "control"] } : values[name] ? { enum: values[name] } : {}) })),
-    ...(schema ? { input: { exactlyOneOf: jsonFlags, maxBytes: method === "exec" ? 200000 : method === "follow analyze" ? 12000000 : 32768, schema: z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) } } : {}),
+    ...(schema ? { input: { exactlyOneOf: jsonFlags, maxBytes: method === "exec" ? 200000 : method === "follow analyze" ? 12000000 : method === "device add-code" ? 8192 : 32768, schema: z.toJSONSchema(schema, { io: "input", unrepresentable: "any" }) } } : {}),
     ...(method === "wireless-connect" ? { exactlyOneOf: ["--device", "--address"] } : {}),
+    ...(method === "device forget" || method === "cloud forget" ? { exactlyOneOf: ["--yes", "--dry-run"] } : {}),
     ...(notes[method] ? { note: notes[method] } : {}),
     output: method === "exec" ? "Android stdout/stderr; original exit code" : "JSON",
     exitCodes: { success: 0, failed: 1, invalidArguments: 2, serviceUnavailable: 69, reconcileOrWait: 75 }, automaticReplay: false

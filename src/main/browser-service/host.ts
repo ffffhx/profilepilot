@@ -121,11 +121,24 @@ export class BrowserServiceHost {
           const { foreground: _fg, ...safeParams } = params;
           guardedParams = safeParams;
         }
-        if (command === 'cdp' && typeof params.method === 'string' && ['Page.bringToFront', 'Target.activateTarget'].includes(params.method)) {
-          throw new NativeControlError(
-            'NATIVE_STRICT_BACKGROUND_BLOCKED',
-            `服务端 --strict-background 已阻止未授权的焦点激活 CDP 请求（${params.method}）。`
-          );
+        if (command === 'cdp' && typeof params.method === 'string') {
+          if (['Page.bringToFront', 'Target.activateTarget'].includes(params.method)) {
+            throw new NativeControlError(
+              'NATIVE_STRICT_BACKGROUND_BLOCKED',
+              `服务端 --strict-background 已阻止未授权的焦点激活 CDP 请求（${params.method}）。`
+            );
+          }
+          if (params.method === 'Page.captureScreenshot') {
+            const nested = params.params && typeof params.params === 'object' && !Array.isArray(params.params)
+              ? params.params as Record<string, unknown>
+              : undefined;
+            if (nested?.safeActivate === true || nested?.foreground === true || nested?.activate === true) {
+              throw new NativeControlError(
+                'NATIVE_STRICT_BACKGROUND_BLOCKED',
+                '服务端 --strict-background 已阻止未授权的切焦截图 CDP 请求（Page.captureScreenshot:safeActivate）。确需短暂切焦时请显式传入 allowActivate: true。'
+              );
+            }
+          }
         }
       }
       if (command === 'claim') this.pendingClaims++;

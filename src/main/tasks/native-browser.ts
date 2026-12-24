@@ -109,7 +109,13 @@ export class NativeBrowser implements BrowserAdapter {
     if (method === "ProfilePilot.getFrameSessions" && !this.bridge.states().find(s => s.profileId === task.profileId)?.capabilities?.includes("frameSessionSnapshot")) {
       throw new NativeControlError("NATIVE_EXTENSION_UPDATE_REQUIRED", "当前扩展不支持 frame 会话重新发现。请通过现有安装入口更新 / 重新加载扩展，再检查原会话状态；不会重放页面操作。");
     }
-    return this.request(task, "cdp", { method, params, ...(cdpSessionId ? { cdpSessionId } : {}) });
+    const allowActivate = method === "Page.captureScreenshot" && params.safeActivate === true;
+    return this.request(task, "cdp", {
+      method,
+      params,
+      ...(cdpSessionId ? { cdpSessionId } : {}),
+      ...(allowActivate ? { allowActivate: true } : {})
+    });
   }
   observeFast(task: BrowserTask): Promise<BrowserObservation> { return this.fast.reobserve(task); }
   readPage(task: BrowserTask, options: PageReadOptions = {}): Promise<BrowserObservation> { return this.fast.observe(task, options); }

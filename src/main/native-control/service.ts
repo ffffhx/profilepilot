@@ -649,6 +649,13 @@ export class NativeControlService {
         if (!allowActivate && windowState && ["normal", "maximized", "fullscreen"].includes(windowState)) {
           reject(`${cdpMethod}:${windowState}`);
         }
+      } else if (cdpMethod === "Page.captureScreenshot") {
+        const rawCdpParams = (params.params && typeof params.params === "object" && !Array.isArray(params.params))
+          ? params.params as Record<string, unknown>
+          : undefined;
+        if (!allowActivate && (rawCdpParams?.safeActivate === true || rawCdpParams?.foreground === true || rawCdpParams?.activate === true)) {
+          reject(`${cdpMethod}:safeActivate`);
+        }
       } else if (cdpMethod === "Target.createTarget" && !allowActivate) {
         const rawCdpParams = (params.params && typeof params.params === "object" && !Array.isArray(params.params))
           ? params.params as Record<string, unknown>

@@ -1339,10 +1339,11 @@ async function handle(method, p, check = () => {}) {
     const existing = findSession(p.sessionId);
     if (existing && existing.ownership === 'user') requireOwner(p.sessionId);
     const wantsIsolatedTarget = p.newTab === true || p.newWindow === true;
+    const isClosedTabless = entry => entry.tabClosedByUser === true && entry.allowedTabs.size === 0 && entry.currentTab === undefined;
     const userTaken = allActiveSessions().find(s =>
       s.sessionId !== p.sessionId &&
       (s.ownership === 'user' || s.pausedByBrowser) &&
-      !(wantsIsolatedTarget && s.tabClosedByUser === true && s.allowedTabs.size === 0 && s.currentTab === undefined)
+      !(wantsIsolatedTarget && isClosedTabless(s))
     );
     if (userTaken) throw Object.assign(new Error('这个 Profile 已由另一个任务占用。'), { code: 'NATIVE_SESSION_CONFLICT' });
     if (p.tabId !== undefined) {
@@ -1373,7 +1374,12 @@ async function handle(method, p, check = () => {}) {
     const canRestoreIdle = p.action === 'resume' && (!sessionId || taskTabs.has(p.sessionId));
     if (!s && !['complete', 'release'].includes(p.action) && !canRestoreIdle) throw new Error('浏览器会话不匹配。');
     if (p.action === 'resume') {
-      const userTaken = allActiveSessions().find(entry => entry.sessionId !== p.sessionId && (entry.ownership === 'user' || entry.pausedByBrowser));
+      const isClosedTabless = entry => entry.tabClosedByUser === true && entry.allowedTabs.size === 0 && entry.currentTab === undefined;
+      const userTaken = allActiveSessions().find(entry =>
+        entry.sessionId !== p.sessionId &&
+        (entry.ownership === 'user' || entry.pausedByBrowser) &&
+        !isClosedTabless(entry)
+      );
       if (userTaken) throw Object.assign(new Error('这个 Profile 已由另一个任务占用。'), { code: 'NATIVE_SESSION_CONFLICT' });
       const createdPeer = !s && Boolean(sessionId);
       if (!s) {
@@ -1387,7 +1393,7 @@ async function handle(method, p, check = () => {}) {
         if (createdPeer) peerSessions.delete(p.sessionId);
         throw error;
       }
-      s.sessionId = p.sessionId; s.pausedByBrowser = false; await saveSelection();
+      s.sessionId = p.sessionId; s.pausedByBrowser = false; s.tabClosedByUser = false; await saveSelection();
       await attachForTask(check, s); check(); s.controlIssue = undefined; s.ownership = 'agent';
       groupState('running', s.sessionId, p.taskTitle);
     } else if (p.action === 'handoff') {

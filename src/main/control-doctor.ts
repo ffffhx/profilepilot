@@ -64,8 +64,9 @@ export function browserReadiness(snapshot: any, expectedVersion?: string, profil
     const activeSessions: any[] = Array.isArray(p.sessions)
       ? p.sessions
       : (p.ownerSessionId ? [{ sessionId: p.ownerSessionId, ownership: p.ownership, pausedByBrowser: p.pausedByBrowser, controlIssue: p.controlIssue }] : []);
+    const isClosedTabless = (s: any) => s?.tabClosedByUser === true && s?.tabId === undefined && (!Array.isArray(s?.tabs) || s.tabs.length === 0);
     const selfSession = sessionId ? activeSessions.find(s => s.sessionId === sessionId) : undefined;
-    const userControlled = activeSessions.find(s => s.sessionId !== sessionId && (s.ownership === "user" || s.pausedByBrowser));
+    const userControlled = activeSessions.find(s => s.sessionId !== sessionId && (s.ownership === "user" || s.pausedByBrowser) && !isClosedTabless(s));
     const activeIssue = selfSession?.controlIssue || (!supportsMultiSession ? p.controlIssue : userControlled?.controlIssue || (!activeSessions.length ? p.controlIssue : undefined));
     if (activeIssue) add("control", "error", activeIssue.message, controlRecovery(activeIssue.code).instruction);
     else if (supportsMultiSession) {
@@ -192,7 +193,8 @@ export async function waitForBrowserControl(options: ReturnType<typeof parseBrow
         if (selfSession.ownership === "agent" && !selfSession.pausedByBrowser) return { available: true, profileId: options.profileId, claimed: false, resumed: false };
         throw new NativeControlError("NATIVE_USER_IN_CONTROL", "当前会话已交给用户，等待不会自动恢复控制。");
       }
-      const userControlled = activeSessions.find(s => s.ownership === "user" || s.pausedByBrowser);
+      const isClosedTabless = (s: any) => s?.tabClosedByUser === true && s?.tabId === undefined && (!Array.isArray(s?.tabs) || s.tabs.length === 0);
+      const userControlled = activeSessions.find(s => (s.ownership === "user" || s.pausedByBrowser) && !isClosedTabless(s));
       if (!userControlled && !profile.controlIssue) return { available: true, profileId: options.profileId, claimed: false, resumed: false };
       if (profile.controlIssue && !activeSessions.length) throw new NativeControlError(profile.controlIssue.code, profile.controlIssue.message);
       if (Date.now() >= deadline) throw new NativeControlError("NATIVE_SESSION_CONFLICT", `等待结束，目标仍处于用户接管或暂停状态（${userControlled?.sessionId || profile.ownerSessionId}）；未执行 claim 或 resume。`);

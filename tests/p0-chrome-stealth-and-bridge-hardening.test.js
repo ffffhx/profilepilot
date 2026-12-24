@@ -380,13 +380,26 @@ test("chrome.tabs.onRemoved immediately releases tab ownership locks so subseque
   assert.equal(state.tabClosedByUser, true);
   assert.equal(state.debuggerState, "detached");
 
-  // A new session can claim a new tab immediately without being wedged by NATIVE_SESSION_CONFLICT
+  // A new session can claim a new tab immediately without being wedged by NATIVE_SESSION_CONFLICT,
+  // and handing off + resuming that replacement session must also succeed cleanly.
   await w.handle("claim", { sessionId: "agent-3", newTab: true });
   state = await w.state();
   const agent3 = state.sessions.find((s) => s.sessionId === "agent-3");
   assert.ok(agent3, "agent-3 must be active in sessions list");
   assert.equal(agent3.ownership, "agent");
   assert.equal(agent3.debuggerState, "attached");
+
+  await w.handle("control", { sessionId: "agent-3", action: "handoff" });
+  const handedOff = (await w.state()).sessions.find((s) => s.sessionId === "agent-3");
+  assert.equal(handedOff.ownership, "user");
+  await w.handle("control", {
+    sessionId: "agent-3",
+    action: "resume",
+    controlGeneration: handedOff.controlGeneration
+  });
+  const resumed = (await w.state()).sessions.find((s) => s.sessionId === "agent-3");
+  assert.equal(resumed.ownership, "agent");
+  assert.equal(resumed.debuggerState, "attached");
 });
 
 test("profile binding guard prevents secondary profile from overwriting disconnected primary binding in extension and bridge", async (t) => {
@@ -530,6 +543,26 @@ test("NativeControlService enforces --strict-background by default and allows ex
     (error) => error.code === "NATIVE_STRICT_BACKGROUND_BLOCKED"
   );
 
+  // Unapproved raw cdp Page.captureScreenshot with nested safeActivate is also blocked
+  await assert.rejects(
+    service.request({
+      requestId: randomUUID(),
+      method: "cdp",
+      sessionId: "bg-sess",
+      params: { method: "Page.captureScreenshot", params: { safeActivate: true } }
+    }),
+    (error) => error.code === "NATIVE_STRICT_BACKGROUND_BLOCKED"
+  );
+
+  // Explicit allowActivate: true permits Page.captureScreenshot with safeActivate
+  const allowedShot = await service.request({
+    requestId: randomUUID(),
+    method: "cdp",
+    sessionId: "bg-sess",
+    params: { method: "Page.captureScreenshot", params: { safeActivate: true }, allowActivate: true }
+  });
+  assert.equal(allowedShot.ok, true);
+
   // Target.createTarget has focus stripped and background forced to true
   await service.request({
     requestId: randomUUID(),
@@ -574,6 +607,12 @@ test("BrowserServiceHost enforces strict-background on focus and strips unapprov
     host.invoke("request", ["native:Default", "focus", { sessionId: "pp-task-1" }], "client-1"),
     (error) => error.code === "NATIVE_STRICT_BACKGROUND_BLOCKED"
   );
+  await assert.rejects(
+    host.invoke("request", ["native:Default", "cdp", { sessionId: "pp-task-1", method: "Page.captureScreenshot", params: { safeActivate: true } }], "client-1"),
+    (error) => error.code === "NATIVE_STRICT_BACKGROUND_BLOCKED"
+  );
+  await host.invoke("request", ["native:Default", "cdp", { sessionId: "pp-task-1", method: "Page.captureScreenshot", params: { safeActivate: true }, allowActivate: true }], "client-1");
+  assert.equal(forwarded.at(-1).command, "cdp");
   await host.invoke("request", ["native:Default", "preparePointer", { sessionId: "pp-task-1", foreground: true }], "client-1");
   assert.equal(forwarded.at(-1).params.foreground, undefined);
 

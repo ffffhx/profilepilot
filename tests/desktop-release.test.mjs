@@ -26,3 +26,10 @@ test('release keeps both mac architectures instead of overwriting one update fee
     assert.match(text, /arm64.zip/); assert.match(text, /x64.zip/);
   } finally { fs.rmSync(root, {recursive: true, force: true}); }
 });
+test('the release test step is time-bounded so a hung test cannot hold the release queue', () => {
+  const workflow = fs.readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
+  const step = workflow.match(/- name: Run test suite\r?\n([\s\S]*?)(?=\r?\n\s*- name: |$)/);
+  assert.ok(step, 'release.yml must keep its "Run test suite" step');
+  const minutes = Number(step[1].match(/^\s*timeout-minutes: (\d+)\s*$/m)?.[1]);
+  assert.ok(minutes >= 10 && minutes <= 60, `expected a 10-60 minute limit, got ${minutes}`);
+});

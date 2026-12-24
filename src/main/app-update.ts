@@ -1,13 +1,16 @@
 import { app, BrowserWindow, dialog, ipcMain, Notification } from 'electron';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { APP_UPDATE_CHANNEL } from '../shared/app-update';
+import { APP_UPDATE_CHANNEL, type AppUpdateState } from '../shared/app-update';
 import { AppUpdateManager } from './app-update-manager';
 import { ManualMacUpdater } from './manual-mac-update';
 
 let manager: AppUpdateManager | undefined;
 let opening: Promise<void> | undefined;
 let manualMac: ManualMacUpdater | undefined;
+export function getAppUpdateStatus(): AppUpdateState | undefined {
+  return manager ? { ...manager.state } : undefined;
+}
 export function finishRequestedAppUpdate(clean: boolean): boolean {
   if (!clean || !manager?.installRequested) return false;
   manager.finishInstall();

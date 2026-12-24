@@ -15,6 +15,9 @@ import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
 import { parseScheduleCliArgs, runScheduleCli } from "./schedule-cli";
 import { parseReviewCliArgs, runReviewCli } from "./review-cli";
+import { parseSettingsCliArgs, runSettingsCli } from "./settings-cli";
+import { formatSettingsOutput } from "./settings-cli-format";
+import { isSettingsManagementAction, type ProfilePilotSettingsCommand } from "./settings-management";
 import {
   HeadlessProfileService,
   isHeadlessLinuxCliMode,
@@ -30,6 +33,7 @@ import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
   PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES,
+  PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES,
   PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
@@ -136,6 +140,18 @@ async function runProfilePilotCommand(
     return runReviewCli(args.slice(1), io, {
       pollIntervalMs: runtime.pollIntervalMs,
       request: runtime.request || ((command, signal) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, REQUEST_TIMEOUT_MS, signal))
+    });
+  }
+  if (args[0] === "settings") {
+    return runSettingsCli(args.slice(1), io, {
+      stdin: runtime.stdin,
+      request: runtime.request || ((command, signal) => requestProfilePilotManagement(
+        command,
+        effectiveHomeDir,
+        effectiveEnv,
+        profilePilotManagementCommandTimeoutMs(command, REQUEST_TIMEOUT_MS),
+        signal
+      ))
     });
   }
   if (args[0] === "remote") return runRemoteCli(args.slice(1), io, runtime);
@@ -294,8 +310,18 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
   const noun = positionals[0];
   const verb = positionals[1];
   if (noun === "app") {
-    if (positionals.length !== 2 || !["status", "quit", "restart"].includes(verb)) throw new Error("用法：ppilot app <status|quit|restart> [--json]。");
+    if (positionals.length !== 2 || !["status", "quit", "restart", "update-status"].includes(verb)) {
+      throw new Error("用法：ppilot app <status|quit|restart|update-status> [--json]。");
+    }
+    if (verb === "update-status") {
+      return { json, command: { action: "settings.update_status" } };
+    }
     return { json, command: { action: "app", method: verb as "status" | "quit" | "restart" } };
+  }
+  if (noun === "settings") {
+    const parsedSettings = parseSettingsCliArgs(args.slice(1));
+    if (!parsedSettings.command) throw new Error("用法：ppilot settings --help");
+    return { json: parsedSettings.json, command: parsedSettings.command };
   }
   if (noun === "schedule" || noun === "schedules") {
     const parsedSchedule = parseScheduleCliArgs(args.slice(1));
@@ -377,6 +403,7 @@ export async function requestProfilePilotManagement(
   const maxResponseBytes = command.action === "gpui" ? 33 * 1024 * 1024
     : command.action === "desktop" ? 4 * 1024 * 1024
     : command.action === "browser.live_view" || command.action === "browser.native.live_view" ? PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES
+    : command.action.startsWith("settings.instructions.") ? PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES
     : command.action === "phone" && (command.method === "basic-action" || (command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) ? PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES
     : command.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method) ? PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES
     : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
@@ -464,6 +491,9 @@ export function formatHumanSuccess(response: ProfilePilotManagementResponse, act
   }
   if (action === "schedule.list" || action === "schedule.delete" || action === "template.list" || action === "material.list") {
     return `${JSON.stringify(data, null, 2)}\n`;
+  }
+  if (action && isSettingsManagementAction(action)) {
+    return formatSettingsOutput({ action } as ProfilePilotSettingsCommand, data);
   }
   return formatProfileCliSuccess(response, action);
 }

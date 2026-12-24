@@ -27,6 +27,7 @@ export type ManagementProfileManager = Pick<
   | "migrateExtensions"
   | "deleteProfileExtension"
   | "launchProfileWithUrls"
+  | "setAgentOverlayEnabled"
   | "setProfileProxy"
   | "getBifrostSnapshot"
   | "disableBifrostRule"

@@ -641,13 +641,7 @@ function prepareAction(expected: { document: string; guard: string }, action: Br
     }
     return { x: px, y: py, hit: h, ok: Boolean(h && (node === h || node.contains(h))) };
   };
-  let checked = probeHit();
-  if (!checked.ok) {
-    // Re-center and re-check once before failing with click occlusion attribution.
-    node.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    void node.offsetHeight;
-    checked = probeHit();
-  }
+  const checked = probeHit();
   if (!checked.ok) {
     const interceptingElement = describeHit(checked.hit, { x: checked.x, y: checked.y });
     return blocked("BROWSER_CLICK_INTERCEPTED", "目标被其他元素遮挡，动作未执行。", {

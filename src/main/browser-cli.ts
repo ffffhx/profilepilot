@@ -33,7 +33,8 @@ Profile management (desktop app on macOS/Windows; standalone Node gateway on hea
   ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <NAME|ID> [--json]
   ppilot browser profile delete <NAME|ID> --yes [--json]
-  ppilot browser profile --help                                               Detailed create vs clone/import/sync usage
+  ppilot browser bifrost <status|disable-rule NAME> [--dry-run] [--json]      Inspect Bifrost or disable a rule
+  ppilot browser profile --help                                               Detailed create/clone/import/sync, proxy, readiness, takeover & fleet usage
   ppilot gateway <start|status|ping|stop> [--json]
   Legacy ppilot profile commands (and account-sync alias) remain supported.
 

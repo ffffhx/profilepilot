@@ -7,6 +7,7 @@ import type { DesktopCommand } from "./desktop/service";
 import type { GpuiCommand } from "./gpui/service";
 import type { LocalAppManagementCommand } from "./local-apps/management";
 import type { SkydiveManagementCommand } from "../shared/skydive";
+import { profileAdvancedCommandTimeoutMs, type ProfileAdvancedManagementCommand } from "./profile-advanced-protocol";
 
 export const PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION = 1;
 export const PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -36,6 +37,8 @@ export function profilePilotManagementCommandTimeoutMs(
   if (command?.action === "profile.clone" || command?.action === "profile.import" || command?.action === "profile.sync") {
     return Math.max(defaultTimeoutMs, 180_000);
   }
+  const advancedTimeout = profileAdvancedCommandTimeoutMs(command?.action, defaultTimeoutMs);
+  if (advancedTimeout !== null) return advancedTimeout;
   return defaultTimeoutMs;
 }
 
@@ -127,7 +130,7 @@ export type ManagementTaskSummary = Pick<ManagementTask,
 
 export interface ManagementTaskPage { task: ManagementTask; events: TaskEvent[]; cursor: number; hasMore: boolean; stream?: TaskStream; revision?: number; reset?: boolean; }
 
-export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand
+export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand | ProfileAdvancedManagementCommand
   | { action: "app"; method: "status" | "quit" | "restart" }
   | { action: "ping" }
   | { action: "profile.list" }

@@ -162,7 +162,7 @@ async function runProfilePilotCommand(
       request: runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000))
     });
   }
-  if (args[0] === "browser" && !["profile", "profiles"].includes(args[1])) {
+  if (args[0] === "browser" && !["profile", "profiles", "bifrost"].includes(args[1])) {
     return runBrowserCli(args.slice(1), io, effectiveEnv);
   }
   args = normalizeCliArgs(args);
@@ -314,6 +314,7 @@ export function parseProfilePilotCliArgs(args: string[]): ParsedCliCommand {
 
 function normalizeCliArgs(args: string[]): string[] {
   if (args[0] === "browser" && ["profile", "profiles"].includes(args[1])) return args.slice(1);
+  if (args[0] === "browser" && args[1] === "bifrost") return ["profile", ...args.slice(1)];
   if (!args.length) return ["agent", "chat"];
   if (["run", "chat", "list", "show", "watch", "reply", "resume", "pause", "cancel", "takeover", "send"].includes(args[0])) {
     return ["agent", ...args];

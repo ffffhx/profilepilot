@@ -55,6 +55,76 @@ List before selecting and use exact IDs when names repeat. Mutate or sync into o
 
 `configure --hide-automation on|off` saves a per-Profile Chromium `AutomationControlled` override for the next launch. It affects `navigator.webdriver`, not Gateway ownership or Agent access, and does not guarantee CAPTCHA clearance. Inspect `hide_automation` with `profile get`; restart a running Profile only within the user's authorized task and after checking occupancy and unsaved work.
 
+## Advanced Proxy, Bifrost, Policy, Ordering, Readiness, Takeover & Clone Fleet (`P08-26`)
+
+Every advanced profile & fleet GUI operation is available via `ppilot browser profile ...` (compatible with `ppilot profile ...`) and supports `--json`:
+
+### Per-profile Proxy & Bifrost
+
+```sh
+ppilot browser profile proxy get "isolated:ID" --json
+ppilot browser profile proxy set "isolated:ID" --mode bifrost --port 19900 --rule local-ppe --group-rule team/boe [--disable-rule old-rule] [--dry-run] --json
+ppilot browser profile proxy set "isolated:ID" --mode upstream --server "http://127.0.0.1:7897" [--bypass "localhost,127.0.0.1,*.local"] [--dry-run] --json
+ppilot browser profile proxy set "isolated:ID" --mode direct [--dry-run] --json
+ppilot browser profile proxy clear "isolated:ID" [--dry-run] --json
+ppilot browser bifrost status --json                               # alias: ppilot browser profile bifrost status|snapshot
+ppilot browser bifrost disable-rule "local-ppe" [--dry-run] --json # alias: ppilot browser profile bifrost disable-rule
+```
+
+- Upstream proxy credentials (`user:pass@`) are **always redacted** from CLI stdout, JSON responses, readiness checks, Bifrost health maps, and diagnostic logs (`has_credentials: true` is reported instead of secrets).
+- Running profiles only allow hot-updating Bifrost rules when `listenerPort` is unchanged; `--dry-run` reports `hot_update_supported` and `restart_required` before mutating.
+
+### Agent Access, Tag, Pinning, Ordering & Quick-Launch Shortcuts
+
+```sh
+ppilot browser profile agent-access "isolated:ID" [allow|block] --json          # alias: agent-settings
+ppilot browser profile tag "isolated:ID" ["project-a"|--clear] --json
+ppilot browser profile pin "isolated:ID" --json                                 # or pin <ID> --off / unpin <ID>
+ppilot browser profile order [main|mini] --json
+ppilot browser profile order set --scope main "isolated:A" "isolated:B" --json  # or order main|mini <IDs...>|--clear
+ppilot browser profile shortcut "isolated:ID" ["CommandOrControl+Alt+1"|--clear] --json
+```
+
+### Readiness, Port Suggestion, Window Focus & Running System Chrome
+
+```sh
+ppilot browser profile readiness "isolated:ID" [--port 9223] [--proxy-kind bifrost] [--require-bifrost-rule local-ppe] [--require-agent-control] [--require-foreground] [--target-url "example.com"] --json
+ppilot browser profile suggest-port [9223] --json
+ppilot browser profile focus "isolated:ID" --json
+ppilot browser profile frontmost "isolated:ID" --json
+ppilot browser profile connect-system "native:Default" --json                   # alias: connect-running-system-chrome
+```
+
+### External Chrome Instances, CDP Clients & Agent Takeover
+
+```sh
+ppilot browser profile external list --json
+ppilot browser profile external focus "/path/to/user-data-dir" --json
+ppilot browser profile external close "/path/to/user-data-dir" --dry-run --json
+ppilot browser profile external close "/path/to/user-data-dir" --yes --json
+ppilot browser profile cdp clients "isolated:ID" --json
+ppilot browser profile cdp disconnect "isolated:ID" 12345 --dry-run --json      # alias: disconnect-cdp
+ppilot browser profile cdp disconnect "isolated:ID" 12345 --yes --json
+ppilot browser profile takeover "isolated:ID" [--session TASK] [--pid 12345] [--reason user_takeover] [--dry-run] --json
+ppilot browser profile resume "isolated:ID" [--session TASK] [--pid 12345] --json
+ppilot browser profile takeover-history [--profile "isolated:ID"] [--limit 20] --json
+```
+
+### Clone Fleet & Sync Diff
+
+```sh
+ppilot browser profile sync-diff "native:Default" "isolated:ID" [--all] --json
+ppilot browser profile clones list ["native:Default"] --json
+ppilot browser profile clones refresh "native:Default" [--dry-run] --json       # alias: refresh-clones
+ppilot browser profile clones reset "isolated:CLONE_ID" --dry-run --json        # alias: reset-clone
+ppilot browser profile clones reset "isolated:CLONE_ID" --yes --json
+ppilot browser profile clones recycle --days 14 --dry-run --json                # alias: recycle-clones
+ppilot browser profile clones recycle --days 14 --yes --json
+ppilot browser profile clones launch "native:Default" [--dry-run] --json        # alias: launch-clones
+```
+
+- Destructive operations (`external close`, `cdp disconnect`, `clones reset`, `clones recycle`, `delete`) require explicit `--yes` and support `--dry-run` preview.
+
 Deletion needs authorization for the specific Profile and `ppilot browser profile delete "isolated:ID" --yes --json`. A request to stop or finish a browser task is not deletion authorization. Do not edit registry JSON or move Profile directories manually.
 
 `PROFILEPILOT_APP_NOT_RUNNING` means restore the app and retry status. `PROFILE_NAME_AMBIGUOUS` means list and select an ID. `PROFILE_CLI_MANAGED_ONLY` means the target Profile is query-only. `PROFILE_IMPORT_NATIVE_REQUIRED` means `import` requires a native system Profile source (use `clone` for isolated Profiles). Preserve occupied Profiles; do not steal an Agent session. Ending a browser session and stopping its Profile are separate operations.

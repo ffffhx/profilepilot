@@ -158,6 +158,26 @@ export function readBrowserGatewayControlToken(homeDir?: string, env: NodeJS.Pro
   }
 }
 
+export const BROWSER_GATEWAY_START_GENERATION_ENV = "PROFILEPILOT_GATEWAY_START_GENERATION";
+
+export function browserGatewayShutdownGenerationPath(homeDir?: string, env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(browserGatewayRoot(homeDir, env), "shutdown.generation");
+}
+
+/**
+ * Counts orderly Gateway shutdowns. A starter records the value it saw when it
+ * was requested; a daemon that only reaches the lock after a later shutdown is
+ * left over from before that shutdown and must not bring the Gateway back.
+ */
+export function readBrowserGatewayShutdownGeneration(homeDir?: string, env: NodeJS.ProcessEnv = process.env): number {
+  try {
+    const value = Number(readFileSync(browserGatewayShutdownGenerationPath(homeDir, env), "utf8").trim());
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
 export function browserGatewayDaemonIdentityPath(sessionId: string, homeDir?: string): string {
   const safeSession = safeGatewayId(sessionId, "sessionId");
   return path.join(browserGatewayRoot(homeDir), "agent-daemons", `${safeSession}.id`);
@@ -437,7 +457,10 @@ async function startBrowserGateway(options: GatewayStartOptions): Promise<Gatewa
         ...effectiveEnv,
         HOME: homeDir,
         ELECTRON_RUN_AS_NODE: "1",
-        PROFILEPILOT_GATEWAY_HOME: homeDir
+        PROFILEPILOT_GATEWAY_HOME: homeDir,
+        // Read per launch: a retry after a shutdown is a new request, while a
+        // starter still booting from before that shutdown stays superseded.
+        [BROWSER_GATEWAY_START_GENERATION_ENV]: String(readBrowserGatewayShutdownGeneration(homeDir))
       }
     });
     child.once("error", error => { spawnError = error; });

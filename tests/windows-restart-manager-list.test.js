@@ -19,7 +19,9 @@ async function embeddedSource(strict) {
   const module = { exports: {} };
   const requireStub = id => id === 'node:child_process' ? { execFile }
     : id === './windows-sampler' ? { sampleWindowsProcesses: () => assert.fail('Unexpected sampler'), sampleWindowsFileLocks: () => assert.fail('Unexpected sampler') }
-    : id === './profile-process-change' || id === './windows-sampler-protocol' ? require('./cli-test-build.cjs').loadCli(`src/main/${id.slice(2)}.ts`) : require(id);
+    : id === './profile-process-change' || id === './windows-sampler-protocol' ? require('./cli-test-build.cjs').loadCli(`src/main/${id.slice(2)}.ts`)
+    // Other relative imports (JSON data) resolve from the source file, not from tests/.
+    : id.startsWith('.') ? require(path.resolve(path.dirname(file), id)) : require(id);
   vm.runInThisContext(`(function(require,module,exports,process){${code}\n})`, { filename: file })(
     requireStub, module, module.exports, { platform: 'win32', env: {} });
   await module.exports.findWindowsProcessesLockingPaths(['C:\\OwnedFixture\\file'], { strict });

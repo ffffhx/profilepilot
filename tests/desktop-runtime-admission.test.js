@@ -46,18 +46,31 @@ test('provider sampling time cannot be refreshed after a slow collection', async
   assert.equal(result.status, 'unknown'); assert.ok(result.gaps.includes('catalog:stale_snapshot'));
 });
 
-test('a timed-out process scan is not stacked by subsequent admission requests', async () => {
+test('a timed-out process scan is not stacked by subsequent admission requests', async t => {
+  // The deadline is driven by hand. With a real 10 ms timer, a busy runner can
+  // expire the last request before its scan result is delivered.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let now = Date.now();
+  const turn = () => new Promise(done => setImmediate(done));
+  const expire = async pending => {
+    let settled = false;
+    pending.then(() => { settled = true; }, () => { settled = true; });
+    while (!settled) { now += 10; t.mock.timers.tick(10); await turn(); }
+    return pending;
+  };
   const options = empty(); let scans = 0, resolve;
-  options.timeoutMs = 10;
+  options.now = () => now; options.timeoutMs = 10;
   options.catalog = () => { scans++; return new Promise(done => { resolve = done; }); };
   const admit = createRuntimeDesktopAdmission(options);
-  assert.equal((await admit({ pid: 20 })).status, 'unknown');
-  assert.equal((await admit({ pid: 20 })).status, 'unknown');
+  const first = admit({ pid: 20 });
+  while (!scans) await turn(); // expire only once the scan is in flight
+  assert.equal((await expire(first)).status, 'unknown');
+  assert.equal((await expire(admit({ pid: 20 }))).status, 'unknown');
   assert.equal(scans, 1);
-  resolve(catalog());
-  await new Promise(done => setImmediate(done));
-  const next = admit({ pid: 20 }); await new Promise(done => setImmediate(done));
-  assert.equal(scans, 2); resolve(catalog());
+  resolve(catalog(now));
+  await turn();
+  const next = admit({ pid: 20 }); await turn();
+  assert.equal(scans, 2); resolve(catalog(now));
   assert.equal((await next).status, 'unmanaged');
 });
 

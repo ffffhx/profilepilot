@@ -8,6 +8,7 @@ const net = require('node:net');
 const { spawn } = require('node:child_process');
 const { buildSync } = require('esbuild');
 const { loadCli } = require('./cli-test-build.cjs');
+const { fixtureHomeEnv } = require('./helpers/fixture-home.cjs');
 const { BROWSER_SERVICE_VERSION } = loadCli('src/main/browser-service/connection.ts');
 const { browserGatewaySocketPath, BROWSER_GATEWAY_PROTOCOL_VERSION } = loadCli('src/main/browser-gateway-client.ts');
 const { writeAgentBrowserRuntimeProfilesSync } = loadCli('src/main/agent-browser-lease.ts');
@@ -62,7 +63,7 @@ async function fixture(t) {
   // Register cleanup before listening: a failed listen must not leave the HTTP server open and hang the file.
   t.after(async () => { await Promise.all([new Promise(resolve => server.close(resolve)), new Promise(resolve => gateway.close(resolve))]); fs.rmSync(root, { recursive: true, force: true }); });
   await new Promise((resolve, reject) => { gateway.once('error', reject); gateway.listen(browserGatewaySocketPath(root), resolve); });
-  const env = { ...process.env, HOME: root, NODE_PATH: path.resolve('node_modules'), PROFILEPILOT_MANAGEMENT_ROOT: management, AGENT_BROWSER_SOCKET_DIR: engineRoot, PROFILEPILOT_CONTROL_TRACE_FD: undefined };
+  const env = { ...process.env, ...fixtureHomeEnv(root), NODE_PATH: path.resolve('node_modules'), PROFILEPILOT_MANAGEMENT_ROOT: management, AGENT_BROWSER_SOCKET_DIR: engineRoot, PROFILEPILOT_CONTROL_TRACE_FD: undefined };
   const run = (args, input) => new Promise(resolve => {
     const child = spawn(process.execPath, [cli, '--task-kind', 'verification', '--task-id', 'private-task-value', 'browser', ...args], { env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '', stderr = ''; child.stdout.on('data', x => stdout += x); child.stderr.on('data', x => stderr += x); child.stdin.end(input);

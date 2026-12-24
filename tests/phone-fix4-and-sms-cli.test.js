@@ -10,6 +10,7 @@ const { randomUUID } = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { setTimeout: delay } = require('node:timers/promises');
 const { loadCli } = require('./cli-test-build.cjs');
+const { fixtureTempDir } = require('./helpers/fixture-home.cjs');
 
 const { IphoneUsb } = loadCli('src/main/phones/iphone-usb.ts');
 const { findXcode, prepareXcodeRunner } = loadCli('src/main/phones/iphone-xcode.ts');
@@ -25,10 +26,10 @@ const { runPhoneSmsCli, parseSmsSince, parseSmsTimeout } = loadCli('src/main/pho
 
 const UDID = '00008110-0011223344556677';
 
-function mkTempDir(t, prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
+// Removed after the whole file: a test's close() hooks must run before the
+// directory goes away, or Windows refuses to delete the still-open databases.
+function mkTempDir(_t, prefix) {
+  return fixtureTempDir(prefix);
 }
 
 // ---------- Fix #4A: iphone-usb.ts SIGKILL escalation + Windows process-tree kill + runner cleanup ----------

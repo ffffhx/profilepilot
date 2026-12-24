@@ -652,7 +652,13 @@ test("Feat #3.1: launchChrome and launchBrowser pass open -gna / -na on macOS an
     args: ["-na", "Google Chrome", "--args", "--user-data-dir=/tmp/fg"]
   });
 
-  // macOS: launchBrowser with chrome & explicit background option
+  // macOS: launchBrowser with chrome & explicit background option. This path
+  // first checks that Chrome is installed; answer for the app bundle here so
+  // the test does not depend on the host (a Windows runner has no /Applications).
+  const nodeFs = require("node:fs");
+  const hostExistsSync = nodeFs.existsSync;
+  const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+  t.mock.method(nodeFs, "existsSync", (candidate) => candidate === macChrome || hostExistsSync(candidate));
   await chromeLaunch.launchBrowser(["--user-data-dir=/tmp/bg2"], "chrome", { background: true, env: {} });
   assert.deepEqual(execCalls.at(-1), {
     cmd: "open",

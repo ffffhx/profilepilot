@@ -224,8 +224,10 @@ function makeIntegratedService(t, options = {}) {
 // P0-1: PROFILEPILOT_HOME & real UID home fallback when $HOME is overridden
 // ============================================================================
 test("P0-1: resolveProfilePilotHome prioritizes PROFILEPILOT_HOME and falls back to real UID home when $HOME lacks .profilepilot", () => {
-  const fakeHome = "/tmp/fake-agy-home";
-  const realHome = "/Users/real-owner";
+  // Resolved up front: on Windows the resolver turns these into drive-qualified
+  // paths, and the fake filesystem below must be keyed the same way.
+  const fakeHome = path.resolve("/tmp/fake-agy-home");
+  const realHome = path.resolve("/Users/real-owner");
   const existing = new Set([path.join(realHome, ".profilepilot")]);
   const exists = target => existing.has(target);
 

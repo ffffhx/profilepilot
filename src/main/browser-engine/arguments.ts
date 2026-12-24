@@ -129,7 +129,8 @@ console | errors [--filter TEXT --level error --since N --limit N --clear]
 dialog accept [TEXT] | dialog dismiss
 set viewport W H | set geo LAT LON | set offline on|off
 set headers JSON | set credentials USER PASSWORD | set media dark|light
-state save|load PATH | console | errors | trace start|stop [PATH]
+state save PATH | state load PATH [--replace] (merges by default; --replace clears existing cookies first)
+console | errors | trace start|stop [PATH]
 batch --stdin | batch "COMMAND"...
 All refs belong to the latest snapshot and are invalidated by navigation.
 Control: ppilot browser ... status|handoff|resume|complete|release

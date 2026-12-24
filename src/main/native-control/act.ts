@@ -40,6 +40,7 @@ function toActCandidates(observation: BrowserObservation): BrowserActCandidate[]
       inputType: candidate.inputType,
       kind: candidate.kind,
       offscreen: candidate.offscreen,
+      ...(candidate.hint ? { hint: candidate.hint } : {}),
       ...(typeof extra.visible === "boolean" ? { visible: extra.visible } : {})
     };
   });

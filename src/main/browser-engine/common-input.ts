@@ -70,7 +70,8 @@ export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin 
   if (!["observe", "action", "act"].includes(verb) && !(["read", "pointer"].includes(verb) && hasJsonParamFlag)) {
     return args;
   }
-  let payload: string | undefined, output: string | undefined;
+  let payload: string | undefined, output: string | undefined, rootSelector: string | undefined;
+  let deltaFlag = false;
   const invalid = (reason: string): never => { throw new EngineError(reason, "BROWSER_INVALID_ARGUMENTS"); };
   for (let i = 1; i < args.length; i++) {
     const split = args[i].indexOf("=");
@@ -84,18 +85,57 @@ export function normalizeCommonInput(args: string[], cwd = process.cwd(), stdin 
       if (payload !== undefined) invalid("只选择一种 JSON 输入方式。");
       try { payload = flag === "--params-stdin" ? stdin() : flag === "--params-file" ? readFileSync(path.resolve(cwd, value()), "utf8") : value(); }
       catch { invalid("无法读取参数文件或标准输入，请检查路径和权限。"); }
-    } else if (flag === "--output" && verb === "observe") output = path.resolve(cwd, value());
-    else invalid(`不支持 ${verb} 参数 ${flag}。`);
+    } else if ((flag === "--output" || flag === "--out") && verb === "observe") {
+      if (output !== undefined) invalid("不要同时指定多个 --output / --out。");
+      output = path.resolve(cwd, value());
+    } else if (flag === "--root" && verb === "observe") {
+      if (rootSelector !== undefined) invalid("不要重复指定 --root。");
+      rootSelector = value();
+    } else if ((flag === "--delta" || flag === "--diff") && ["observe", "action", "act"].includes(verb)) {
+      if (split >= 0) invalid(`${flag} 不接受参数值。`);
+      deltaFlag = true;
+    } else invalid(`不支持 ${verb} 参数 ${flag}。`);
   }
   if ((verb === "action" || verb === "act" || verb === "pointer") && payload === undefined) invalid(`${verb} 需要 --params-file、--params-stdin 或 --params。`);
   if ((payload?.length || 0) > 4 * 1024 * 1024) invalid("JSON 输入过大。");
   let input: any;
   try { input = JSON.parse((payload || "{}").replace(/^\uFEFF/, "")); } catch { invalid("参数必须是有效的 UTF-8 JSON。"); }
-  if (verb === "action") input = parseCommonBrowserAction(input);
-  else if (verb === "act") input = parseBrowserActInput(input);
-  else if (verb === "observe") {
+  if (verb === "action") {
+    input = parseCommonBrowserAction(input);
+    if (deltaFlag) {
+      if (input.delta === false) invalid("action 不能同时传入 --delta/--diff 与 delta:false。");
+      input.delta = true;
+    }
+  } else if (verb === "act") {
+    input = parseBrowserActInput(input);
+    if (deltaFlag) {
+      if (input.delta === false) invalid("act 不能同时传入 --delta/--diff 与 delta:false。");
+      input.delta = true;
+    }
+  } else if (verb === "observe") {
     if (!input || typeof input !== "object" || Array.isArray(input) ||
-      Object.keys(input).some(key => key !== "screenshot") || (input.screenshot !== undefined && typeof input.screenshot !== "boolean")) invalid("observe 仅接受可选的布尔值 screenshot。");
+      Object.keys(input).some(key => !["screenshot", "delta", "diff", "root"].includes(key)) ||
+      (input.screenshot !== undefined && typeof input.screenshot !== "boolean") ||
+      (input.delta !== undefined && typeof input.delta !== "boolean") ||
+      (input.diff !== undefined && typeof input.diff !== "boolean") ||
+      (input.root !== undefined && (typeof input.root !== "string" || !input.root.trim() || input.root.length > 2000))) {
+      invalid("observe 仅接受可选的 screenshot(boolean)、delta/diff(boolean) 和 root(CSS|@ref)。");
+    }
+    if (typeof input.delta === "boolean" && typeof input.diff === "boolean" && input.delta !== input.diff) {
+      invalid("observe 不能同时传入不一致的 delta 与 diff。");
+    }
+    const normalizedDelta = typeof input.delta === "boolean" ? input.delta : typeof input.diff === "boolean" ? input.diff : undefined;
+    if (deltaFlag && normalizedDelta === false) invalid("observe 不能同时传入 --delta/--diff 与 delta:false/diff:false。");
+    if (rootSelector !== undefined && input.root !== undefined && input.root.trim() !== rootSelector.trim()) {
+      invalid("observe 不能同时传入不一致的 --root 与 params.root。");
+    }
+    const normalizedRoot = (rootSelector ?? input.root)?.trim();
+    const cleaned: Record<string, unknown> = {};
+    if (input.screenshot !== undefined) cleaned.screenshot = input.screenshot;
+    if (deltaFlag || normalizedDelta === true) cleaned.delta = true;
+    else if (normalizedDelta === false) cleaned.delta = false;
+    if (normalizedRoot) cleaned.root = normalizedRoot;
+    input = cleaned;
   } else if (!input || typeof input !== "object" || Array.isArray(input)) {
     invalid(`${verb} 参数必须是 JSON 对象。`);
   }

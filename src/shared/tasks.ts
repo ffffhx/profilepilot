@@ -37,6 +37,7 @@ export interface BrowserObservation {
   page?: { frameId?: string; nextCursor?: string; totalControls: number; totalText: number; offset: number; textOffset: number; query?: string };
   frames?: Array<{ id: string; parentId?: string; url: string; name?: string; oopif: boolean }>;
   version: string; fingerprint: string; at: string; url: string; title: string;
+  root?: string;
   snapshot: string; screenshotPath?: string; screenshotDataUrl?: string; account: string;
   jev?: JevAssessment;
   viewport?: { width: number; height: number; x: number; y: number; scrollWidth: number; scrollHeight: number };
@@ -50,6 +51,7 @@ export interface BrowserCandidate {
   submit?: boolean;
   href?: string;
   offscreen?: boolean;
+  hint?: string;
 }
 export interface BrowserAction {
   kind: "open" | "click" | "hover" | "fill" | "select" | "check" | "uncheck" | "press" | "scroll" | "upload" | "download" | "back" | "switch_tab" | "close_tab";

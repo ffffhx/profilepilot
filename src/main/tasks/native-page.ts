@@ -311,17 +311,24 @@ export class NativePage {
       }
     } finally { await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {}); }
   }
-  reobserve(task: BrowserTask): Promise<NativeObservation> {
-    return this.recoverFrameRead(task, () => this.reobserveOnce(task));
+  reobserve(task: BrowserTask, options: { root?: string } = {}): Promise<NativeObservation> {
+    return this.recoverFrameRead(task, () => this.reobserveOnce(task, options));
   }
-  private async reobserveOnce(task: BrowserTask): Promise<NativeObservation> {
+  private async reobserveOnce(task: BrowserTask, options: { root?: string } = {}): Promise<NativeObservation> {
     const state = await this.discover(task);
     let prior = task.observation as NativeObservation | undefined;
     const binding = prior?.fast?.native, frame = binding && state.frames.get(binding.frameId);
     if (!binding || !frame || binding.generation !== state.generation || binding.url !== frame.url || binding.loaderId !== frame.loaderId || binding.session !== frame.session) prior = undefined;
     const selection = state.selection;
-    const range = prior?.fast?.slice || selection?.slice;
-    return this.observeOnce(task, { frameId: prior?.fast?.native?.frameId || selection?.frameId }, prior?.fast?.native ? { ...range, refs: Object.values(prior.fast.native.refs) } : range, true);
+    const baseRange = prior?.fast?.slice || selection?.slice;
+    const cleanRange = baseRange ? { ...baseRange, root: undefined, rootRef: undefined } : undefined;
+    const requestedRoot = options.root;
+    const nextRange = requestedRoot
+      ? { ...cleanRange, root: requestedRoot }
+      : prior?.fast?.native
+        ? { ...cleanRange, refs: Object.values(prior.fast.native.refs) }
+        : cleanRange;
+    return this.observeOnce(task, { frameId: prior?.fast?.native?.frameId || selection?.frameId, ...(requestedRoot ? { root: requestedRoot } : {}) }, nextRange, true);
   }
   observe(task: BrowserTask, options: PageReadOptions = {}, range?: PageSlice, fallbackToRoot = false): Promise<NativeObservation> {
     return this.recoverFrameRead(task, () => this.observeOnce(task, options, range, fallbackToRoot));
@@ -337,7 +344,38 @@ export class NativePage {
     }
     const frame = (frameId ? state.frames.get(frameId) : undefined) || ((!frameId || fallbackToRoot) ? [...state.frames.values()].find(f => !f.parentId) : undefined);
     if (!frame) throw new Error("frame 已移除或无法访问，请重新读取 frame 列表。");
-    const observation: NativeObservation = await this.scoped(task, frame).observe(task, { ...options, cursor }, frameId && frame.id !== frameId ? undefined : range);
+    let effectiveRange = frameId && frame.id !== frameId ? undefined : range;
+    const requestedRoot = options.root ?? effectiveRange?.root;
+    if (requestedRoot && /^@(?:e\d+|f\d+e\d+)$/.test(requestedRoot)) {
+      const globalRef = requestedRoot.slice(1);
+      const priorObs = task.observation as NativeObservation | undefined;
+      const priorBinding = priorObs?.fast?.native;
+      let localRef: string | undefined;
+      if (priorBinding && priorBinding.frameId === frame.id && priorBinding.generation === state.generation) {
+        localRef = priorBinding.refs[globalRef];
+      }
+      if (!localRef) {
+        for (const [key, mappedGlobal] of state.refs.entries()) {
+          if (mappedGlobal === globalRef && key.startsWith(`${frame.id}\0`)) {
+            const parts = key.split("\0");
+            if (parts.length >= 3) {
+              localRef = parts[2];
+              break;
+            }
+          }
+        }
+      }
+      if (!localRef) {
+        throw Object.assign(
+          new Error(`无法解析 --root 引用 ${requestedRoot}：引用不存在、已失效或不属于当前观察，请先重新 observe。`),
+          { code: "NATIVE_ELEMENT_NOT_FOUND", root: requestedRoot, reason: "ref-not-found" }
+        );
+      }
+      effectiveRange = { ...(effectiveRange || {}), root: requestedRoot, rootRef: localRef };
+    } else if (requestedRoot) {
+      effectiveRange = { ...(effectiveRange || {}), root: requestedRoot };
+    }
+    const observation: NativeObservation = await this.scoped(task, frame).observe(task, { ...options, cursor }, effectiveRange);
     const refs: Record<string, string> = {};
     for (const candidate of observation.fast!.candidates) {
       const local = candidate.ref, key = `${frame.id}\0${observation.fast!.document}\0${local}`;
@@ -354,7 +392,7 @@ export class NativePage {
     guard[5] = { ...guard[5], focusedRef: reverse.get(guard[5]?.focusedRef), frame: { id: frame.id, session: frame.session, generation: state.generation, loaderId: frame.loaderId } };
     observation.fast!.guard = JSON.stringify(guard);
     observation.fast!.native = { frameId: frame.id, context: frame.context!, session: frame.session, generation: state.generation, refs, localGuard, url: frame.url, loaderId: frame.loaderId };
-    state.selection = { frameId: frame.id, url: frame.url, loaderId: frame.loaderId, slice: observation.fast!.slice };
+    state.selection = { frameId: frame.id, url: frame.url, loaderId: frame.loaderId, slice: observation.fast!.slice ? { ...observation.fast!.slice, root: undefined, rootRef: undefined } : undefined };
     observation.frames = [...state.frames.values()].map(({ id, parentId, name, url, oopif }) => ({ id, parentId, name, url, oopif }));
     observation.page!.frameId = frame.id;
     if (observation.page!.nextCursor) observation.page!.nextCursor = Buffer.from(JSON.stringify({ generation: state.generation, frameId: frame.id, cursor: observation.page!.nextCursor })).toString("base64url");

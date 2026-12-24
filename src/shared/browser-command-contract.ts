@@ -11,9 +11,9 @@ const common: Record<string, CommandContract> = {
   ...lifecycle,
   schema: { usage: "schema [COMMAND]", description: "本地输出当前连接的命令契约；不会连接或操作浏览器。" },
   capabilities: { usage: "capabilities [COMMAND]", description: "本地输出当前连接的能力契约；实际准备状态请运行 doctor。" },
-  observe: { usage: "observe [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
-  action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
-  act: { usage: "act --params-file ACT.json | act --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
+  observe: { usage: "observe [--delta|--diff] [--root CSS|@ref] [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面（或指定 --root 子树）及 version/ref；unnamed/重复控件自动附带 disambiguation hint，--delta/--diff 返回相对上次 observationVersion 的增量差异或 unchanged。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
+  action: { usage: "action [--delta|--diff] --params-file ACTION.json | action [--delta|--diff] --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放，--delta/--diff 可让动作后观察返回增量差异。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
+  act: { usage: "act [--delta|--diff] --params-file ACT.json | act [--delta|--diff] --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放，--delta/--diff 可让动作后观察返回增量差异。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   "fill-secret": {
     usage: "fill-secret REF --secret ALIAS [--totp] [--clear] [--submit]",
@@ -52,7 +52,7 @@ const extension: Record<string, CommandContract> = {
 const gateway: Record<string, CommandContract> = {
   ...common,
   cdp: { usage: "cdp call METHOD [--target TARGET_ID] [--params JSON | --params-stdin]", description: "在当前授权 Gateway 目标内执行受限 CDP。", note: "运行 cdp capabilities 查看允许的协议域；不确定写操作结果时检查状态，不重放。" },
-  snapshot: { usage: "snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta 返回与上一次快照的紧凑差异。" },
+  snapshot: { usage: "snapshot [-i] [-c] [--delta|--diff] [-d DEPTH] [-s SELECTOR] [--root CSS|@ref]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta/--diff 返回与上一次快照的紧凑差异，--root 限定子树范围。" },
   screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前页面截图；支持 --annotate 引用标注、元素裁剪+留白（--selector/--container/--context-padding）与基于真实 DOM 的 Figma 风格红线测量标注（--redline），截图后自动清理覆盖层。" },
   record: {
     usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]",

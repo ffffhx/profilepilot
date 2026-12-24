@@ -70,12 +70,16 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   observe | read                 Read DOM and versioned element refs
   sites                          List site adapters and their input schemas
   site --params-file PATH        {operation:"zhihu.hot",params:{limit:10}}
-  observe [--output|--out PATH] [--allow-activate]
-                                 Save PNG and return matching version/refs/path
-  action --params JSON           BrowserAction with current observation version
-  act --params JSON              Observation-version & visibility gated action (at most 1 non-execution relocate)
-  click REF [--version VER]      Shortcut for action {kind:"click"} using latest/explicit ref
-  fill REF TEXT [--version VER]  Shortcut for action {kind:"fill"} using latest/explicit ref
+  observe [--delta|--diff] [--root CSS|@ref] [--output|--out PATH] [--allow-activate]
+                                 Read DOM/version/refs (optional delta hunks, subtree scope, PNG capture)
+  action [--delta|--diff] --params JSON
+                                 BrowserAction with current observation version
+  act [--delta|--diff] --params JSON
+                                 Observation-version & visibility gated action (at most 1 non-execution relocate)
+  click REF [--version VER] [--delta|--diff]
+                                 Shortcut for action {kind:"click"} using latest/explicit ref
+  fill REF TEXT [--version VER] [--delta|--diff]
+                                 Shortcut for action {kind:"fill"} using latest/explicit ref
   fill-secret REF --secret ALIAS [--totp] [--clear] [--submit] [--version VER]
                                  Resolve vault secret inside local Browser Service and type via real keystrokes (zero plaintext in CLI)
   pointer --params JSON          Coordinates from a screenshot observation
@@ -183,9 +187,34 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     process.stdout.write(JSON.stringify({ ok: true, result }) + '\n'); return 0;
   }
   const args = [...argv];
+  // Extract a leading --root (before the command verb) as the browser service
+  // data directory so `observe --root <CSS|@ref>` can unambiguously use --root
+  // after `observe` for subtree-scoped observation.
+  const LEADING_VALUE_FLAGS = new Set([
+    "--profile", "--session", "--root", "--request-id", "--output", "--out",
+    "--cdp-session", "--tab", "--window-width", "--window-height", "--controller",
+    "--task", "--ttl", "--params", "--params-file"
+  ]);
+  let verbIndex = -1;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg.startsWith("-")) { verbIndex = i; break; }
+    const eq = arg.indexOf("=");
+    const name = eq < 0 ? arg : arg.slice(0, eq);
+    if (eq < 0 && LEADING_VALUE_FLAGS.has(name) && i + 1 < args.length) i++;
+  }
+  const leadingVerb = verbIndex >= 0 ? args[verbIndex] : undefined;
+  let root: string | undefined;
+  if (leadingVerb === "observe") {
+    const prefix = args.slice(0, verbIndex);
+    root = takeLongFlag(prefix, "--root", { onError: invalidInput, missingMessage: "--root 需要参数。" });
+    args.splice(0, verbIndex, ...prefix);
+  }
   const flag = (name: string): string | undefined => takeLongFlag(args, name, { onError: invalidInput, missingMessage: `${name} 需要参数。` });
   const boolean = (name: string): boolean => takeBooleanFlag(args, name, invalidInput);
-  const profileId = flag("--profile"), sessionId = flag("--session"), root = flag("--root"), requestId = flag("--request-id") || randomUUID();
+  const profileId = flag("--profile"), sessionId = flag("--session");
+  if (leadingVerb !== "observe") root = flag("--root");
+  const requestId = flag("--request-id") || randomUUID();
   const outputFlag = flag("--output"), outFlag = flag("--out");
   if (outputFlag !== undefined && outFlag !== undefined) invalidInput("不要同时指定 --output 和 --out。");
   let output = outputFlag ?? outFlag;
@@ -195,6 +224,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   const strictBackgroundOn = boolean("--strict-background");
   const strictBackgroundOff = boolean("--no-strict-background");
   if (strictBackgroundOn && strictBackgroundOff) invalidInput("不要同时指定 --strict-background 和 --no-strict-background。");
+  const deltaFlag = boolean("--delta"), diffFlag = boolean("--diff");
+  const deltaRequested = deltaFlag || diffFlag;
   const controller = flag("--controller"), task = flag("--task"), ttl = flag("--ttl");
   const closeCreatedTabs = boolean("--close-created-tabs"), ungroup = boolean("--ungroup");
   const inline = flag("--params"), file = flag("--params-file"), stdin = boolean("--params-stdin");
@@ -207,6 +238,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
   if (allowActivate && !["screenshot", "observe", "cdp"].includes(method || "")) {
     invalidInput("--allow-activate 仅用于 screenshot、observe 或 cdp。");
+  }
+  if (deltaRequested && !["observe", "action", "act", "click", "fill"].includes(method || "")) {
+    invalidInput("--delta / --diff 仅用于 observe、action、act、click 或 fill。");
   }
   if ((closeCreatedTabs || ungroup) && !["complete", "release", "tabs.cleanup"].includes(method || "")) {
     invalidInput("--close-created-tabs 和 --ungroup 仅用于 complete、release 或 tabs cleanup。");
@@ -360,6 +394,14 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       title: redlineTitle ?? (typeof params.redlineTitle === "string" ? params.redlineTitle : undefined)
     }, invalidInput);
     if (redlineSpec) params.redline = redlineSpec;
+  } else if (method === "observe") {
+    const observeRoot = takeLongFlag(args, "--root", { onError: invalidInput, missingMessage: "--root 需要 CSS 选择器或 @ref。" });
+    params = readParams(inline, file, stdin);
+    if (args.length) invalidInput(`未知参数：${args.join(" ")}。运行 ppilot browser observe --help 查看当前连接的用法。`);
+    if (observeRoot !== undefined) {
+      if (params.root !== undefined && params.root !== observeRoot) invalidInput("observe 不能同时指定不一致的 --root 和 params.root。");
+      params.root = observeRoot;
+    }
   } else if (method === "record") {
     params = readParams(inline, file, stdin);
     applyExtensionRecordCliArgs(args, params, output, invalidInput);
@@ -395,6 +437,12 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
   }
   if (allowActivate && (method === "screenshot" || method === "observe" || method === "cdp")) {
     params.allowActivate = true;
+  }
+  if (deltaRequested) {
+    if (params.delta === false || params.diff === false) invalidInput(`${method} 不能同时传入 --delta/--diff 与 delta:false/diff:false。`);
+    params.delta = true;
+  } else if (params.diff === true && params.delta === undefined) {
+    params.delta = true;
   }
   if (output && method === "observe") {
     if (params.screenshot === false) invalidInput("observe --output 需要截图，不能同时指定 screenshot:false。");

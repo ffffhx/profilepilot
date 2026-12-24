@@ -8,6 +8,14 @@ import type { DomCandidate } from "../tasks/fast-browser";
 import { NativeControlError, nativeControlError } from "./errors";
 import { controlRecovery } from "../../shared/control-recovery";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
+import {
+  buildDeltaBaseline,
+  computeObservationDelta,
+  DEFAULT_DELTA_BASELINE_TTL_MS,
+  type ObservationDeltaBaseline,
+  type ObservationDeltaCandidate,
+  type ObservationDeltaFallbackReason
+} from "../../shared/observation-delta";
 import { writeControlTrace } from "../control-trace";
 import { isNativeControlMethod } from "./protocol";
 import { nativeExtensionReady, NATIVE_EXTENSION_UPDATE_MESSAGE } from "../tasks/native-compatibility";
@@ -49,6 +57,8 @@ interface Session {
   recorderTab?: number;
   task: BrowserTask;
   observationGeneration: number;
+  lastObservationBaseline?: ObservationDeltaBaseline;
+  baselineInvalidatedReason?: ObservationDeltaFallbackReason;
   queue: Promise<unknown>;
   epoch: number;
   ending: boolean;
@@ -118,12 +128,31 @@ export function publicNativeObservation(observation: BrowserObservation, snapsho
   const gen = Number.isSafeInteger(snapshotGeneration) && Number(snapshotGeneration) > 0 ? { snapshotGeneration } : {};
   if (!fast) return { ...result, ...gen };
   return { ...result, ...gen, fast: { candidates: fast.candidates.map(candidate => {
-    const { ref, role, label, kind, value, checked, multiple, selectedValues, inputType, options, submit, href, offscreen } = candidate;
+    const { ref, role, label, kind, value, checked, multiple, selectedValues, inputType, options, submit, href, offscreen, hint } = candidate;
     const dom = (candidate as DomCandidate).dom;
     const semantics = dom ? { effect: dom.effect, enterEffect: dom.enterEffect, search: dom.search, popup: dom.popup,
       toggle: dom.toggle, download: dom.download, command: dom.command } : undefined;
-    return { ref, role, label, kind, value, checked, multiple, selectedValues: selectedValues?.slice(), inputType, options: options?.map(option => ({ ...option })), submit, href, offscreen, semantics };
+    return { ref, role, label, kind, value, checked, multiple, selectedValues: selectedValues?.slice(), inputType, options: options?.map(option => ({ ...option })), submit, href, offscreen, ...(hint ? { hint } : {}), semantics };
   }) } };
+}
+function parseDeltaFlag(params: Record<string, unknown>, label: string): boolean {
+  if (params.delta !== undefined && typeof params.delta !== "boolean") {
+    throw new NativeControlError("NATIVE_INVALID_REQUEST", `${label}.delta 必须是布尔值。`);
+  }
+  if (params.diff !== undefined && typeof params.diff !== "boolean") {
+    throw new NativeControlError("NATIVE_INVALID_REQUEST", `${label}.diff 必须是布尔值。`);
+  }
+  if (typeof params.delta === "boolean" && typeof params.diff === "boolean" && params.delta !== params.diff) {
+    throw new NativeControlError("NATIVE_INVALID_REQUEST", `${label} 不能同时传入不一致的 delta 与 diff。`);
+  }
+  return params.delta === true || params.diff === true;
+}
+function parseObserveRoot(params: Record<string, unknown>): string | undefined {
+  if (params.root === undefined) return undefined;
+  if (typeof params.root !== "string" || !params.root.trim() || params.root.length > 2000) {
+    throw new NativeControlError("NATIVE_INVALID_REQUEST", "observe.root 必须是非空 CSS 选择器或 @ref（不超过 2000 字符）。");
+  }
+  return params.root.trim();
 }
 export class NativeControlService {
   private readonly browser: NativeBrowser;
@@ -137,6 +166,7 @@ export class NativeControlService {
   private readonly receiptTtlMs: number;
   private readonly defaultClaimTtlMs: number;
   private readonly defaultStrictBackground: boolean;
+  private readonly deltaBaselineTtlMs: number;
   private readonly now: () => number;
   private readonly activeSessionStorage = new AsyncLocalStorage<string>();
   private readonly expiring = new Set<Promise<void>>();
@@ -151,7 +181,7 @@ export class NativeControlService {
   constructor(
     private readonly bridge: NativeBrowserBridge,
     private readonly root: string,
-    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; strictBackground?: boolean; now?: () => number; browserCdp?: BrowserCdpRouterOptions; vaultStore?: VaultStore } = {}
+    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; strictBackground?: boolean; deltaBaselineTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions; vaultStore?: VaultStore } = {}
   ) {
     this.vaultStore = options.vaultStore ?? new VaultStore();
     this.receiptLimit =
@@ -167,6 +197,10 @@ export class NativeControlService {
         ? Number(options.defaultClaimTtlMs)
         : DEFAULT_CLAIM_TTL_MS;
     this.defaultStrictBackground = options.strictBackground !== false;
+    this.deltaBaselineTtlMs =
+      Number.isFinite(options.deltaBaselineTtlMs) && Number(options.deltaBaselineTtlMs) >= 0
+        ? Number(options.deltaBaselineTtlMs)
+        : DEFAULT_DELTA_BASELINE_TTL_MS;
     this.now = typeof options.now === "function" ? options.now : Date.now;
     this.browserCdp = new NativeBrowserCdpRouter(options.browserCdp);
     const scopedBridge: NativeBrowserTransport = {
@@ -517,7 +551,10 @@ export class NativeControlService {
     // Repeated user-state publications must not cancel a later explicit resume.
     if ((previous.connected && !next.connected) || (previous.owned && !next.owned) ||
         (previous.agent && !next.agent) || (!previous.paused && next.paused) ||
-        (previous.generation !== undefined && previous.generation !== next.generation)) session.epoch++;
+        (previous.generation !== undefined && previous.generation !== next.generation)) {
+      session.epoch++;
+      session.baselineInvalidatedReason = "control-changed";
+    }
     session.control = next;
     if (session.debug && (session.debugEpoch !== session.epoch || session.debugTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {session.debug.suspend('control-or-tab-changed');session.debugFrames?.clear();}
     if (session.recorder?.isActive() && (session.recorderTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {
@@ -938,6 +975,7 @@ export class NativeControlService {
       }
       if (method === "control") {
         task.observation = undefined;
+        session.baselineInvalidatedReason = "control-changed";
         await this.browser.control(task, params.action, resumeGeneration);
         const latestState = this.bridge.states().find(s => s.profileId === task.profileId);
         this.updateControlState(session, latestState);
@@ -966,22 +1004,139 @@ export class NativeControlService {
         const events = selected.slice(0, limit);
         return { events, cursor: events.at(-1)?.cursor ?? this.cursor, hasMore: selected.length > events.length, dropped: since < (this.events[0]?.cursor || this.cursor + 1) - 1 };
       }
+      const formatObservedPayload = (
+        observation: BrowserObservation,
+        options: {
+          delta: boolean;
+          priorBaseline?: ObservationDeltaBaseline;
+          priorInvalidatedReason?: ObservationDeltaFallbackReason;
+        }
+      ): unknown => {
+        const pub = publicNativeObservation(observation, session.observationGeneration) as Record<string, any>;
+        const publicCandidates: ObservationDeltaCandidate[] = Array.isArray(pub?.fast?.candidates)
+          ? pub.fast.candidates
+          : [];
+        const documentKey = observation.fast?.document
+          ? `${observation.page?.frameId || ""}:${observation.fast.document}`
+          : undefined;
+        const nextBaseline = buildDeltaBaseline({
+          observationVersion: observation.version,
+          snapshotGeneration: session.observationGeneration,
+          url: observation.url,
+          title: observation.title,
+          documentKey,
+          root: observation.root,
+          capturedAtMs: this.now(),
+          candidates: publicCandidates,
+          snapshot: observation.snapshot
+        });
+        session.lastObservationBaseline = nextBaseline;
+        session.baselineInvalidatedReason = undefined;
+        if (!options.delta) return pub;
+
+        const computed = computeObservationDelta(
+          options.priorBaseline,
+          {
+            observationVersion: observation.version,
+            snapshotGeneration: session.observationGeneration,
+            url: observation.url,
+            title: observation.title,
+            documentKey,
+            root: observation.root,
+            candidates: publicCandidates,
+            snapshot: observation.snapshot
+          },
+          {
+            nowMs: this.now(),
+            ttlMs: this.deltaBaselineTtlMs,
+            invalidatedReason: options.priorInvalidatedReason
+          }
+        );
+
+        if (computed.mode === "fallback") {
+          return {
+            ...pub,
+            observationVersion: observation.version,
+            delta: true,
+            deltaFallback: true,
+            deltaFallbackReason: computed.deltaFallbackReason,
+            ...(computed.previousObservationVersion ? { previousObservationVersion: computed.previousObservationVersion } : {}),
+            ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {})
+          };
+        }
+        if (computed.mode === "unchanged") {
+          return {
+            delta: true,
+            unchanged: true,
+            version: observation.version,
+            observationVersion: observation.version,
+            previousObservationVersion: computed.previousObservationVersion,
+            snapshotGeneration: session.observationGeneration,
+            ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {}),
+            at: observation.at,
+            url: observation.url,
+            title: observation.title,
+            ...(observation.root ? { root: observation.root } : {}),
+            refCount: computed.refCount,
+            ...(observation.availability ? { availability: observation.availability } : {}),
+            ...(observation.screenshotDataUrl ? { screenshotDataUrl: observation.screenshotDataUrl } : {}),
+            ...(observation.screenshotPath ? { screenshotPath: observation.screenshotPath } : {})
+          };
+        }
+        return {
+          delta: true,
+          unchanged: false,
+          version: observation.version,
+          observationVersion: observation.version,
+          previousObservationVersion: computed.previousObservationVersion,
+          snapshotGeneration: session.observationGeneration,
+          ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {}),
+          at: observation.at,
+          url: observation.url,
+          title: observation.title,
+          ...(observation.root ? { root: observation.root } : {}),
+          counts: computed.counts,
+          added: computed.added,
+          changed: computed.changed,
+          removed: computed.removed,
+          ...(computed.truncated ? { truncated: true, omitted: computed.omitted } : {}),
+          ...(observation.availability ? { availability: observation.availability } : {}),
+          ...(observation.screenshotDataUrl ? { screenshotDataUrl: observation.screenshotDataUrl } : {}),
+          ...(observation.screenshotPath ? { screenshotPath: observation.screenshotPath } : {})
+        };
+      };
       if (method === "observe" || method === "read") {
+        const deltaRequested = method === "observe" ? parseDeltaFlag(params, "observe") : false;
+        const observeRoot = method === "observe" ? parseObserveRoot(params) : undefined;
         const allowActivate = params.allowActivate === true && method === "observe" && params.screenshot === true;
+        const priorBaseline = session.lastObservationBaseline;
+        const priorInvalidatedReason = session.baselineInvalidatedReason;
         const runObserve = () => method === "read"
           ? this.browser.readPage(task, params)
-          : this.browser.observe(task, params.screenshot === true, false, { allowActivate });
+          : this.browser.observe(task, params.screenshot === true, false, { allowActivate, ...(observeRoot ? { root: observeRoot } : {}) });
         const observation = allowActivate
           ? await this.withFocusLock(task.profileId, task.sessionId, runObserve)
           : await runObserve();
+        if (observeRoot && !observation.root) observation.root = observeRoot;
         task.observation = observation;
         session.observationGeneration++;
-        return publicNativeObservation(observation, session.observationGeneration);
+        return formatObservedPayload(observation, {
+          delta: deltaRequested,
+          priorBaseline,
+          priorInvalidatedReason
+        });
       }
       if (method === "site") return this.browser.siteAdapter(task, params, () => {
         if (session.ending || session.epoch !== epoch || this.sessions.get(task.sessionId) !== session) throw new NativeControlError("NATIVE_USER_IN_CONTROL", "会话已改变，网站适配读取停止。");
       });
-      const finishAction = async (result: unknown) => {
+      const finishAction = async (
+        result: unknown,
+        options: {
+          delta?: boolean;
+          priorBaseline?: ObservationDeltaBaseline;
+          priorInvalidatedReason?: ObservationDeltaFallbackReason;
+        } = {}
+      ) => {
         const feedbackEpoch = session.epoch;
         const tabId = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId)?.tabId;
         const feedback = await observeAfterBrowserAction({
@@ -998,7 +1153,17 @@ export class NativeControlService {
           task.observation = feedback.observation;
           session.observationGeneration++;
         }
-        return { result, ...feedback, observation: feedback.observation ? publicNativeObservation(feedback.observation, session.observationGeneration) : undefined };
+        return {
+          result,
+          ...feedback,
+          observation: feedback.observation
+            ? formatObservedPayload(feedback.observation, {
+                delta: options.delta === true,
+                priorBaseline: options.priorBaseline ?? session.lastObservationBaseline,
+                priorInvalidatedReason: options.priorInvalidatedReason ?? session.baselineInvalidatedReason
+              })
+            : undefined
+        };
       };
       if (method === "dialog") {
         const accept = typeof params.accept === "boolean"
@@ -1020,6 +1185,9 @@ export class NativeControlService {
         return finishAction(dialogResult);
       }
       if (method === "act") {
+        const deltaRequested = parseDeltaFlag(params, "act");
+        const priorBaseline = session.lastObservationBaseline;
+        const priorInvalidatedReason = session.baselineInvalidatedReason;
         const { result, metadata } = await executeNativeBrowserAct({
           params,
           task,
@@ -1035,7 +1203,7 @@ export class NativeControlService {
           uploadFiles: (ref, files) => this.browser.uploadFiles(task, ref, files),
           consumeObservation: () => { task.observation = undefined; }
         });
-        return { ...metadata, ...await finishAction(result) };
+        return { ...metadata, ...await finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason }) };
       }
       if (method === "fill-secret") {
         const ref = typeof params.ref === "string" ? params.ref.trim() : "";
@@ -1102,6 +1270,9 @@ export class NativeControlService {
         }
       }
       if (method === "action" || method === "pointer") {
+        const deltaRequested = method === "action" ? parseDeltaFlag(params, "action") : false;
+        const priorBaseline = session.lastObservationBaseline;
+        const priorInvalidatedReason = session.baselineInvalidatedReason;
         const resolvedVersion =
           method === "action" && params.useLatestVersion === true && params.version === undefined
             ? task.observation?.version
@@ -1126,7 +1297,7 @@ export class NativeControlService {
             }
             result = await pointer.call(this.browser, task, params);
           } else {
-            const { useLatestVersion: _u, ...cleanParams } = params;
+            const { useLatestVersion: _u, delta: _d, diff: _df, ...cleanParams } = params;
             if (cleanParams.kind === "upload" && cleanParams.files !== undefined) {
               const action = parseCommonBrowserAction({ ...cleanParams, version: observation.version });
               result = await this.browser.uploadFiles(task, action.ref!, action.files!);
@@ -1135,7 +1306,7 @@ export class NativeControlService {
             }
           }
         } finally { task.observation = undefined; }
-        return finishAction(result);
+        return finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason });
       }
       const evalInTab = async (expression: string) => {
         const res = this.browserCdp.has(task.sessionId)
@@ -1677,6 +1848,7 @@ export class NativeControlService {
           }
         } finally {
           // Even a failed navigation may commit Chrome's error document.
+          session.baselineInvalidatedReason = "document-navigated";
           this.browser.resetObservation(task);
         }
         return { ...result, ...await finishAction(result) };

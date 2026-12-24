@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
 import type { BrowserAction, BrowserCandidate, BrowserObservation, BrowserTask, Effect } from "../../shared/tasks";
+import { attachDisambiguationHints, extractIconToken, type CandidateHintSignals } from "../../shared/observation-hints";
 import { requestBrowserGateway, readOrCreateBrowserGatewayDaemonIdentity } from "../browser-gateway-client";
 
 export function pageViewport() {
@@ -12,11 +13,11 @@ export function pageViewport() {
 // for ProfilePilot's existing Gateway ownership and task approval boundaries.
 // This function is serialized and runs in the selected page, without model code.
 export interface PageReadOptions {
-  cursor?: string; query?: string; limit?: number; textLimit?: number; frameId?: string;
+  cursor?: string; query?: string; limit?: number; textLimit?: number; frameId?: string; root?: string;
 }
 export interface PageSlice {
   offset?: number; textOffset?: number; query?: string; limit?: number; textLimit?: number;
-  document?: string; revision?: string; refs?: string[];
+  document?: string; revision?: string; refs?: string[]; root?: string; rootRef?: string;
 }
 export interface DomCandidate extends BrowserCandidate {
   dom?: { tag: string; type: string; search: boolean; popup: boolean; toggle: boolean; command: string; download: boolean; effect?: Effect; enterEffect?: Effect };
@@ -75,6 +76,18 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
   const candidates: DomCandidate[] = [];
   const contexts: string[] = [];
   const values: string[] = [];
+  const rawHintSignals: Array<{
+    rowText?: string;
+    containerKind?: string;
+    testId?: string;
+    describedBy?: string;
+    nameAttr?: string;
+    idAttr?: string;
+    imgSrc?: string;
+    svgUseHref?: string;
+    dataIcon?: string;
+    className?: string;
+  }> = [];
   let active = document.activeElement;
   while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
   const endpointAction = (address: string): string => address.match(/(?:^|\/|[?&](?:action|op|do)=)(purchase|checkout|pay|buy|delete|send|submit|publish|like|bookmark|follow)(?=\/|[?#&]|$)/i)?.[1] || "";
@@ -144,16 +157,113 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
   };
   // Walk each shadow tree explicitly. querySelectorAll/innerText on document do
   // not include shadow descendants. The cache is local to this frame document.
-  const roots: Array<Document | ShadowRoot> = [document];
-  for (let i = 0; i < roots.length; i++) {
-    for (const node of roots[i].querySelectorAll<HTMLElement>('*')) if (node.shadowRoot) roots.push(node.shadowRoot);
+  const allDocRoots: Array<Document | ShadowRoot> = [document];
+  for (let i = 0; i < allDocRoots.length; i++) {
+    for (const node of allDocRoots[i].querySelectorAll<HTMLElement>('*')) if (node.shadowRoot) allDocRoots.push(node.shadowRoot);
+  }
+  let scopeRoot: Element | undefined;
+  if (slice.rootRef) {
+    const resolved = cache.nodes.get(slice.rootRef) as Element | undefined;
+    if (!resolved || !resolved.isConnected) {
+      return {
+        document: cache.document,
+        guard: "",
+        candidates: [] as DomCandidate[],
+        hintSignals: [] as typeof rawHintSignals,
+        url: location.href,
+        title: document.title,
+        text: "",
+        revision: "",
+        totalControls: 0,
+        totalText: 0,
+        offset: 0,
+        textOffset: 0,
+        nextOffset: 0,
+        nextTextOffset: 0,
+        rootError: {
+          code: "ref-not-found" as const,
+          root: slice.root || `@${slice.rootRef}`,
+          message: `无法解析 --root 引用 ${slice.root || `@${slice.rootRef}`}：目标元素不存在或已从页面移除，请先重新 observe。`
+        }
+      };
+    }
+    scopeRoot = resolved;
+  } else if (slice.root) {
+    let matched: Element | null = null;
+    for (const docRoot of allDocRoots) {
+      try {
+        if (typeof docRoot.querySelector === "function") {
+          matched = docRoot.querySelector(slice.root);
+        }
+      } catch {
+        return {
+          document: cache.document,
+          guard: "",
+          candidates: [] as DomCandidate[],
+          hintSignals: [] as typeof rawHintSignals,
+          url: location.href,
+          title: document.title,
+          text: "",
+          revision: "",
+          totalControls: 0,
+          totalText: 0,
+          offset: 0,
+          textOffset: 0,
+          nextOffset: 0,
+          nextTextOffset: 0,
+          rootError: {
+            code: "invalid-selector" as const,
+            root: slice.root,
+            message: `--root CSS 选择器语法无效：${slice.root}`
+          }
+        };
+      }
+      if (matched) break;
+    }
+    if (!matched) {
+      return {
+        document: cache.document,
+        guard: "",
+        candidates: [] as DomCandidate[],
+        hintSignals: [] as typeof rawHintSignals,
+        url: location.href,
+        title: document.title,
+        text: "",
+        revision: "",
+        totalControls: 0,
+        totalText: 0,
+        offset: 0,
+        textOffset: 0,
+        nextOffset: 0,
+        nextTextOffset: 0,
+        rootError: {
+          code: "not-found" as const,
+          root: slice.root,
+          message: `无法定位 --root 指定的子树容器：${slice.root}`
+        }
+      };
+    }
+    scopeRoot = matched;
+  }
+  const roots: Array<Document | ShadowRoot | Element> = scopeRoot ? [scopeRoot] : allDocRoots;
+  if (scopeRoot) {
+    if ((scopeRoot as HTMLElement).shadowRoot) roots.push((scopeRoot as HTMLElement).shadowRoot!);
+    for (let i = 0; i < roots.length; i++) {
+      for (const node of roots[i].querySelectorAll<HTMLElement>('*')) if (node.shadowRoot) roots.push(node.shadowRoot);
+    }
   }
   const semanticSelector = 'a[href],button,input,textarea,select,summary,canvas,[role="button"],[role="link"],[role="menuitem"],[role="checkbox"],[role="radio"],[role="textbox"],[role="searchbox"],[role="tab"],[aria-haspopup],[class*="dropdown-trigger"],[onmouseenter],[onmouseover],[onclick],[tabindex]';
   const semanticNodes = new Set(roots.flatMap(root => Array.from(root.querySelectorAll<HTMLElement>(semanticSelector))));
+  if (scopeRoot && (scopeRoot as HTMLElement).matches?.(semanticSelector)) {
+    semanticNodes.add(scopeRoot as HTMLElement);
+  }
   // Empty/uppercase/plaintext-only are valid editing declarations too. Only
   // collect editing hosts, not every descendant that inherits editability.
   for (const root of roots) for (const node of root.querySelectorAll<HTMLElement>('[contenteditable]')) {
     if (editingHost(node)) semanticNodes.add(node);
+  }
+  if (scopeRoot && (scopeRoot as HTMLElement).isContentEditable && editingHost(scopeRoot as HTMLElement)) {
+    semanticNodes.add(scopeRoot as HTMLElement);
   }
   // Determine associated icon buttons before enumeration, regardless of DOM order.
   const searchFields = new Map([...semanticNodes].filter(node => ["INPUT", "TEXTAREA"].includes(node.tagName)).map(node => [node, searchField(node)]));
@@ -228,6 +338,35 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
         (searchBinding.trigger as HTMLButtonElement).form?.action, (searchBinding.trigger as HTMLButtonElement).form?.method,
         Array.from(searchBinding.trigger.querySelectorAll('img')).map(image => [contextIdentity(image), ...["src", "class", "alt"].map(name => image.getAttribute(name))])]]));
     contexts.push(clean(contextNode?.textContent, 350));
+    const rowContainer = node.closest?.('tr,[role="row"],li,[role="listitem"],article,[role="article"],dialog,[role="dialog"],fieldset,form') || contextNode;
+    const rowTag = rowContainer?.tagName || "";
+    const rowRole = rowContainer?.getAttribute?.("role") || "";
+    const containerKind = rowTag === "LI" || rowRole === "listitem" || rowTag === "ARTICLE" || rowRole === "article"
+      ? "listitem"
+      : rowTag === "DIALOG" || rowRole === "dialog"
+        ? "dialog"
+        : rowTag === "FORM" || rowTag === "FIELDSET"
+          ? "form"
+          : "row";
+    const describedIds = (node.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+    const describedByText = describedIds.length
+      ? clean(describedIds.map(id => root.getElementById?.(id)?.textContent || "").join(" "), 120)
+      : "";
+    const imgEl = node.tagName === "IMG" ? node : node.querySelector?.("img[src]");
+    const useEl = node.tagName.toLowerCase() === "use" ? node : node.querySelector?.("use");
+    const iconEl = node.querySelector?.("[data-icon],svg,i,span[class*='icon']") || node;
+    rawHintSignals.push({
+      rowText: rowContainer && rowContainer !== node ? clean(rowContainer.textContent, 120) : undefined,
+      containerKind,
+      testId: clean(node.getAttribute("data-testid") || node.getAttribute("data-test-id") || node.getAttribute("data-cy"), 60) || undefined,
+      describedBy: describedByText || undefined,
+      nameAttr: clean(node.getAttribute("name"), 60) || undefined,
+      idAttr: clean(node.getAttribute("id"), 60) || undefined,
+      imgSrc: clean(imgEl?.getAttribute?.("src"), 200) || undefined,
+      svgUseHref: clean(useEl?.getAttribute?.("href") || useEl?.getAttribute?.("xlink:href"), 120) || undefined,
+      dataIcon: clean(node.getAttribute("data-icon") || iconEl?.getAttribute?.("data-icon"), 60) || undefined,
+      className: clean(`${node.getAttribute("class") || ""} ${iconEl && iconEl !== node ? iconEl.getAttribute?.("class") || "" : ""}`, 160) || undefined
+    });
   }
   // Controls and nearby form context define action validity. Unrelated animated
   // page text does not invalidate a click; values and node identities do.
@@ -279,7 +418,8 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     if (display === "table-cell") appendText("\t");
     if (block) appendText("\n");
   };
-  if (document.body) readText(document.body);
+  if (scopeRoot) readText(scopeRoot);
+  else if (document.body) readText(document.body);
   // Nested layout containers must not multiply paragraph separators. Keep
   // authored pre/pre-wrap/break-spaces runs separate so code indentation and
   // intentional blank lines survive normalization, including at page edges.
@@ -324,9 +464,10 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
   });
   const focus = { focusedRef: cache.ids.get(active), editable: Boolean(active && ((active as HTMLElement).isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName))) };
   const guard = JSON.stringify([location.href, cache.document, guardCandidates, selected.map(i => contexts[i]), selected.map(i => values[i]), focus]);
-  return { document: cache.document, guard, candidates: selectedCandidates, url: location.href, title: document.title,
+  return { document: cache.document, guard, candidates: selectedCandidates, hintSignals: selected.map(i => rawHintSignals[i]), url: location.href, title: document.title,
     text: text.slice(textOffset, textOffset + textLimit), revision, totalControls: indices.length, totalText: text.length,
-    offset, textOffset, nextOffset: Math.min(indices.length, offset + limit), nextTextOffset: Math.min(text.length, textOffset + textLimit) };
+    offset, textOffset, nextOffset: Math.min(indices.length, offset + limit), nextTextOffset: Math.min(text.length, textOffset + textLimit),
+    rootError: undefined as { code: "ref-not-found" | "invalid-selector" | "not-found"; root: string; message: string } | undefined };
 }
 
 export function readLinkGuard(guard: string, action: BrowserAction): string | undefined {
@@ -363,6 +504,7 @@ export function readLinkGuard(guard: string, action: BrowserAction): string | un
 
 function prepareAction(expected: { document: string; guard: string }, action: BrowserAction, snapshot: () => ReturnType<typeof pageSnapshot>, linkGuard: typeof readLinkGuard, pointerPhase?: "scroll" | "validate") {
   const current = snapshot();
+  if ((current as any)?.rootError) throw new Error((current as any).rootError.message || "页面子树容器已失效，动作未执行，请重新观察。");
   const expectedLink = linkGuard(expected.guard, action);
   if (current.document !== expected.document || (current.guard !== expected.guard && (!expectedLink || expectedLink !== linkGuard(current.guard, action)))) throw new Error("页面内容已经变化，动作未执行，请重新观察。");
   const cache = (window as any).__profilepilot_jev_dom_v1;
@@ -489,16 +631,48 @@ export class FastBrowser {
     return response.result?.value;
   }
   async observe(task: BrowserTask, options: PageReadOptions = {}, range?: PageSlice): Promise<PagedObservation> {
-    let slice: PageSlice = range || { query: options.query, limit: options.limit, textLimit: options.textLimit };
+    let slice: PageSlice = range || { query: options.query, limit: options.limit, textLimit: options.textLimit, ...(options.root ? { root: options.root } : {}) };
     if (options.cursor) {
       try { slice = JSON.parse(Buffer.from(options.cursor, "base64url").toString("utf8")); } catch { throw new Error("无效的分页游标。"); }
       if (!slice.document || !slice.revision || !Number.isSafeInteger(slice.offset) || !Number.isSafeInteger(slice.textOffset) || slice.offset! < 0 || slice.textOffset! < 0) throw new Error("无效的分页游标。");
     }
     const page = await this.evaluate(task, `({...(${pageSnapshot.toString()})(${JSON.stringify(randomUUID())},${Boolean(this.transport)},${JSON.stringify(slice)},${domControlEffect.toString()}), viewport: (${pageViewport.toString()})()})`, "observe");
+    if (page?.rootError) {
+      const code = page.rootError.code === "invalid-selector" ? "NATIVE_INVALID_REQUEST" : "NATIVE_ELEMENT_NOT_FOUND";
+      throw Object.assign(new Error(page.rootError.message || `无法解析 --root：${slice.root || ""}`), {
+        code,
+        root: page.rootError.root,
+        reason: page.rootError.code
+      });
+    }
     if (!page || typeof page.guard !== "string" || !Array.isArray(page.candidates)) throw new FastBrowserPageError("observe", "页面脚本未返回有效的页面内容和控件列表。");
-    const lines = page.candidates.map((c: DomCandidate) => `- ${c.role} ${JSON.stringify(c.label)} [ref=${c.ref}] ${c.value !== undefined ? `value=${JSON.stringify(c.value)}` : ""}${c.inputType ? ` inputType=${JSON.stringify(c.inputType)}` : ""}${c.multiple ? ` multiple=true selectedValues=${JSON.stringify(c.selectedValues)}` : ""}${c.checked !== undefined ? ` checked=${c.checked}` : ""}${c.submit ? " (submit button)" : ""}${c.dom?.search ? " (search input/control)" : ""}${c.dom?.popup ? " (popup trigger; hover can reveal options)" : ""}${c.offscreen ? " (outside viewport; scroll into view)" : ""}`);
+    const rawSignals = Array.isArray(page.hintSignals) ? page.hintSignals : [];
+    const signalMap = new Map<string, CandidateHintSignals>();
+    for (let i = 0; i < page.candidates.length; i++) {
+      const cand = page.candidates[i] as DomCandidate;
+      const sig = rawSignals[i];
+      if (!cand || !sig) continue;
+      const icon = extractIconToken({
+        imgSrc: sig.imgSrc,
+        svgUseHref: sig.svgUseHref,
+        dataIcon: sig.dataIcon,
+        className: sig.className
+      });
+      signalMap.set(cand.ref, {
+        rowText: sig.rowText,
+        containerKind: sig.containerKind,
+        testId: sig.testId,
+        describedBy: sig.describedBy,
+        nameAttr: sig.nameAttr,
+        idAttr: sig.idAttr,
+        icon
+      });
+    }
+    attachDisambiguationHints(page.candidates, signalMap);
+    const lines = page.candidates.map((c: DomCandidate) => `- ${c.role} ${JSON.stringify(c.label)} [ref=${c.ref}] ${c.value !== undefined ? `value=${JSON.stringify(c.value)}` : ""}${c.inputType ? ` inputType=${JSON.stringify(c.inputType)}` : ""}${c.multiple ? ` multiple=true selectedValues=${JSON.stringify(c.selectedValues)}` : ""}${c.checked !== undefined ? ` checked=${c.checked}` : ""}${c.submit ? " (submit button)" : ""}${c.dom?.search ? " (search input/control)" : ""}${c.dom?.popup ? " (popup trigger; hover can reveal options)" : ""}${c.offscreen ? " (outside viewport; scroll into view)" : ""}${c.hint ? ` (hint: ${c.hint})` : ""}`);
     const nextCursor = page.nextOffset < page.totalControls || page.nextTextOffset < page.totalText ? Buffer.from(JSON.stringify({ ...slice, document: page.document, revision: page.revision, offset: page.nextOffset, textOffset: page.nextTextOffset })).toString("base64url") : undefined;
     const observation: PagedObservation = { version: randomUUID(), at: new Date().toISOString(), url: page.url, title: page.title,
+      ...(slice.root ? { root: slice.root } : {}),
       fingerprint: createHash("sha256").update(page.guard).digest("hex"), snapshot: page.text + "\n\nControls:\n" + lines.join("\n"), account: "账号未确认",
       viewport: page.viewport, fast: { document: page.document, guard: page.guard, candidates: page.candidates },
       page: { nextCursor, totalControls: page.totalControls, totalText: page.totalText, offset: page.offset, textOffset: page.textOffset, query: slice.query } };

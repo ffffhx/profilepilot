@@ -217,11 +217,18 @@ export function computeSnapshotDelta(
   };
 }
 
+export interface PreserveRefEntry {
+  ref: string;
+  sourceRef?: string;
+  role: string;
+  name: string;
+}
+
 /** References are owned by this service, never recycled after a navigation. */
 export class EngineReferences {
   private next = randomInt(100000, 900000);
   private refs = new Map<string, { page: Page; locator: Locator }>();
-  private refMeta = new Map<string, { role: string; name: string }>();
+  private refMeta = new Map<string, { role: string; name: string; hint?: string }>();
   private sensitivePages = new WeakSet<object>();
   private previousSnapshots = new WeakMap<object, Map<string, { url: string; snapshot: string }>>();
   private generationSeq = 0;
@@ -230,8 +237,20 @@ export class EngineReferences {
   markSensitivePage(page: Page | undefined): void { if (page && typeof page === "object") this.sensitivePages.add(page); }
   clear(): void { this.refs.clear(); this.refMeta.clear(); this.version = undefined; this.activeGeneration = undefined; }
   clearHistory(): void { this.previousSnapshots = new WeakMap(); }
-  candidates(): Array<{ ref: string; role: string; name: string; label: string }> {
-    return [...this.refMeta.entries()].map(([ref, info]) => ({ ref, role: info.role, name: info.name, label: info.name }));
+  setCandidateHints(hints: ReadonlyMap<string, string>): void {
+    for (const [ref, hint] of hints) {
+      const meta = this.refMeta.get(ref);
+      if (meta && hint) meta.hint = hint;
+    }
+  }
+  candidates(): Array<{ ref: string; role: string; name: string; label: string; hint?: string }> {
+    return [...this.refMeta.entries()].map(([ref, info]) => ({
+      ref,
+      role: info.role,
+      name: info.name,
+      label: info.name,
+      ...(info.hint ? { hint: info.hint } : {})
+    }));
   }
   async boxes(page: Page): Promise<Array<{ ref: string; x: number; y: number; width: number; height: number }>> {
     const boxes = [];
@@ -250,15 +269,98 @@ export class EngineReferences {
     }
     return frame.locator(selector);
   }
+  private resolvePreservedRefMapping(
+    raw: string,
+    preserveRefs: PreserveRefEntry[]
+  ): Map<string, string> {
+    const mapping = new Map<string, string>();
+    if (!preserveRefs.length) return mapping;
+
+    // Collect ordered raw entries: { source, role, name }
+    const rawEntries: Array<{ source: string; role: string; name: string }> = [];
+    const seenSources = new Set<string>();
+    for (const line of raw.split("\n")) {
+      const refMatch = line.match(/\[ref=([a-z0-9]+)\]/);
+      if (!refMatch) continue;
+      const source = refMatch[1];
+      if (seenSources.has(source)) continue;
+      seenSources.add(source);
+      const infoMatch = line.match(/^\s*-\s+(\S+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
+      rawEntries.push({
+        source,
+        role: infoMatch?.[1] || "element",
+        name: infoMatch?.[2] || ""
+      });
+    }
+
+    const usedPreserveIndices = new Set<number>();
+    const usedRawIndices = new Set<number>();
+
+    // Pass 1: exact (sourceRef, role, name) match
+    for (let i = 0; i < rawEntries.length; i++) {
+      const entry = rawEntries[i];
+      const matchIdx = preserveRefs.findIndex(
+        (prev, idx) =>
+          !usedPreserveIndices.has(idx) &&
+          prev.sourceRef === entry.source &&
+          prev.role === entry.role &&
+          prev.name === entry.name
+      );
+      if (matchIdx >= 0) {
+        usedPreserveIndices.add(matchIdx);
+        usedRawIndices.add(i);
+        mapping.set(entry.source, preserveRefs[matchIdx].ref);
+      }
+    }
+
+    // Pass 2: exact (role, name) match in order (when Playwright renumbers source refs on same doc)
+    for (let i = 0; i < rawEntries.length; i++) {
+      if (usedRawIndices.has(i)) continue;
+      const entry = rawEntries[i];
+      const matchIdx = preserveRefs.findIndex(
+        (prev, idx) =>
+          !usedPreserveIndices.has(idx) &&
+          prev.role === entry.role &&
+          prev.name === entry.name
+      );
+      if (matchIdx >= 0) {
+        usedPreserveIndices.add(matchIdx);
+        usedRawIndices.add(i);
+        mapping.set(entry.source, preserveRefs[matchIdx].ref);
+      }
+    }
+
+    // Pass 3: same (sourceRef, role) match (in-place label/state change on same node)
+    for (let i = 0; i < rawEntries.length; i++) {
+      if (usedRawIndices.has(i)) continue;
+      const entry = rawEntries[i];
+      const matchIdx = preserveRefs.findIndex(
+        (prev, idx) =>
+          !usedPreserveIndices.has(idx) &&
+          prev.sourceRef === entry.source &&
+          prev.role === entry.role
+      );
+      if (matchIdx >= 0) {
+        usedPreserveIndices.add(matchIdx);
+        usedRawIndices.add(i);
+        mapping.set(entry.source, preserveRefs[matchIdx].ref);
+      }
+    }
+
+    return mapping;
+  }
   async snapshot(
     page: Page,
     frame: Frame,
-    args: string[]
+    args: string[],
+    options: { preserveRefs?: PreserveRefEntry[] } = {}
   ): Promise<{
     snapshot: string;
     version: string;
     snapshotGeneration: number;
     refs: Record<string, { role: string; name: string }>;
+    sourceRefs: Record<string, string>;
+    root?: string;
     delta?: boolean;
     changed?: boolean;
     added?: number;
@@ -266,21 +368,89 @@ export class EngineReferences {
   }> {
     const depth = option(args, "--depth", "-d");
     if (depth !== undefined && (!/^\d+$/.test(depth) || Number(depth) > 100)) throw new EngineError("Invalid snapshot depth", "BROWSER_INVALID_ARGUMENTS");
-    const selector = option(args, "--selector", "-s");
+    const rootOpt = option(args, "--root");
+    const selectorOpt = option(args, "--selector", "-s");
+    if (rootOpt !== undefined && selectorOpt !== undefined && rootOpt !== selectorOpt) {
+      throw new EngineError("不能同时指定不一致的 --root 与 --selector。", "BROWSER_INVALID_ARGUMENTS");
+    }
+    const selector = rootOpt ?? selectorOpt;
     const interactive = has(args, "-i", "--interactive");
     const compact = has(args, "-c", "--compact");
-    const deltaRequested = has(args, "--delta");
+    const deltaRequested = has(args, "--delta", "--diff");
     const settings = { mode: "ai" as const, depth: depth === undefined ? undefined : Number(depth), timeout: 15000 };
-    const raw = selector ? await frame.locator(selector).ariaSnapshot(settings)
-      : frame === page.mainFrame() ? await page.ariaSnapshot(settings) : await frame.locator("body").ariaSnapshot(settings);
+
+    let raw: string;
+    if (selector) {
+      let targetLocator: Locator;
+      if (selector.startsWith("@")) {
+        if (!/^@(?:e\d+|f\d+e\d+)$/.test(selector)) {
+          throw new EngineError(`无效的 --root 引用格式：${selector}。请使用 CSS 选择器或来自上次观察的 @eN 引用。`, "BROWSER_INVALID_ARGUMENTS");
+        }
+        const refId = selector.slice(1);
+        const existing = this.refs.get(refId);
+        if (!existing || existing.page !== page) {
+          throw new EngineError(`无法解析 --root 引用 ${selector}：引用不存在或已失效，请先重新 observe。`, "BROWSER_ELEMENT_NOT_FOUND");
+        }
+        targetLocator = existing.locator;
+      } else {
+        targetLocator = frame.locator(selector);
+      }
+      if (typeof targetLocator.count === "function") {
+        let matchedCount: number;
+        try {
+          matchedCount = await targetLocator.count();
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (/syntax|invalid selector|not a valid selector|unexpected token/i.test(msg)) {
+            throw new EngineError(`--root CSS 选择器语法无效：${selector}`, "BROWSER_INVALID_ARGUMENTS");
+          }
+          throw new EngineError(`无法解析 --root 目标 "${selector}"：${msg}`, "BROWSER_ELEMENT_NOT_FOUND");
+        }
+        if (matchedCount <= 0) {
+          throw new EngineError(`无法定位 --root 指定的子树容器：${selector}`, "BROWSER_ELEMENT_NOT_FOUND");
+        }
+        if (matchedCount > 1 && typeof targetLocator.first === "function") {
+          targetLocator = targetLocator.first();
+        }
+      }
+      try {
+        raw = await targetLocator.ariaSnapshot(settings);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/syntax|invalid selector|not a valid selector|unexpected token/i.test(msg)) {
+          throw new EngineError(`--root CSS 选择器语法无效：${selector}`, "BROWSER_INVALID_ARGUMENTS");
+        }
+        throw new EngineError(`无法定位或读取 --root 子树 "${selector}"：${msg}`, "BROWSER_ELEMENT_NOT_FOUND");
+      }
+    } else {
+      raw = frame === page.mainFrame()
+        ? await page.ariaSnapshot(settings)
+        : await frame.locator("body").ariaSnapshot(settings);
+    }
+
+    const preserved = options.preserveRefs?.length
+      ? this.resolvePreservedRefMapping(raw, options.preserveRefs)
+      : undefined;
+
     this.clear();
     const metadata: Record<string, { role: string; name: string }> = {};
+    const sourceRefs: Record<string, string> = {};
     const mapping = new Map<string, string>();
+    const allocated = new Set<string>(preserved ? preserved.values() : []);
     let snapshot = raw.replace(/\[ref=([a-z0-9]+)\]/g, (_, source: string) => {
       let ref = mapping.get(source);
       if (!ref) {
-        ref = `e${this.next++}`;
+        const preferred = preserved?.get(source);
+        if (preferred) {
+          ref = preferred;
+        } else {
+          do {
+            ref = `e${this.next++}`;
+          } while (allocated.has(ref));
+          allocated.add(ref);
+        }
         mapping.set(source, ref);
+        sourceRefs[ref] = source;
         this.refs.set(ref, { page, locator: frame === page.mainFrame() ? page.getByRef(source) : frame.locator(`aria-ref=${source}`) });
       }
       return `[ref=${ref}]`;
@@ -361,12 +531,21 @@ export class EngineReferences {
         version: this.version,
         snapshotGeneration: this.activeGeneration,
         refs: metadata,
+        sourceRefs,
+        ...(selector ? { root: selector } : {}),
         delta: true,
         changed: diff.changed,
         added: diff.added,
         removed: diff.removed
       };
     }
-    return { snapshot, version: this.version, snapshotGeneration: this.activeGeneration, refs: metadata };
+    return {
+      snapshot,
+      version: this.version,
+      snapshotGeneration: this.activeGeneration,
+      refs: metadata,
+      sourceRefs,
+      ...(selector ? { root: selector } : {})
+    };
   }
 }

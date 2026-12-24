@@ -95,7 +95,9 @@ Page actions wait 500 ms and include a fresh observation. --no-observe skips
 this feedback when a higher-level caller observes after a composite operation.
 
 open URL | back | forward | reload
-snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]
+observe [--delta|--diff] [--root CSS|@ref] [--output|--out PATH]
+action [--delta|--diff] --params-file ACTION.json | act [--delta|--diff] --params-file ACT.json
+snapshot [-i] [-c] [--delta|--diff] [-d DEPTH] [-s SELECTOR] [--root CSS|@ref]
 read [--query TEXT] [--cursor N] [--limit N] [--text-limit N] | read --params-file READ.json
 click SELECTOR [--new-tab] | dblclick SELECTOR | hover SELECTOR | focus SELECTOR
 fill SELECTOR TEXT | fill-secret SELECTOR --secret ALIAS [--totp] [--clear] [--submit] | type SELECTOR TEXT | select SELECTOR VALUE...

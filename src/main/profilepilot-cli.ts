@@ -203,8 +203,8 @@ async function runProfilePilotCommand(
       catch (error) { io.stderr.write(`[ppilot] ${error instanceof Error ? error.message : error}\n`); return SERVER_UNAVAILABLE_EXIT_CODE; }
     }
     return runAgentCli(parsed, io, runtime.request || ((command, signal) => requestProfilePilotManagement(
-      command, homeDir, env, ["task.compact", "task.connection.test"].includes(command.action) ? 120_000 : REQUEST_TIMEOUT_MS, signal
-    )), runtime);
+      command, homeDir, env, profilePilotManagementCommandTimeoutMs(command, REQUEST_TIMEOUT_MS), signal
+    )), { ...runtime, env });
   }
   if ("local" in parsed && parsed.local === "logs") {
     await runLogsCommand(parsed, io, homeDir, env);

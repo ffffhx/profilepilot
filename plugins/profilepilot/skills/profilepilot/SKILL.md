@@ -42,6 +42,7 @@ Load only the reference for the selected route:
 | Work with existing Chrome tabs through the connected ProfilePilot extension | [Browser extension](references/browser-extension.md) |
 | Work with a managed browser or manage & control registered Electron apps/services (`register`, `update`, `start`/`stop`/`restart`, `remove`, `connect`, `logs`, `preview`, `show`, `--cdp`) via ProfilePilot | [Gateway](references/agent-browser.md) |
 | List, create, clone, import, sync (`account-sync`), or manage browser profiles | [Profiles](references/profiles.md) |
+| Manage built-in Agent tasks, memory, materials, templates, attachments, settings & usage (`ppilot agent`) | [Built-in Agent](references/agent.md) |
 | Control this computer's Windows or macOS desktop, native windows or system dialogs | [Local desktop](references/desktop.md) |
 | Debug an instrumented GPUI native application with ppilot gpui | [GPUI debugging](references/gpui.md) |
 | List, register, prepare emulators, connect, observe, or control an Android device | [Android](references/phone.md) |

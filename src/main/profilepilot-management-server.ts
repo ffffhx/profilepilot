@@ -217,7 +217,7 @@ export async function executeProfilePilotManagementCommand(
     if (!service) throw new ProfileManagerError("手机服务尚未就绪。", "PHONE_SERVICE_UNAVAILABLE");
     return executePhoneCommand(command, service);
   }
-  if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.") || ["template.list", "material.list"].includes(command.action)) {
+  if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.") || ["template.list", "template.save", "template.delete", "material.list", "material.save", "material.delete"].includes(command.action)) {
     const parsed = parseTaskManagementCommand(command);
     const service = options.getTaskService?.();
     if (!service) throw new ProfileManagerError("Agent 服务尚未就绪，请稍后重试。", "TASK_SERVICE_UNAVAILABLE");
@@ -285,7 +285,7 @@ async function handleRequestLine(
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
       // Task errors can contain model text or user answers. Diagnostic logs
       // only record the error code for these commands.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action === "phone" ? {} : { error: typeof candidate?.message === "string" ? candidate.message : String(error) })
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" ? {} : { error: typeof candidate?.message === "string" ? candidate.message : String(error) })
     });
     return responseFromError(id, error);
   } finally {
@@ -312,7 +312,7 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
     };
   }
   if (command.action === "phone" || command.action === "skydive") return { action: command.action, method: command.method };
-  if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.")) return { action: command.action };
+  if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.") || command.action.startsWith("material.") || command.action.startsWith("template.")) return { action: command.action };
   if (command.action === "ping" || command.action === "profile.list") return { action: command.action };
   if (command.action === "profile.create") return { action: command.action, profile_name: command.name };
   if (command.action === "profile.rename") {

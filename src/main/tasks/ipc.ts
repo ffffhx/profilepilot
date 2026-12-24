@@ -77,9 +77,33 @@ export function registerTaskService(profileManager: ProfileManager, native: Brow
     store.data.settings = { ...store.data.settings, ...settings, hasApiKey: existsSync(vaultPath) };
     service.publish([]); void service.tick(); return;
   };
+  const saveJevSettings = (rawInput: { enabled: boolean; apiKey?: string; provider?: JevProvider; mode?: "driver" | "advisory" }): void => {
+    const input = z.object({ enabled: z.boolean(), provider: z.enum(["typesafe", "vercel"]).optional(), mode: z.enum(["driver", "advisory"]).optional(), apiKey: z.string().trim().max(1000).optional() }).parse(rawInput);
+    const provider = input.provider || jevProviderFor(store.data.settings);
+    const jevVaultPath = jevVault(provider);
+    const deleting = input.apiKey === "";
+    if (input.enabled && !deleting && !input.apiKey && !existsSync(jevVaultPath)) throw new Error(`请先填写 ${provider === "typesafe" ? "TypeSafe" : "Vercel AI Gateway"} API Key，再启用 Jev。`);
+    if (deleting) rmSync(jevVaultPath, { force: true });
+    else if (input.apiKey) {
+      if (!safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.() === "basic_text") throw new Error("系统安全存储不可用，未保存 Jev 密钥。");
+      writeFileSync(jevVaultPath, safeStorage.encryptString(input.apiKey), { mode: 0o600 });
+    }
+    store.data.settings.jevProvider = provider;
+    store.data.settings.jevMode = input.mode || store.data.settings.jevMode || "driver";
+    store.data.settings.hasJevApiKey = existsSync(jevVaultPath);
+    store.data.settings.jevEnabled = input.enabled && store.data.settings.hasJevApiKey;
+    service.publish([]);
+  };
+  const focusTaskBrowser = async (id: string): Promise<void> => {
+    const task = store.get(id);
+    if (task.profileId === DEVICE_ONLY_PROFILE_ID) throw new Error("当前任务未绑定浏览器。");
+    if (isNativeTask(task)) await native.request(task.profileId, "focus", { sessionId: task.sessionId });
+    else await profileManager.focusProfile(task.profileId);
+  };
   service = new TaskService(store, {
     profileAvailability: id => id.startsWith("native:") ? nativeProfileAvailability(native.states().find(state => state.profileId === id)) : undefined,
     saveSettings, testConnection: () => testConnection(store, apiKey()), listModels: () => listServiceModels(store.data.settings, apiKey()),
+    saveJevSettings, testJevConnection: () => testJevConnection(jevApiKey(), jevProviderFor(store.data.settings)), focusTaskBrowser,
     closePreview: () => { for (const id of previews.keys()) stopPreview(id); },
     closeBrowser: () => { detachNative(); native.configureUi(undefined); },
     browser: new RoutedBrowser(new WrapperBrowser(path.join(root, "artifacts")), new NativeBrowser(native, path.join(root, "artifacts"))), apiKey, jevApiKey,
@@ -219,13 +243,7 @@ export function registerTaskService(profileManager: ProfileManager, native: Brow
         if (method === "deleteMemory") return service.deleteMemory(profileId, name, z.string().length(64).parse(args[2]));
         return service.writeMemory(profileId, name, z.string().max(262144).parse(args[2]), z.string().length(64).nullable().parse(args[3]));
       }
-      case "focusTaskBrowser": {
-        const task = store.get(idSchema.parse(args[0]));
-        if (task.profileId === DEVICE_ONLY_PROFILE_ID) throw new Error("当前任务未绑定浏览器。");
-        if (isNativeTask(task)) await native.request(task.profileId, "focus", { sessionId: task.sessionId });
-        else await profileManager.focusProfile(task.profileId);
-        return;
-      }
+      case "focusTaskBrowser": return focusTaskBrowser(idSchema.parse(args[0]));
       case "create": return service.create(createTaskSchema.parse(args[0]));
       case "retryItems": return service.retryItems(idSchema.parse(args[0]), z.array(idSchema).min(1).max(500).parse(args[1]));
       case "control": return service.control(idSchema.parse(args[0]), z.enum(["pause", "resume", "takeover", "cancel", "rerun", "steer", "queue"]).parse(args[1]), z.string().max(30000).parse(args[2] || ""), messageOptions.parse(args[3] || {}));
@@ -270,23 +288,7 @@ export function registerTaskService(profileManager: ProfileManager, native: Brow
       case "saveSettings": return saveSettings(args[0]);
       case "testConnection": return testConnection(store, apiKey());
       case "listModels": return listServiceModels(store.data.settings, apiKey());
-      case "saveJevSettings": {
-        const input = z.object({ enabled: z.boolean(), provider: z.enum(["typesafe", "vercel"]).optional(), mode: z.enum(["driver", "advisory"]).optional(), apiKey: z.string().trim().max(1000).optional() }).parse(args[0]);
-        const provider = input.provider || jevProviderFor(store.data.settings);
-        const jevVaultPath = jevVault(provider);
-        const deleting = input.apiKey === "";
-        if (input.enabled && !deleting && !input.apiKey && !existsSync(jevVaultPath)) throw new Error(`请先填写 ${provider === "typesafe" ? "TypeSafe" : "Vercel AI Gateway"} API Key，再启用 Jev。`);
-        if (deleting) rmSync(jevVaultPath, { force: true });
-        else if (input.apiKey) {
-          if (!safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.() === "basic_text") throw new Error("系统安全存储不可用，未保存 Jev 密钥。");
-          writeFileSync(jevVaultPath, safeStorage.encryptString(input.apiKey), { mode: 0o600 });
-        }
-        store.data.settings.jevProvider = provider;
-        store.data.settings.jevMode = input.mode || store.data.settings.jevMode || "driver";
-        store.data.settings.hasJevApiKey = existsSync(jevVaultPath);
-        store.data.settings.jevEnabled = input.enabled && store.data.settings.hasJevApiKey;
-        service.publish([]); return;
-      }
+      case "saveJevSettings": return saveJevSettings(args[0]);
       case "testJevConnection": return testJevConnection(jevApiKey(), jevProviderFor(store.data.settings));
       case "openLink": {
         const url = taskLinkUrl(args[0]);

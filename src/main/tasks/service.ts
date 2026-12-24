@@ -40,6 +40,9 @@ export interface TaskServiceDependencies {
   saveSettings?(input: Partial<TaskSettings> & { apiKey?: string }): Promise<void> | void;
   testConnection?(): Promise<string>;
   listModels?(): Promise<string[]>;
+  saveJevSettings?(input: { enabled: boolean; apiKey?: string; provider?: import("../../shared/tasks").JevProvider; mode?: "driver" | "advisory" }): Promise<void> | void;
+  testJevConnection?(): Promise<string>;
+  focusTaskBrowser?(id: string): Promise<void>;
   jevApiKey?(): string;
   evaluateJev?: typeof evaluateJevPage;
   chooseJev?: typeof chooseJevAction;

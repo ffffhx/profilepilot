@@ -56,13 +56,13 @@ Confirm the target from actual Profile IDs, extension connections or Gateway bin
 
 | Task / selected route | Read |
 | --- | --- |
-| List, inspect, create, rename, start, stop or delete Profiles | [ProfilePilot CLI: Profile management](references/profiles.md) |
+| List, inspect, create, clone, import, sync (`account-sync`), rename, start, stop or delete Profiles | [ProfilePilot CLI: Profile management](references/profiles.md) |
 | Control the actual default Profile or another connected Profile using the ProfilePilot extension | [ProfilePilot Browser CLI](references/browser-extension.md) |
 | Control a managed Profile with ppilot browser or a registered Electron app with ppilot electron | [Gateway connection and Electron apps](references/agent-browser.md) |
 | Record, compile, validate, dry-run or deterministically replay cross-platform Flows (`ppilot flow`) | [ppilot flow: Cross-platform AI Flows v1.0](references/flow.md) |
 | User explicitly selects ChatGPT `@Chrome` | [ChatGPT Chrome integration](references/chatgpt-chrome.md) |
 
-For the default Profile, the ProfilePilot extension controls its existing pages without copying the Profile. This route is independent of the Agent's model or host: Codex, Claude Code and other local Agents with CLI access can use the same `ppilot browser` commands. For other managed browser work, use the user's configured driver. If the selected route is unavailable, report the missing prerequisite; do not silently switch accounts or transport or require the user to move to ChatGPT.
+For the default Profile, the ProfilePilot extension controls its existing pages without copying the Profile. When a task explicitly needs a managed copy or local data sync (rather than using `native:Default` directly), use `ppilot browser profile clone`, `import`, or `sync` (`account-sync`, with `--dry-run` preview) instead of `create` (which only creates an empty Profile) or manual directory copies; treat `sync_status.local_data_synced` as local data transfer only and verify live third-party site login separately (`live_web_auth_verified: false`). This route is independent of the Agent's model or host: Codex, Claude Code and other local Agents with CLI access can use the same `ppilot browser` commands. For other managed browser work, use the user's configured driver. If the selected route is unavailable, report the missing prerequisite; do not silently switch accounts or transport or require the user to move to ChatGPT.
 
 ## Preserve the user's foreground
 

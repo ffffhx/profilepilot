@@ -41,13 +41,13 @@ Load only the reference for the selected route:
 | --- | --- |
 | Work with existing Chrome tabs through the connected ProfilePilot extension | [Browser extension](references/browser-extension.md) |
 | Work with a managed browser or registered Electron app through its ProfilePilot logical port | [Gateway](references/agent-browser.md) |
-| List or manage browser profiles | [Profiles](references/profiles.md) |
+| List, create, clone, import, sync (`account-sync`), or manage browser profiles | [Profiles](references/profiles.md) |
 | Control this computer's Windows or macOS desktop, native windows or system dialogs | [Local desktop](references/desktop.md) |
 | Debug an instrumented GPUI native application with ppilot gpui | [GPUI debugging](references/gpui.md) |
 | List, connect, observe, or control an Android device | [Android](references/phone.md) |
 | Prepare, connect, observe, or control an iPhone real device | [iPhone](references/iphone.md) |
 
-The extension route can run without the desktop app once the CLI and extension are installed. Managed profiles, Electron, and phone commands need the desktop app. Check command availability using the installed CLI's `--help`; update the desktop app and CLI together when a required command is missing. A running browser service alone does not prove that the intended browser extension is connected.
+The extension route can run without the desktop app once the CLI and extension are installed. Managed profiles (including `ppilot browser profile clone`, `import`, and `sync`/`account-sync`, distinct from `create` which creates an empty Profile), Electron, and phone commands need the desktop app. Treat `sync_status.local_data_synced` as local data transfer only (`live_web_auth_verified: false`); verify live third-party website authentication separately. Check command availability using the installed CLI's `--help`; update the desktop app and CLI together when a required command is missing. A running browser service alone does not prove that the intended browser extension is connected.
 
 ## Observe, act, verify, and release
 

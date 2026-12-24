@@ -937,7 +937,7 @@ process.exit(fs.existsSync(process.env.READY_PATH) ? 0 : 8);
   }
 });
 
-test("handoff reveal has one abortable deadline while takeover ownership remains committed", async () => {
+test("handoff reveal has one abortable deadline while takeover ownership remains committed", { timeout: 20_000 }, async (t) => {
   const home = gatewayFixtureHome("pp-gw-deadline-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
@@ -983,6 +983,10 @@ test("handoff reveal has one abortable deadline while takeover ownership remains
       params: { targetId: "page-1" }
     }, { homeDir: home });
 
+    // The 80ms deadline covers target activation and the focus call together. Hold
+    // the clock until focus is in flight: on a slow machine activation alone can use
+    // the deadline up, focus then never starts, and waiting for it would never end.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const startedAt = Date.now();
     const handoff = requestBrowserGateway({
       action: "control",
@@ -991,8 +995,16 @@ test("handoff reveal has one abortable deadline while takeover ownership remains
       pendingUserAction: "完成登录",
       revealAgentTarget: true
     }, { homeDir: home, timeoutMs: 1_000 });
-    await focusStarted;
+    await Promise.race([
+      focusStarted,
+      handoff.then(
+        () => { throw new Error("handoff finished before the Profile focus call started"); },
+        (error) => { throw error; }
+      )
+    ]);
+    t.mock.timers.tick(80);
     const result = await handoff;
+    t.mock.timers.reset();
 
     assert.equal(result.handoffTransitioned, true);
     assert.equal(result.revealAttempted, true);

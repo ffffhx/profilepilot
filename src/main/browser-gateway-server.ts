@@ -102,6 +102,8 @@ interface GatewayConnection {
   parkedEvents: string[];
   parkedEventBytes: number;
   agentCdpGeneration: number;
+  /** Tail of the input commands still being forwarded, per CDP session, in arrival order. */
+  inputOrder: Map<string, Promise<void>>;
   lastAgentCdpAt?: string;
   lastAgentCdpMethod?: string;
 }
@@ -1226,7 +1228,8 @@ export class BrowserGatewayServer {
       emulatedCdpSessions: new Map(),
       parkedEvents: [],
       parkedEventBytes: 0,
-      agentCdpGeneration: 0
+      agentCdpGeneration: 0,
+      inputOrder: new Map()
     };
     route.connections.add(connection);
     if (identity.kind === "agent") {
@@ -1565,91 +1568,116 @@ export class BrowserGatewayServer {
       // close while that reply is pending, before Chromium confirms the reset.
       if (params.autoAttach) connection.autoAttachScopes.add(clientSessionId);
     }
-    if (
-      connection.identity.kind === "agent" &&
-      method === "Input.dispatchMouseEvent" &&
-      (params.type === "mousePressed" || params.type === "mouseMoved" || params.type === "mouseWheel")
-    ) {
-      await this.queueOverlayAvoidance(
-        route,
-        connection.targetSessionId || clientSessionId,
-        params
-      );
-      try {
-        this.control.assertConnectionCanSend(connection.identity);
-      } catch (error) {
-        if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
-        if (targetIntent !== undefined) {
-          this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
-        }
-        if (connection.parked || connection.quiescing) {
-          this.sendClientResponse(connection, downstreamId, {
-            error: { code: -32000, message: `${errorCode(error)}: ProfilePilot 已暂停该驱动连接` }
-          }, clientSessionId);
-        } else {
-          connection.peer.close(4003, errorCode(error));
-        }
-        return;
-      }
-      if (connection.quiescing || connection.parked || !route.connections.has(connection)) {
-        if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
-        if (targetIntent !== undefined) {
-          this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
-        }
-        if (route.connections.has(connection)) {
-          this.sendClientResponse(connection, downstreamId, {
-            error: {
-              code: -32000,
-              message: connection.parked
-                ? "AGENT_USER_IN_CONTROL: 用户正在操作浏览器，请等待 ProfilePilot 交还控制权"
-                : "AGENT_HANDOFF_IN_PROGRESS: ProfilePilot 正在安全接管浏览器"
-            }
-          }, clientSessionId);
-        }
-        return;
-      }
-    }
-    const backendId = route.nextBackendId++;
-    route.pending.set(backendId, {
-      kind: "client",
-      downstreamId,
-      connection,
-      method: method || undefined,
-      clientSessionId,
-      params: message.params && typeof message.params === "object" && !Array.isArray(message.params)
-        ? message.params as Record<string, unknown>
-        : undefined,
-      targetIntent,
-      autoAttachIntent,
-      previousAutoAttachEnabled,
-      previousAutoAttachSessionId,
-      internalAttachTargetId: internalAttachTargetId || undefined
-    });
+    // A driver sends the events of one click back to back without waiting for replies (Playwright:
+    // move, press, release). Press and move wait below for the overlay round trip while a release
+    // does not, so without this the release reached Chromium before its press and the page saw
+    // mouseup, mousedown: no click on the element. Forward a session's input in arrival order.
+    const releaseInputOrder = connection.identity.kind === "agent" && method.startsWith("Input.")
+      ? await this.enterInputOrder(connection, connection.targetSessionId || clientSessionId || "")
+      : undefined;
     try {
-      route.backend.send(JSON.stringify({
-        ...message,
-        id: backendId,
-        ...(connection.targetSessionId ? { sessionId: connection.targetSessionId } : {})
-      }));
-      if (connection.identity.kind === "agent") {
-        void this.requestInputFrame(route, method, connection.targetSessionId || clientSessionId, () => {
+      if (
+        connection.identity.kind === "agent" &&
+        method === "Input.dispatchMouseEvent" &&
+        (params.type === "mousePressed" || params.type === "mouseMoved" || params.type === "mouseWheel")
+      ) {
+        await this.queueOverlayAvoidance(
+          route,
+          connection.targetSessionId || clientSessionId,
+          params
+        );
+        try {
           this.control.assertConnectionCanSend(connection.identity);
-          if (connection.parked || connection.quiescing || !route.connections.has(connection)) throw new Error("Agent input ended");
-        });
+        } catch (error) {
+          if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
+          if (targetIntent !== undefined) {
+            this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
+          }
+          if (connection.parked || connection.quiescing) {
+            this.sendClientResponse(connection, downstreamId, {
+              error: { code: -32000, message: `${errorCode(error)}: ProfilePilot 已暂停该驱动连接` }
+            }, clientSessionId);
+          } else {
+            connection.peer.close(4003, errorCode(error));
+          }
+          return;
+        }
+        if (connection.quiescing || connection.parked || !route.connections.has(connection)) {
+          if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
+          if (targetIntent !== undefined) {
+            this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
+          }
+          if (route.connections.has(connection)) {
+            this.sendClientResponse(connection, downstreamId, {
+              error: {
+                code: -32000,
+                message: connection.parked
+                  ? "AGENT_USER_IN_CONTROL: 用户正在操作浏览器，请等待 ProfilePilot 交还控制权"
+                  : "AGENT_HANDOFF_IN_PROGRESS: ProfilePilot 正在安全接管浏览器"
+              }
+            }, clientSessionId);
+          }
+          return;
+        }
       }
-    } catch (error) {
-      route.pending.delete(backendId);
-      if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
-      if (internalAttachTargetId) this.decrementCount(route.trustedAttachTargets, internalAttachTargetId);
-      if (targetIntent !== undefined) {
-        this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
+      const backendId = route.nextBackendId++;
+      route.pending.set(backendId, {
+        kind: "client",
+        downstreamId,
+        connection,
+        method: method || undefined,
+        clientSessionId,
+        params: message.params && typeof message.params === "object" && !Array.isArray(message.params)
+          ? message.params as Record<string, unknown>
+          : undefined,
+        targetIntent,
+        autoAttachIntent,
+        previousAutoAttachEnabled,
+        previousAutoAttachSessionId,
+        internalAttachTargetId: internalAttachTargetId || undefined
+      });
+      try {
+        route.backend.send(JSON.stringify({
+          ...message,
+          id: backendId,
+          ...(connection.targetSessionId ? { sessionId: connection.targetSessionId } : {})
+        }));
+        if (connection.identity.kind === "agent") {
+          void this.requestInputFrame(route, method, connection.targetSessionId || clientSessionId, () => {
+            this.control.assertConnectionCanSend(connection.identity);
+            if (connection.parked || connection.quiescing || !route.connections.has(connection)) throw new Error("Agent input ended");
+          });
+        }
+      } catch (error) {
+        route.pending.delete(backendId);
+        if (attachTargetId) this.decrementConnectionAttachTarget(connection, attachTargetId);
+        if (internalAttachTargetId) this.decrementCount(route.trustedAttachTargets, internalAttachTargetId);
+        if (targetIntent !== undefined) {
+          this.retireSessionTargetIntent(route, connection.identity.sessionId, targetIntent);
+        }
+        if (autoAttachIntent !== undefined && connection.autoAttachIntent === autoAttachIntent) {
+          connection.autoAttachEnabled = previousAutoAttachEnabled === true;
+          connection.autoAttachSessionId = previousAutoAttachSessionId;
+        }
+        throw error;
       }
-      if (autoAttachIntent !== undefined && connection.autoAttachIntent === autoAttachIntent) {
-        connection.autoAttachEnabled = previousAutoAttachEnabled === true;
-        connection.autoAttachSessionId = previousAutoAttachSessionId;
-      }
-      throw error;
+    } finally {
+      releaseInputOrder?.();
     }
+  }
+
+  /** Wait for the session's earlier input commands to be forwarded; the returned function lets the next one go. */
+  private async enterInputOrder(connection: GatewayConnection, key: string): Promise<() => void> {
+    const previous = connection.inputOrder.get(key);
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => { release = resolve; });
+    const tail = previous ? previous.then(() => current) : current;
+    connection.inputOrder.set(key, tail);
+    if (previous) await previous;
+    return () => {
+      release();
+      if (connection.inputOrder.get(key) === tail) connection.inputOrder.delete(key);
+    };
   }
 
   // A hidden headful Chrome tab defers coalesced mousemove and rAF work until

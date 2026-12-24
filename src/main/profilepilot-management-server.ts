@@ -17,6 +17,8 @@ import type { DesktopService } from "./desktop/service";
 import type { GpuiService } from "./gpui/service";
 import type { LocalAppsService } from "./local-apps/service";
 import type { SkydiveService } from "./skydive/service";
+import type { MobileService } from "./mobile/service";
+import { executeMobileManagementCommand } from "./mobile/management";
 import { executeLocalAppManagementCommand } from "./local-apps/management";
 import {
   executeProfileManagementCommand,
@@ -83,6 +85,7 @@ export interface ProfilePilotManagementServerOptions {
   getGpuiService?: () => GpuiService | undefined;
   getLocalAppsService?: () => LocalAppsService | undefined;
   getSkydiveService?: () => SkydiveService | undefined;
+  getMobileService?: () => MobileService | undefined;
   getStartupSettingsManager?: () => StartupSettingsPort | undefined;
   getAppUpdateStatus?: () => AppUpdateState | undefined;
   settingsDeps?: Partial<SettingsManagementDependencies>;
@@ -155,8 +158,8 @@ export async function startProfilePilotManagementServer(
         const serverTimeoutMs = profilePilotManagementServerTimeoutMs(command, requestTimeoutMs);
         if (serverTimeoutMs > requestTimeoutMs) socket.setTimeout(serverTimeoutMs);
         if (isInstructions) maxResponseBytes = PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES;
-        if (command?.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method)) maxResponseBytes = PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES;
-        if (command?.action === "phone" && (command.method === "basic-action" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) maxResponseBytes = PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES;
+        if (command?.action === "phone" && ["action", "wrapper-action", "preview", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method)) maxResponseBytes = PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES;
+        if (command?.action === "phone" && (command.method === "basic-action" || command.method === "screen" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) maxResponseBytes = PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES;
         if (command?.action === "desktop") maxResponseBytes = 4 * 1024 * 1024;
         if (command?.action === "gpui") maxResponseBytes = 33 * 1024 * 1024;
         if (command?.action === "browser.live_view" || command?.action === "browser.native.live_view") {
@@ -215,7 +218,7 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getBrowserConnectionService" | "captureCdpLiveView" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService" | "getStartupSettingsManager" | "getAppUpdateStatus" | "settingsDeps">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getBrowserConnectionService" | "captureCdpLiveView" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService" | "getMobileService" | "getStartupSettingsManager" | "getAppUpdateStatus" | "settingsDeps">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
@@ -260,6 +263,11 @@ export async function executeProfilePilotManagementCommand(
     const service = options.getPhoneService?.();
     if (!service) throw new ProfileManagerError("手机服务尚未就绪。", "PHONE_SERVICE_UNAVAILABLE");
     return executePhoneCommand(command, service);
+  }
+  if (command.action === "mobile") {
+    const service = options.getMobileService?.();
+    if (!service) throw new ProfileManagerError("移动版连接服务尚未就绪。", "MOBILE_SERVICE_UNAVAILABLE");
+    return executeMobileManagementCommand(command, service);
   }
   if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.") || ["template.list", "template.save", "template.delete", "material.list", "material.save", "material.delete"].includes(command.action)) {
     const parsed = parseTaskManagementCommand(command);
@@ -330,9 +338,9 @@ async function handleRequestLine(
       duration_ms: Date.now() - startedAt,
       error_code: typeof candidate?.code === "string" ? candidate.code : null,
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
-      // Task, phone, settings instruction, and native bridge errors can contain model text,
+      // Task, phone, mobile, settings instruction, and native bridge errors can contain model text,
       // user answers, instruction content, or pairing credentials. Diagnostic logs only record the error code.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action.startsWith("browser.native.") || isSettingsRedactedErrorAction(request.command.action) ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action === "mobile" || request.command.action.startsWith("browser.native.") || isSettingsRedactedErrorAction(request.command.action) ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
     });
     return responseFromError(id, error);
   } finally {
@@ -361,7 +369,7 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
       ...("dryRun" in command && command.dryRun === true ? { dry_run: true } : {})
     };
   }
-  if (command.action === "phone" || command.action === "skydive") return { action: command.action, method: command.method };
+  if (command.action === "phone" || command.action === "skydive" || command.action === "mobile") return { action: command.action, method: command.method };
   if (command.action.startsWith("browser.native.")) {
     return {
       action: command.action,

@@ -48,7 +48,8 @@ export async function runIphoneCli(
     io.stdout.write(iphoneHelp);
     return 0;
   }
-  const method = args[0];
+  const rawMethod = args[0];
+  const method = rawMethod === "forget" ? "remove" : rawMethod;
   if (args.includes("--help") || args.includes("-h")) {
     if (Object.hasOwn(phoneGroupFlags.iphone, method)) {
       io.stdout.write(phoneCommandHelp(`iphone ${method}`));

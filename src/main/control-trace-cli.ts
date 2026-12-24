@@ -10,7 +10,7 @@ import { parseBrowserCliRoute } from "./browser-cli";
 type IO = Pick<NodeJS.Process, "stdout" | "stderr">;
 interface Runtime { homeDir?: string; env?: NodeJS.ProcessEnv; request?: (...args: any[]) => Promise<any> }
 const traceFlags = new Set(["--task-kind", "--task-id", "--operation-id", "--recovery-of"]);
-const methods = new Set(("status list windows doctor inspect readiness claim start stop select observe wait snapshot screenshot read get action click dblclick double_click fill type press scroll eval cdp open newTab closeTab tabs switch close complete release handoff resume receipt connect disconnect configure install app exec host wireless-discover wireless-pair wireless-connect wireless-disconnect emulator-list emulator-connect device cloud emulator settings iphone accessibility-repair wrap adb call profiles profile create rename delete service schema help network console errors debug pointer upload download logs history record").split(" "));
+const methods = new Set(("status list windows doctor inspect readiness claim start stop select observe wait snapshot screenshot read get action click dblclick double_click fill type press scroll eval cdp open newTab closeTab tabs switch close complete release handoff resume receipt connect disconnect configure install app exec host wireless-discover wireless-pair wireless-connect wireless-disconnect emulator-list emulator-connect device cloud emulator settings iphone sms basic-mode preview screen accessibility-repair wrap adb call profiles profile create rename delete service schema help network console errors debug pointer upload download logs history record").split(" "));
 
 export function parseTraceOptions(input: string[]) {
   const args: string[] = [], values = new Map<string, string>();

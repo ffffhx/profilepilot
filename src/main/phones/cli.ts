@@ -26,6 +26,8 @@ ppilot phone default [--device <设备ID> | --clear]
 ppilot phone readiness --device default
 ppilot phone sms list [--device <设备ID|mac-messages|default>] [--limit <1-100>] [--since <时间戳|ISO|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
 ppilot phone sms wait [--device <设备ID|mac-messages|default>] [--timeout <毫秒|如30s>] [--since <时间戳|ISO|相对时长>] [--sender <发件人>] [--query <关键词>] [--code-only] [--json]
+ppilot phone sms iphone-status [--json]
+ppilot phone sms iphone-sync --enabled <on|off> [--dry-run] [--json]
 ppilot phone internet status
 ppilot phone internet configure --params-file <启用和HTTPS地址JSON>
 ppilot phone internet pair --output <新配对文件>
@@ -66,6 +68,9 @@ ppilot phone wireless-connect --address <手机IP:连接端口>
 ppilot phone wireless-connect --device <设备ID>
 ppilot phone wireless-disconnect --device <设备ID>
 ppilot phone start --device <设备ID> --controller <控制者> --task <任务> [--mode view|control] [--backend app|basic] [--keep-screen-on on|off]
+ppilot phone basic-mode --device <设备ID> --session <会话ID> --generation <代数> --mode <view|control> [--json]
+ppilot phone preview --device <设备ID> [--output <截图文件>] [--json]
+ppilot phone screen --device <设备ID> [--output <PNG文件>] [--json]
 ppilot phone pause|resume|stop --device <设备ID> [--backend app|basic]
 ppilot phone wake --device <设备ID>
 ppilot phone unattended --device <设备ID> [--op on|off|status]
@@ -325,6 +330,18 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
           throw new Error("--setting 必须为 accessibility、overlay、notifications、developerOptions、usbDebugging 或 wirelessDebugging。");
         }
         params = { id, setting };
+      } else if (method === "basic-mode") {
+        const sessionId = flags.get("--session")?.trim();
+        const rawGen = flags.get("--generation")?.trim();
+        const mode = flags.get("--mode")?.trim();
+        if (!sessionId) throw new Error("basic-mode 需要 --session。");
+        if (!rawGen || !/^\d+$/.test(rawGen) || !Number.isSafeInteger(Number(rawGen))) {
+          throw new Error("basic-mode 的 --generation 必须为非负整数。");
+        }
+        if (!mode || !["view", "control"].includes(mode)) {
+          throw new Error("basic-mode 的 --mode 必须为 view 或 control。");
+        }
+        params = { id, sessionId, generation: Number(rawGen), mode };
       } else {
         params = method === "start" ? { id, mode: flags.get("--mode") || "control", controller: flags.get("--controller") || "本机 CLI", task: flags.get("--task") || "" } : method === "rename" ? { id, name: flags.get("--name") } : method === "inspect" ? { id, packageName: flags.get("--package") } : method === "packages" ? { id, scope: flags.get("--scope"), filter: flags.get("--filter") } : { id };
       }
@@ -396,13 +413,17 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     }
     if ((response.data as PhoneActionResult)?.actionOutcome === 'completed') {
       response.data = await savePhoneFeedbackImage(response.data as PhoneActionResult, flags.get('--output'), homeDir);
-    } else if (method === "action") {
+    } else if (method === "action" || method === "preview") {
       const data = response.data as { result?: Record<string, unknown>; state?: unknown };
       const hasImage = typeof data?.result?.base64 === "string" && ["image/jpeg", "image/png"].includes(String(data.result.mime || ""));
       if (hasImage || flags.has("--output")) {
         const saved = await savePhoneScreenshotFile(data?.result, flags.get("--output"), homeDir);
         response.data = { state: data.state, output: saved.path, result: saved.metadata };
       }
+    } else if (method === "screen") {
+      const data = response.data as Record<string, unknown> | undefined;
+      const saved = await savePhoneScreenshotFile(data, flags.get("--output"), homeDir);
+      response.data = { output: saved.path, ...saved.metadata };
     }
     io.stdout.write(formatJson(response)); return 0;
   } catch (error) {

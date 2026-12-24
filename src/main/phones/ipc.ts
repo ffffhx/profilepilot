@@ -41,6 +41,7 @@ export function registerPhones(root: string, apkPath: string, poll = true): Phon
     subscribe: (listener: () => void) => inbox.subscribe(listener),
     sync: macSms ? () => macSms.pollAsync() : undefined,
     iphoneSmsStatus: macSms ? () => macSms.status() : undefined,
+    configureIphoneSms: macSms ? (enabled: boolean) => macSms.configureAsync(enabled) : undefined,
     close() { macSms?.close(); inbox.close(); }
   };
   const service = new PhonesService({ root, apkPath, smsInbox, iphoneFetch: (input, init) => net.fetch(input instanceof URL ? input.href : input, init), cameraCapture: desktopCameraCapture(), androidSetup: new AndroidSetup({

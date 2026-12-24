@@ -179,7 +179,11 @@ export type SkydiveManagementCommand =
   | { action: 'skydive'; method: 'clear' }
   | { action: 'skydive'; method: 'cursor'; x?: number; y?: number; click?: boolean; label?: string; pace?: SkydivePointerPace; hide?: boolean; space?: SkydiveCoordSpace }
   | { action: 'skydive'; method: 'config'; patch: SkydiveConfigPatch }
-  | { action: 'skydive'; method: 'submit'; prompt: string; profileId?: string; steer?: boolean; reasoningEffort?: SkydiveReasoningEffort };
+  | { action: 'skydive'; method: 'submit'; prompt: string; profileId?: string; steer?: boolean; reasoningEffort?: SkydiveReasoningEffort }
+  | { action: 'skydive'; method: 'task-control'; control: 'pause' | 'resume' | 'cancel' | 'takeover' }
+  | { action: 'skydive'; method: 'desktop-control'; control: 'takeover' | 'stop' }
+  | { action: 'skydive'; method: 'voice-state'; active: boolean; level?: number }
+  | { action: 'skydive'; method: 'open-main' };
 
 export interface SkydiveApi {
   status(): Promise<SkydiveSnapshot>;

@@ -14,6 +14,9 @@ export const phoneCommandFlags: Record<string, string[]> = {
   "accessibility-repair": ["--device", "--auto-restore"], settings: ["--device", "--setting"], inspect: ["--device", "--package"],
   packages: ["--device", "--scope", "--filter"], diagnose: ["--device"],
   start: ["--device", "--controller", "--task", "--mode", "--keep-screen-on", "--backend"],
+  "basic-mode": ["--device", "--session", "--generation", "--mode"],
+  preview: ["--device", "--output"],
+  screen: ["--device", "--output"],
   pause: ["--device", "--backend"], resume: ["--device", "--backend"], stop: ["--device", "--backend"],
   action: [...jsonFlags, "--output", "--backend", "--no-observe"],
   exec: ["--device", ...jsonFlags, "--mode", "--controller", "--task", "--backend"],
@@ -51,7 +54,12 @@ export const phoneGroupFlags: Record<string, Record<string, string[]>> = {
   camera: { probe: ["--device"], sources: [], start: [...jsonFlags], status: [...jsonFlags], apps: [...jsonFlags], launch: [...jsonFlags], tap: [...jsonFlags], key: [...jsonFlags], stop: [...jsonFlags], preview: [...jsonFlags, "--output"], frame: [...jsonFlags, "--file"] },
   follow: { runtime: [], setup: [], status: [], load: [], save: ["--config"], start: ["--device", "--mode", "--backend", "--config", "--recover-transport"], stop: ["--run-id"], analyze: [...jsonFlags], "camera-sample": ["--device", "--x", "--y", "--output", "--steps-file"] },
   iphone: { setup: [], doctor: [], devices: [], "prepare-wda": [], "signing-setup": [], "renew-wda": ["--udid", "--bundle-id"], "usb-status": [], "usb-start": ["--udid", "--bundle-id", "--name", "--launcher", "--wait", "--timeout"], "usb-stop": ["--udid"], "devmode-reveal": ["--udid"], "sign-sideloadly": ["--udid", "--bundle-id"], "install-signed": ["--udid", "--ipa"], add: ["--endpoint", "--name"], remove: ["--device"] },
-  sms: { list: ["--device", "--limit", "--since", "--sender", "--query", "--code-only"], wait: ["--device", "--timeout", "--since", "--sender", "--query", "--code-only"] }
+  sms: {
+    list: ["--device", "--limit", "--since", "--sender", "--query", "--code-only"],
+    wait: ["--device", "--timeout", "--since", "--sender", "--query", "--code-only"],
+    "iphone-status": [],
+    "iphone-sync": ["--enabled", "--dry-run"]
+  }
 };
 export const phoneExecParamsSchema = z.object({ args: z.array(z.string()).min(1).max(512), input: z.string().optional(), output: z.string().optional(),
   stdin: z.boolean().optional(), timeoutMs: z.number().int().min(100).max(3600000).optional() }).strict();
@@ -93,6 +101,11 @@ const notes: Record<string, string> = {
   "iphone usb-start": "优先连接已运行的 WDA。auto 在有完整 Xcode 的 Mac 使用 Xcode，其他环境使用 go-ios。加 --wait 可等待直至就绪或失败，否则用 usb-status 查看阶段。",
   "sms list": "只读列出 Android 与 iPhone（Mac 信息）短信收件箱。支持 --device、--limit(1-100)、--since、--sender、--query、--code-only、--json。",
   "sms wait": "等待匹配条件的新短信到达（兼容 Android 与 iPhone Mac 信息）。默认从当前时刻开始等待，超时默认 60000ms，超时退出码 75。",
+  "sms iphone-status": "查询 macOS 信息（Messages）转发 iPhone 短信的同步状态（仅 macOS 支持）。",
+  "sms iphone-sync": "开启或关闭 macOS 信息（Messages）转发 iPhone 短信同步（--enabled on|off；支持 --dry-run 预检；仅 macOS 支持）。",
+  "basic-mode": "在不断开当前免安装 basic 会话的前提下切换 view/control 模式，需要当前 basic 会话的 --session 与 --generation。",
+  preview: "通过已连接的 Android 配套 App 获取单次预览截图（空闲时自动创建并释放临时 view 会话），保存为图片文件而不输出 base64。",
+  screen: "只读通过 ADB 获取 Android 手机当前 PNG 画面（不创建或接管会话，不适用于外网或 iPhone），保存为文件而不输出 base64。",
   "internet status": "读取本电脑 HTTPS 监听与已配对手机。外网连接不需要本地电脑、同一 Wi-Fi 或 Tailscale。",
   "internet configure": "在云端电脑配置 enabled、port 和 advertisedUrl（HTTPS origin）；需允许手机访问此端口。更改端口或停用会断开现有连接，不自动恢复控制。",
   "internet pair": "配对链接仅写入 --output 指定的新文件，有效期三分钟。经手机确认后固定证书身份；删除临时配对文件，不打印链接或凭据。",
@@ -112,7 +125,7 @@ const notes: Record<string, string> = {
   readiness: "只读查看连接、权限、屏幕、占用和下一步；doctor 是同义命令。",
   run: "从 --file 读取流程。创建独占会话，完成或失败后结束；仅重复观察，不重放输入。"
 };
-const values: Record<string, string[]> = { "--launcher": ["auto", "xcode", "go-ios"], "--backend": ["app", "basic"], "--mode": ["view", "control"], "--scope": ["all", "user", "system"], "--auto-restore": ["on", "off"], "--keep-screen-on": ["on", "off"], "--allow-agent": ["on", "off"], "--op": ["on", "off", "status"], "--kind": ["pattern", "credential"], "--setting": ["accessibility", "overlay", "notifications", "developerOptions", "usbDebugging", "wirelessDebugging"] };
+const values: Record<string, string[]> = { "--launcher": ["auto", "xcode", "go-ios"], "--backend": ["app", "basic"], "--mode": ["view", "control"], "--scope": ["all", "user", "system"], "--auto-restore": ["on", "off"], "--keep-screen-on": ["on", "off"], "--allow-agent": ["on", "off"], "--op": ["on", "off", "status"], "--kind": ["pattern", "credential"], "--enabled": ["on", "off"], "--setting": ["accessibility", "overlay", "notifications", "developerOptions", "usbDebugging", "wirelessDebugging"] };
 const withoutOp = (schema: z.ZodObject<z.ZodRawShape>) => schema.omit({ op: true });
 
 export function phoneCommandContract(command: string) {
@@ -128,6 +141,8 @@ export function phoneCommandContract(command: string) {
   if (method === "emulator download-image" || method === "emulator create") required.push("--image");
   if (method === "emulator cancel") required.push("--job");
   if (method === "settings") required.push("--setting");
+  if (method === "basic-mode") required.push("--session", "--generation", "--mode");
+  if (method === "sms iphone-sync") required.push("--enabled");
   if (method === "install") required.push("--apk");
   if (method === "internet install-status") required.push("--job");
   if (method === "run") required.push("--file");

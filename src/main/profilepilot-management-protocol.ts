@@ -10,6 +10,7 @@ import type { SkydiveManagementCommand } from "../shared/skydive";
 import { profileAdvancedCommandTimeoutMs, type ProfileAdvancedManagementCommand } from "./profile-advanced-protocol";
 import type { BrowserExtensionManagementCommand } from "./browser-extensions-management";
 import type { ProfilePilotSettingsCommand } from "./settings-management";
+import type { MobileManagementCommand } from "./mobile/management";
 
 export const PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION = 1;
 export const PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -142,7 +143,7 @@ export type ManagementTaskSummary = Pick<ManagementTask,
 
 export interface ManagementTaskPage { task: ManagementTask; events: TaskEvent[]; cursor: number; hasMore: boolean; stream?: TaskStream; revision?: number; reset?: boolean; }
 
-export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand | ProfileAdvancedManagementCommand | BrowserExtensionManagementCommand | ProfilePilotSettingsCommand
+export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManagementCommand | MobileManagementCommand | DesktopCommand | LocalAppManagementCommand | GpuiCommand | SkydiveManagementCommand | ProfileAdvancedManagementCommand | BrowserExtensionManagementCommand | ProfilePilotSettingsCommand
   | { action: "app"; method: "status" | "quit" | "restart" | "update-status" }
   | { action: "ping" }
   | { action: "profile.list" }

@@ -11,7 +11,7 @@ import { COMMON_BROWSER_ACTIONS } from "../../shared/browser-contract";
 function traceReceipt(response: { success?: boolean; requestId?: string; code?: string; recovery?: unknown }, args: string[] = []): void {
   if (process.env.PROFILEPILOT_CONTROL_TRACE_FD !== "3") return;
   try {
-    const kind = args[0] === "action" ? JSON.parse(args[2]).kind : args[0];
+    const kind = args[0] === "action" || args[0] === "act" ? JSON.parse(args[2]).kind : args[0];
     const actionKind = (COMMON_BROWSER_ACTIONS as readonly string[]).includes(kind) ? kind : undefined;
     writeSync(3, JSON.stringify({ ok: response.success, requestId: response.requestId,
       code: response.code, recovery: response.recovery, actionKind }) + "\n");
@@ -39,7 +39,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   }
   const response = await sendEngineCommand(command);
   traceReceipt(response, command.args);
-  if (["observe", "action"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
+  if (["observe", "action", "act"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
     ? { ok: true, result: response.data, requestId: response.requestId }
     : { ok: false, code: response.code, message: response.error, recovery: response.recovery, requestId: response.requestId, partialResult: response.partialResult }) + "\n");
   else if (command.json || !response.success) process.stdout.write(JSON.stringify(response) + "\n");

@@ -229,6 +229,34 @@ export class NativeBrowser implements BrowserAdapter {
   private async assertFresh(task: BrowserTask): Promise<void> {
     await this.fast.assertFresh(task);
   }
+  async checkRefVisibility(task: BrowserTask, ref: string): Promise<{ connected: boolean; visible: boolean; reason?: string } | undefined> {
+    if (!(task.observation?.fast as { native?: unknown } | undefined)?.native) return undefined;
+    try {
+      const { result } = await this.fast.node(task, ref, `node => {
+        if (!node || !node.isConnected) return { connected: false, visible: false, reason: "detached" };
+        const style = getComputedStyle(node);
+        if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || Number(style.opacity) === 0) {
+          return { connected: true, visible: false, reason: "hidden-style" };
+        }
+        if (node.closest('[inert],[aria-hidden="true"],[data-profilepilot-overlay]')) {
+          return { connected: true, visible: false, reason: "inert-or-hidden-ancestor" };
+        }
+        const r = node.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0)) return { connected: true, visible: false, reason: "zero-size" };
+        if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) {
+          return { connected: true, visible: false, reason: "offscreen" };
+        }
+        return { connected: true, visible: true };
+      }`);
+      return result && typeof result === "object" ? result : undefined;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/^(?:页面引用已失效|元素引用已失效|页面已变化，动作未执行)/.test(message)) {
+        throw new NativeControlError("NATIVE_OBSERVATION_STALE", message);
+      }
+      throw error;
+    }
+  }
   async uploadFiles(task: BrowserTask, ref: string, files: string[]): Promise<string> {
     for (const file of files) {
       if (!path.isAbsolute(file) || !(await stat(file).catch(() => undefined))?.isFile()) throw new NativeControlError("NATIVE_INVALID_REQUEST", "upload.files 必须指向已有的绝对文件路径。");

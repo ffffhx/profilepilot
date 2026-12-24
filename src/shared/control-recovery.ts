@@ -24,6 +24,10 @@ export function controlRecovery(code: string, context: Partial<Pick<ControlRecov
     stage: "observation", actionOutcome: "not-executed", requiresUser: false, nextStep: "reobserve",
     instruction: "读取新的观察并重新确认目标，使用新 version/ref。原动作未执行，不要重复提交旧引用。"
   };
+  else if (/ELEMENT_NOT_VISIBLE|ELEMENT_NOT_FOUND/.test(code)) result = {
+    stage: "observation", actionOutcome: "not-executed", requiresUser: false, nextStep: "reobserve",
+    instruction: "目标元素不可见或未找到，原动作未执行。请重新观察页面状态后再选择可见目标。"
+  };
   else if (/USER_IN_CONTROL|USER_TAKEOVER|CONTROL_PAUSED|USER_STOPPED|GPUI_PAUSED/.test(code)) result = {
     stage: "ownership", actionOutcome: "unknown", requiresUser: true, nextStep: "return-control",
     instruction: "等待用户明确交还控制，再恢复并重新观察；先核查之前操作的结果。"

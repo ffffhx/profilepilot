@@ -224,11 +224,48 @@ export interface PreserveRefEntry {
   name: string;
 }
 
+export interface SnapshotRefMeta {
+  role: string;
+  name: string;
+  hint?: string;
+  value?: string;
+  checked?: boolean;
+  href?: string;
+  semantics?: Record<string, unknown>;
+}
+
+const CHECKABLE_ARIA_ROLES = new Set([
+  "checkbox",
+  "radio",
+  "switch",
+  "menuitemcheckbox",
+  "menuitemradio"
+]);
+const VALUE_ARIA_ROLES = new Set([
+  "textbox",
+  "searchbox",
+  "combobox",
+  "spinbutton",
+  "slider"
+]);
+
+function unescapeAriaString(value: string): string {
+  return value.replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+}
+
+function parseAriaInlineValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return unescapeAriaString(trimmed.slice(1, -1));
+  }
+  return trimmed;
+}
+
 /** References are owned by this service, never recycled after a navigation. */
 export class EngineReferences {
   private next = randomInt(100000, 900000);
   private refs = new Map<string, { page: Page; locator: Locator }>();
-  private refMeta = new Map<string, { role: string; name: string; hint?: string }>();
+  private refMeta = new Map<string, SnapshotRefMeta>();
   private sensitivePages = new WeakSet<object>();
   private previousSnapshots = new WeakMap<object, Map<string, { url: string; snapshot: string }>>();
   private generationSeq = 0;
@@ -313,24 +350,9 @@ export class EngineReferences {
       }
     }
 
-    // Pass 2: exact (role, name) match in order (when Playwright renumbers source refs on same doc)
-    for (let i = 0; i < rawEntries.length; i++) {
-      if (usedRawIndices.has(i)) continue;
-      const entry = rawEntries[i];
-      const matchIdx = preserveRefs.findIndex(
-        (prev, idx) =>
-          !usedPreserveIndices.has(idx) &&
-          prev.role === entry.role &&
-          prev.name === entry.name
-      );
-      if (matchIdx >= 0) {
-        usedPreserveIndices.add(matchIdx);
-        usedRawIndices.add(i);
-        mapping.set(entry.source, preserveRefs[matchIdx].ref);
-      }
-    }
-
-    // Pass 3: same (sourceRef, role) match (in-place label/state change on same node)
+    // Pass 2: exact (sourceRef, role) match BEFORE name-based fallback so controls
+    // on stable source refs that rename or swap labels keep their DOM node binding
+    // and surface as `changed` instead of silently swapping public refs.
     for (let i = 0; i < rawEntries.length; i++) {
       if (usedRawIndices.has(i)) continue;
       const entry = rawEntries[i];
@@ -339,6 +361,24 @@ export class EngineReferences {
           !usedPreserveIndices.has(idx) &&
           prev.sourceRef === entry.source &&
           prev.role === entry.role
+      );
+      if (matchIdx >= 0) {
+        usedPreserveIndices.add(matchIdx);
+        usedRawIndices.add(i);
+        mapping.set(entry.source, preserveRefs[matchIdx].ref);
+      }
+    }
+
+    // Pass 3: exact (role, name) match in order for remaining entries when
+    // Playwright renumbers source refs across snapshots on the same document.
+    for (let i = 0; i < rawEntries.length; i++) {
+      if (usedRawIndices.has(i)) continue;
+      const entry = rawEntries[i];
+      const matchIdx = preserveRefs.findIndex(
+        (prev, idx) =>
+          !usedPreserveIndices.has(idx) &&
+          prev.role === entry.role &&
+          prev.name === entry.name
       );
       if (matchIdx >= 0) {
         usedPreserveIndices.add(matchIdx);
@@ -358,7 +398,7 @@ export class EngineReferences {
     snapshot: string;
     version: string;
     snapshotGeneration: number;
-    refs: Record<string, { role: string; name: string }>;
+    refs: Record<string, SnapshotRefMeta>;
     sourceRefs: Record<string, string>;
     root?: string;
     delta?: boolean;
@@ -433,7 +473,7 @@ export class EngineReferences {
       : undefined;
 
     this.clear();
-    const metadata: Record<string, { role: string; name: string }> = {};
+    const metadata: Record<string, SnapshotRefMeta> = {};
     const sourceRefs: Record<string, string> = {};
     const mapping = new Map<string, string>();
     const allocated = new Set<string>(preserved ? preserved.values() : []);
@@ -498,14 +538,71 @@ export class EngineReferences {
         }
       }
     }
-    for (const line of snapshot.split("\n")) {
+    const snapshotLines = snapshot.split("\n");
+    for (let lineIdx = 0; lineIdx < snapshotLines.length; lineIdx++) {
+      const line = snapshotLines[lineIdx];
       const ref = line.match(/\[ref=(e\d+)\]/)?.[1];
-      if (ref) {
-        const match = line.match(/^\s*-\s+(\S+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
-        const info = { role: match?.[1] || "element", name: match?.[2] || "" };
-        metadata[ref] = info;
-        this.refMeta.set(ref, info);
+      if (!ref) continue;
+      const match = line.match(/^(\s*)-\s+(\S+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
+      const indent = match?.[1]?.length ?? 0;
+      const role = match?.[2] || "element";
+      const name = match?.[3] ? unescapeAriaString(match[3]) : "";
+      const info: SnapshotRefMeta = { role, name };
+
+      const semantics: Record<string, unknown> = {};
+      if (CHECKABLE_ARIA_ROLES.has(role)) {
+        if (/\[checked=mixed\]/i.test(line)) {
+          info.checked = false;
+          semantics.checkedState = "mixed";
+        } else {
+          info.checked = /\[checked(?:=true)?\]/i.test(line);
+        }
       }
+      if (/\[disabled(?:=true)?\]/i.test(line)) semantics.disabled = true;
+      if (/\[expanded(?:=true)?\]/i.test(line)) semantics.expanded = true;
+      if (/\[pressed=mixed\]/i.test(line)) semantics.pressed = "mixed";
+      else if (/\[pressed(?:=true)?\]/i.test(line)) semantics.pressed = true;
+      if (/\[selected(?:=true)?\]/i.test(line)) semantics.selected = true;
+      if (Object.keys(semantics).length > 0) info.semantics = semantics;
+
+      const lastBracket = line.lastIndexOf("]");
+      const tailAfterBrackets = lastBracket >= 0 ? line.slice(lastBracket + 1) : "";
+      const inlineValueMatch = tailAfterBrackets.match(/^\s*:\s*(.+)$/);
+
+      if (VALUE_ARIA_ROLES.has(role)) {
+        if (inlineValueMatch) {
+          info.value = parseAriaInlineValue(inlineValueMatch[1]);
+        } else if (tailAfterBrackets.trim() === ":") {
+          // Multi-line value children (e.g., `- text: ...`)
+          const childTexts: string[] = [];
+          for (let j = lineIdx + 1; j < snapshotLines.length; j++) {
+            const child = snapshotLines[j];
+            const childIndentMatch = child.match(/^(\s*)-\s+/);
+            if (!childIndentMatch || childIndentMatch[1].length <= indent) break;
+            const textChild = child.match(/^\s*-\s+text:\s*(.+)$/);
+            if (textChild) childTexts.push(parseAriaInlineValue(textChild[1]));
+          }
+          info.value = childTexts.join("\n");
+        } else {
+          info.value = "";
+        }
+      }
+
+      if (role === "link" && tailAfterBrackets.trim() === ":") {
+        for (let j = lineIdx + 1; j < snapshotLines.length; j++) {
+          const child = snapshotLines[j];
+          const childIndentMatch = child.match(/^(\s*)-\s+/);
+          if (!childIndentMatch || childIndentMatch[1].length <= indent) break;
+          const urlChild = child.match(/^\s*-\s+\/url:\s*(.+)$/);
+          if (urlChild) {
+            info.href = parseAriaInlineValue(urlChild[1]);
+            break;
+          }
+        }
+      }
+
+      metadata[ref] = info;
+      this.refMeta.set(ref, info);
     }
     this.version = randomUUID();
     this.activeGeneration = ++this.generationSeq;

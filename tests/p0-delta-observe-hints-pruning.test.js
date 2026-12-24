@@ -210,6 +210,50 @@ test("delta contract: unchanged, bounded hunks, truncation, and graceful fallbac
   );
   assert.equal(controlChanged.mode, "fallback");
   assert.equal(controlChanged.deltaFallbackReason, "control-changed");
+
+  // Non-control page text change on Extension format (Controls unchanged) -> delta with contentDelta
+  const extBase = buildDeltaBaseline({
+    observationVersion: "ev1",
+    url: "https://app.test/account",
+    title: "Account",
+    documentKey: "F1:doc-1",
+    capturedAtMs: 1_000_000,
+    candidates: baseCandidates,
+    snapshot: "Account summary\nBalance: $100\n\nControls:\n- button \"Save\" [ref=e1]"
+  });
+  const extTextChanged = computeObservationDelta(
+    extBase,
+    {
+      observationVersion: "ev2",
+      url: "https://app.test/account",
+      title: "Account",
+      documentKey: "F1:doc-1",
+      candidates: baseCandidates,
+      snapshot: "Account summary\nBalance: $85\nError: Low funds\n\nControls:\n- button \"Save\" [ref=e1]"
+    },
+    { nowMs: 1_005_000 }
+  );
+  assert.equal(extTextChanged.mode, "delta");
+  assert.equal(extTextChanged.unchanged, false);
+  assert.equal(extTextChanged.contentChanged, true);
+  assert.deepEqual(extTextChanged.contentDelta.removedLines, ["Balance: $100"]);
+  assert.deepEqual(extTextChanged.contentDelta.addedLines, ["Balance: $85", "Error: Low funds"]);
+
+  // Scroll-only annotation difference inside Extension Controls section does NOT cause false content diff
+  const extScrollOnly = computeObservationDelta(
+    extBase,
+    {
+      observationVersion: "ev3",
+      url: "https://app.test/account",
+      title: "Account",
+      documentKey: "F1:doc-1",
+      candidates: baseCandidates,
+      snapshot: "Account summary\nBalance: $100\n\nControls:\n- button \"Save\" [ref=e1] (outside viewport; scroll into view)"
+    },
+    { nowMs: 1_005_000 }
+  );
+  assert.equal(extScrollOnly.mode, "unchanged");
+  assert.equal(extScrollOnly.unchanged, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -390,6 +434,127 @@ test("gateway observe --delta/--diff preserves refs for browser act, returns unc
   });
   assert.equal(obsExp.deltaFallback, true);
   assert.equal(obsExp.deltaFallbackReason, "baseline-expired");
+});
+
+test("gateway delta preserves stable source-ref node bindings when labels swap, extracts ARIA control states, and detects non-control text changes", async () => {
+  // 1) Swapped accessible names on stable source refs (s1/s2) MUST preserve DOM node bindings & report changed (not unchanged!)
+  {
+    const { engine, clicks } = createGatewayFixture({
+      snapshots: [
+        '- main:\n  - button "Start" [ref=s1]\n  - button "Stop" [ref=s2]',
+        '- main:\n  - button "Stop" [ref=s1]\n  - button "Start" [ref=s2]'
+      ]
+    });
+    const first = await engine.execute({
+      session: "gw-swap",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput(["observe"])
+    });
+    const startRef = first.fast.candidates.find((c) => c.label === "Start").ref;
+    const stopRef = first.fast.candidates.find((c) => c.label === "Stop").ref;
+
+    const second = await engine.execute({
+      session: "gw-swap",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput(["observe", "--delta"])
+    });
+    assert.equal(second.unchanged, false, "swapping labels on existing DOM nodes must not report unchanged");
+    assert.equal(second.changed.length, 2);
+    const s1Change = second.changed.find((c) => c.ref === startRef);
+    const s2Change = second.changed.find((c) => c.ref === stopRef);
+    assert.equal(s1Change.label, "Stop");
+    assert.equal(s1Change.previous.label, "Start");
+    assert.equal(s2Change.label, "Start");
+    assert.equal(s2Change.previous.label, "Stop");
+
+    // Acting on `startRef` must still target DOM node `s1`, not `s2`.
+    await engine.execute({
+      session: "gw-swap",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput([
+        "act",
+        "--params",
+        JSON.stringify({ kind: "click", observationVersion: second.observationVersion, ref: startRef })
+      ])
+    });
+    assert.equal(clicks[0], "s1");
+  }
+
+  // 2) Stateful ARIA controls (checkbox checked, textbox value, expanded/disabled semantics) & non-control alert text
+  {
+    const { engine } = createGatewayFixture({
+      snapshots: [
+        [
+          '- main:',
+          '  - paragraph: "Balance: $100"',
+          '  - checkbox "Agree" [ref=s1]',
+          '  - textbox "Email" [ref=s2]',
+          '  - button "Details" [ref=s3]'
+        ].join("\n"),
+        [
+          '- main:',
+          '  - paragraph: "Balance: $100"',
+          '  - checkbox "Agree" [checked] [ref=s1]',
+          '  - textbox "Email" [ref=s2]: alice@example.com',
+          '  - button "Details" [expanded] [ref=s3]'
+        ].join("\n"),
+        [
+          '- main:',
+          '  - paragraph: "Balance: $85"',
+          '  - alert: "Payment received"',
+          '  - checkbox "Agree" [checked] [ref=s1]',
+          '  - textbox "Email" [ref=s2]: alice@example.com',
+          '  - button "Details" [expanded] [ref=s3]'
+        ].join("\n")
+      ]
+    });
+
+    const o1 = await engine.execute({
+      session: "gw-state",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput(["observe"])
+    });
+    assert.equal(o1.fast.candidates.find((c) => c.label === "Agree").checked, false);
+    assert.equal(o1.fast.candidates.find((c) => c.label === "Email").value, "");
+
+    const o2 = await engine.execute({
+      session: "gw-state",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput(["observe", "--delta"])
+    });
+    assert.equal(o2.unchanged, false);
+    assert.equal(o2.changed.length, 3);
+    const agreeChange = o2.changed.find((c) => c.label === "Agree");
+    assert.equal(agreeChange.checked, true);
+    assert.equal(agreeChange.previous.checked, false);
+    assert.ok(agreeChange.changedFields.includes("checked"));
+    const emailChange = o2.changed.find((c) => c.label === "Email");
+    assert.equal(emailChange.value, "alice@example.com");
+    assert.equal(emailChange.previous.value, "");
+    assert.ok(emailChange.changedFields.includes("value"));
+    const detailsChange = o2.changed.find((c) => c.label === "Details");
+    assert.equal(detailsChange.semantics.expanded, true);
+    assert.ok(detailsChange.changedFields.includes("semantics"));
+
+    // Non-control text change ONLY (all 3 controls identical) -> must NOT return unchanged:true!
+    const o3 = await engine.execute({
+      session: "gw-state",
+      json: true,
+      timeout: 5000,
+      args: normalizeCommonInput(["observe", "--delta"])
+    });
+    assert.equal(o3.unchanged, false);
+    assert.equal(o3.counts.changed, 0);
+    assert.equal(o3.contentChanged, true);
+    assert.ok(o3.contentDelta.removedLines.some((l) => l.includes("Balance: $100")));
+    assert.ok(o3.contentDelta.addedLines.some((l) => l.includes("Balance: $85")));
+    assert.ok(o3.contentDelta.addedLines.some((l) => l.includes("Payment received")));
+  }
 });
 
 test("gateway observe --root <CSS|@ref> scopes subtree and returns structured error when unresolvable", async () => {

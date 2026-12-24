@@ -1100,6 +1100,7 @@ export class NativeControlService {
           changed: computed.changed,
           removed: computed.removed,
           ...(computed.truncated ? { truncated: true, omitted: computed.omitted } : {}),
+          ...(computed.contentChanged ? { contentChanged: true, contentDelta: computed.contentDelta } : {}),
           ...(observation.availability ? { availability: observation.availability } : {}),
           ...(observation.screenshotDataUrl ? { screenshotDataUrl: observation.screenshotDataUrl } : {}),
           ...(observation.screenshotPath ? { screenshotPath: observation.screenshotPath } : {})

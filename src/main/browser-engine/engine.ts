@@ -981,7 +981,11 @@ export class BrowserEngine {
         ? "fill"
         : item.role === "combobox"
           ? "select"
-          : "click"
+          : "click",
+      ...(item.value !== undefined ? { value: item.value } : {}),
+      ...(item.checked !== undefined ? { checked: item.checked } : {}),
+      ...(item.href !== undefined ? { href: item.href } : {}),
+      ...(item.semantics !== undefined ? { semantics: item.semantics } : {})
     }));
     await this.enrichGatewayCandidateHints(page, frame, observed.snapshot, candidates);
 
@@ -1113,6 +1117,7 @@ export class BrowserEngine {
       changed: computed.changed,
       removed: computed.removed,
       ...(computed.truncated ? { truncated: true, omitted: computed.omitted } : {}),
+      ...(computed.contentChanged ? { contentChanged: true, contentDelta: computed.contentDelta } : {}),
       availability,
       ...dialogFields,
       ...screenshotFields

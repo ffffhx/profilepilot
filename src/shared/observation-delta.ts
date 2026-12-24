@@ -1,5 +1,7 @@
 export const DEFAULT_DELTA_BASELINE_TTL_MS = 5 * 60_000;
 export const DEFAULT_MAX_DELTA_HUNK_ITEMS = 50;
+export const DEFAULT_MAX_CONTENT_DELTA_LINES = 40;
+export const DEFAULT_MAX_CONTENT_DELTA_CHARS = 4000;
 
 export type ObservationDeltaFallbackReason =
   | "no-baseline"
@@ -75,6 +77,13 @@ export interface ObservationDeltaCurrentInput {
   snapshot?: string;
 }
 
+export interface ObservationContentDelta {
+  addedLines: string[];
+  removedLines: string[];
+  truncated?: boolean;
+  omitted?: { addedLines: number; removedLines: number };
+}
+
 export type ObservationDeltaComputed =
   | {
       mode: "fallback";
@@ -105,6 +114,8 @@ export type ObservationDeltaComputed =
       removed: ObservationDeltaRemovedItem[];
       truncated?: boolean;
       omitted?: { added: number; changed: number; removed: number };
+      contentChanged?: boolean;
+      contentDelta?: ObservationContentDelta;
     };
 
 const TRACKED_DIFF_FIELDS = [
@@ -207,6 +218,121 @@ export function evaluateDeltaFallback(
   return undefined;
 }
 
+const CONTROLS_SECTION_RE = /\n\nControls:\n[\s\S]*$/;
+const INLINE_REF_RE = /\s*\[ref=(?:e\d+|f\d+e\d+)\]/g;
+
+function normalizeSnapshotContentLines(snapshot: string): string[] {
+  // Extension FastBrowser snapshots append `\n\nControls:\n...` + frame footer;
+  // controls are already diffed structurally in `added`/`changed`/`removed`, so
+  // compare the page text portion to capture non-control content changes without
+  // false positives from scroll-only `(outside viewport)` control annotations.
+  const body = CONTROLS_SECTION_RE.test(snapshot)
+    ? snapshot.replace(CONTROLS_SECTION_RE, "")
+    : snapshot;
+  return body
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.replace(INLINE_REF_RE, "").trimEnd())
+    .filter((line) => line.trim().length > 0);
+}
+
+function computeContentDelta(
+  previousSnapshot: string | undefined,
+  currentSnapshot: string | undefined
+): ObservationContentDelta | undefined {
+  if (previousSnapshot === undefined || currentSnapshot === undefined) return undefined;
+  const prevLines = normalizeSnapshotContentLines(previousSnapshot);
+  const currLines = normalizeSnapshotContentLines(currentSnapshot);
+  if (
+    prevLines.length === currLines.length &&
+    prevLines.every((line, idx) => line === currLines[idx])
+  ) {
+    return undefined;
+  }
+
+  // Trim common prefix & suffix, then diff middle with LCS (bounded fallback for huge pages).
+  let prefix = 0;
+  while (prefix < prevLines.length && prefix < currLines.length && prevLines[prefix] === currLines[prefix]) {
+    prefix += 1;
+  }
+  let prevEnd = prevLines.length - 1;
+  let currEnd = currLines.length - 1;
+  while (prevEnd >= prefix && currEnd >= prefix && prevLines[prevEnd] === currLines[currEnd]) {
+    prevEnd -= 1;
+    currEnd -= 1;
+  }
+
+  const prevMid = prevLines.slice(prefix, prevEnd + 1);
+  const currMid = currLines.slice(prefix, currEnd + 1);
+  const allAdded: string[] = [];
+  const allRemoved: string[] = [];
+  const m = prevMid.length;
+  const n = currMid.length;
+
+  if (m * n <= 160_000) {
+    const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = prevMid[i] === currMid[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (prevMid[i] === currMid[j]) {
+        i += 1;
+        j += 1;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        allRemoved.push(prevMid[i]);
+        i += 1;
+      } else {
+        allAdded.push(currMid[j]);
+        j += 1;
+      }
+    }
+    while (i < m) {
+      allRemoved.push(prevMid[i]);
+      i += 1;
+    }
+    while (j < n) {
+      allAdded.push(currMid[j]);
+      j += 1;
+    }
+  } else {
+    allRemoved.push(...prevMid);
+    allAdded.push(...currMid);
+  }
+
+  if (!allAdded.length && !allRemoved.length) return undefined;
+
+  const boundLines = (lines: string[]): { kept: string[]; omitted: number } => {
+    const kept: string[] = [];
+    let chars = 0;
+    for (const line of lines) {
+      if (kept.length >= DEFAULT_MAX_CONTENT_DELTA_LINES) break;
+      const clipped = line.length > 300 ? `${line.slice(0, 299)}…` : line;
+      if (chars + clipped.length > DEFAULT_MAX_CONTENT_DELTA_CHARS && kept.length > 0) break;
+      kept.push(clipped);
+      chars += clipped.length + 1;
+    }
+    return { kept, omitted: Math.max(0, lines.length - kept.length) };
+  };
+
+  const addedBounded = boundLines(allAdded);
+  const removedBounded = boundLines(allRemoved);
+  const truncated = addedBounded.omitted > 0 || removedBounded.omitted > 0;
+
+  return {
+    addedLines: addedBounded.kept,
+    removedLines: removedBounded.kept,
+    ...(truncated
+      ? { truncated: true, omitted: { addedLines: addedBounded.omitted, removedLines: removedBounded.omitted } }
+      : {})
+  };
+}
+
 export function computeObservationDelta(
   baseline: ObservationDeltaBaseline | undefined,
   current: ObservationDeltaCurrentInput,
@@ -279,8 +405,16 @@ export function computeObservationDelta(
     baseline.title !== undefined &&
     current.title !== undefined &&
     baseline.title !== current.title;
+  const contentDelta = computeContentDelta(baseline.snapshot, current.snapshot);
+  const contentChanged = Boolean(contentDelta);
 
-  if (allAdded.length === 0 && allChanged.length === 0 && allRemoved.length === 0 && !titleChanged) {
+  if (
+    allAdded.length === 0 &&
+    allChanged.length === 0 &&
+    allRemoved.length === 0 &&
+    !titleChanged &&
+    !contentChanged
+  ) {
     return {
       mode: "unchanged",
       unchanged: true,
@@ -320,6 +454,7 @@ export function computeObservationDelta(
     added,
     changed,
     removed,
-    ...(truncated ? { truncated: true, omitted } : {})
+    ...(truncated ? { truncated: true, omitted } : {}),
+    ...(contentChanged && contentDelta ? { contentChanged: true, contentDelta } : {})
   };
 }

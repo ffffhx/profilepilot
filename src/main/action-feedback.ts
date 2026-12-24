@@ -1,9 +1,12 @@
+import type { SettledWaitResult } from '../shared/browser-settled-wait';
+
 /** Input completion is separate from both observation and business completion. */
 export interface ActionFeedback<T> {
   actionOutcome: 'completed';
   observationStatus: 'available' | 'unavailable';
   observation?: T;
   observationError?: { code: string; message: string };
+  settle?: SettledWaitResult;
   nextStep: 'use-observation' | 'observe-or-check-control';
 }
 export const ACTION_SETTLE_MS = 500;
@@ -14,15 +17,28 @@ export async function observeAfterAction<T>(options: {
   check?: () => void | Promise<void>;
   invalidate: (error: unknown) => void;
   settleMs?: number;
+  waitForSettle?: () => Promise<SettledWaitResult | void>;
   errorCode?: string;
 }): Promise<ActionFeedback<T>> {
   try {
     await options.check?.();
-    await new Promise(resolve => setTimeout(resolve, options.settleMs ?? ACTION_SETTLE_MS));
+    let settle: SettledWaitResult | undefined;
+    if (options.waitForSettle) {
+      const settled = await options.waitForSettle();
+      if (settled && typeof settled === 'object') settle = settled;
+    } else {
+      await new Promise(resolve => setTimeout(resolve, options.settleMs ?? ACTION_SETTLE_MS));
+    }
     await options.check?.();
     const observation = await options.observe();
     await options.check?.();
-    return { actionOutcome: 'completed', observationStatus: 'available', observation, nextStep: 'use-observation' };
+    return {
+      actionOutcome: 'completed',
+      observationStatus: 'available',
+      observation,
+      ...(settle ? { settle } : {}),
+      nextStep: 'use-observation'
+    };
   } catch (error) {
     options.invalidate(error);
     return { actionOutcome: 'completed', observationStatus: 'unavailable', nextStep: 'observe-or-check-control',

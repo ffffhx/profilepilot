@@ -25,6 +25,22 @@ import { listSiteAdapters } from '../site-adapters/catalog';
 import { BrowserDebugSession, type DebugEvent } from '../browser-debug/session';
 import { globToRegExp } from '../browser-debug/records';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
+import {
+  buildSettleTrackerInstallScript,
+  buildSelectorWaitStateScript,
+  buildSettledWaitScript,
+  normalizeSettledWaitOptions,
+  type SelectorWaitState,
+  type SettledWaitOptions,
+  type SettledWaitResult
+} from '../../shared/browser-settled-wait';
+import {
+  buildInlineActionErrors,
+  buildInlineErrorDrainScript,
+  type InlineActionErrors,
+  type RawInlineHttpError,
+  type RawInlinePageError
+} from '../../shared/browser-inline-errors';
 import { writeScreenshotOutput } from '../screenshot-output';
 import { runBrowserAssertions } from './assert';
 import { normalizeBatchPlan, type BatchStep } from './batch';
@@ -1130,14 +1146,128 @@ export class NativeControlService {
       if (method === "site") return this.browser.siteAdapter(task, params, () => {
         if (session.ending || session.epoch !== epoch || this.sessions.get(task.sessionId) !== session) throw new NativeControlError("NATIVE_USER_IN_CONTROL", "会话已改变，网站适配读取停止。");
       });
+      const evalInTab = async (expression: string) => {
+        const res = this.browserCdp.has(task.sessionId)
+          ? await this.browserCdp.sendCdp(task.sessionId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, undefined, 15000)
+          : await this.bridge.request(task.profileId, "cdp", { sessionId: task.sessionId, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }, 15000);
+        if (res?.exceptionDetails) {
+          throw new NativeControlError("NATIVE_BROWSER_ERROR", `页面脚本执行失败：${res.exceptionDetails.exception?.description || res.exceptionDetails.text || "unknown error"}`);
+        }
+        return res?.result?.value;
+      };
+      const waitForPageSettled = async (options: SettledWaitOptions = {}): Promise<SettledWaitResult> => {
+        const normalized = normalizeSettledWaitOptions(options, (msg) => {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", msg);
+        });
+        const started = Date.now();
+        try {
+          const res = await evalInTab(buildSettledWaitScript(normalized));
+          if (res && typeof res === "object" && typeof (res as SettledWaitResult).settled === "boolean") {
+            return res as SettledWaitResult;
+          }
+          return {
+            settled: true,
+            timedOut: false,
+            reason: "fallback",
+            elapsedMs: Date.now() - started,
+            quietMs: normalized.quietMs,
+            maxWaitMs: normalized.maxWaitMs,
+            mutationCount: 0,
+            completedRequests: 0,
+            pendingRequests: 0,
+            scrollEvents: 0
+          };
+        } catch {
+          return {
+            settled: false,
+            timedOut: false,
+            reason: "navigated",
+            elapsedMs: Date.now() - started,
+            quietMs: normalized.quietMs,
+            maxWaitMs: normalized.maxWaitMs,
+            mutationCount: 0,
+            completedRequests: 0,
+            pendingRequests: 0,
+            scrollEvents: 0
+          };
+        }
+      };
+      const armActionWindow = async (): Promise<{ actionStartedAt: number; errorSeq?: number; debugCursor?: number }> => {
+        const debugCursor = session.debug?.status().active ? session.debug.currentSequence() : undefined;
+        try {
+          const mark = await evalInTab(buildSettleTrackerInstallScript());
+          if (mark && typeof mark === "object" && typeof mark.actionStartedAt === "number") {
+            return {
+              actionStartedAt: mark.actionStartedAt,
+              errorSeq: typeof mark.errorSeq === "number" ? mark.errorSeq : 0,
+              debugCursor
+            };
+          }
+        } catch {
+          // Best-effort tracker arming; mocked/restricted tabs still execute cleanly.
+        }
+        return { actionStartedAt: Date.now(), debugCursor };
+      };
+      const collectInlineErrorsForWindow = async (windowMark: { errorSeq?: number; debugCursor?: number }): Promise<InlineActionErrors | undefined> => {
+        const pageErrors: RawInlinePageError[] = [];
+        const httpErrors: RawInlineHttpError[] = [];
+        if (windowMark.debugCursor !== undefined && session.debug?.status().active) {
+          const sum = session.debug.summary({ sinceCursor: windowMark.debugCursor });
+          for (const item of sum.pageErrors.items) {
+            pageErrors.push({ kind: "pageerror", message: item.text, url: item.url, line: item.line });
+          }
+          for (const item of sum.console.recentErrors) {
+            pageErrors.push({ kind: "console", message: item.text, url: item.url, line: item.line });
+          }
+          for (const req of sum.network.failedRequests) {
+            httpErrors.push({ status: req.status, method: req.method, url: req.url, message: req.failure || req.statusText });
+          }
+        }
+        if (windowMark.errorSeq !== undefined) {
+          try {
+            const drained = await evalInTab(buildInlineErrorDrainScript(windowMark.errorSeq));
+            if (drained && typeof drained === "object") {
+              for (const item of Array.isArray(drained.pageErrors) ? drained.pageErrors : []) {
+                if (!item || typeof item.message !== "string") continue;
+                if (!pageErrors.some((p) => p.message === item.message)) {
+                  pageErrors.push({
+                    kind: item.kind === "console" ? "console" : "pageerror",
+                    message: item.message,
+                    ...(typeof item.url === "string" ? { url: item.url } : {}),
+                    ...(typeof item.line === "number" ? { line: item.line } : {})
+                  });
+                }
+              }
+              for (const item of Array.isArray(drained.httpErrors) ? drained.httpErrors : []) {
+                if (!item) continue;
+                const status = typeof item.status === "number" ? item.status : undefined;
+                const url = typeof item.url === "string" ? item.url : "";
+                if (!httpErrors.some((h) => h.url === url && h.status === status)) {
+                  httpErrors.push({
+                    ...(status !== undefined ? { status } : {}),
+                    ...(typeof item.method === "string" ? { method: item.method } : {}),
+                    url,
+                    ...(typeof item.message === "string" ? { message: item.message } : {})
+                  });
+                }
+              }
+            }
+          } catch {
+            // Page may have navigated or closed; keep any CDP debug errors already collected.
+          }
+        }
+        return buildInlineActionErrors({ pageErrors, httpErrors });
+      };
       const finishAction = async (
         result: unknown,
         options: {
           delta?: boolean;
           priorBaseline?: ObservationDeltaBaseline;
           priorInvalidatedReason?: ObservationDeltaFallbackReason;
+          windowMark?: { actionStartedAt: number; errorSeq?: number; debugCursor?: number };
         } = {}
       ) => {
+        const windowMark = options.windowMark;
         const feedbackEpoch = session.epoch;
         const tabId = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId)?.tabId;
         const feedback = await observeAfterBrowserAction({
@@ -1147,6 +1277,7 @@ export class NativeControlService {
                 !current?.connected || current.ownerSessionId !== task.sessionId || current.ownership !== 'agent' || current.pausedByBrowser || current.tabId !== tabId)
               throw new NativeControlError('NATIVE_USER_IN_CONTROL', '操作后的控制状态已改变。');
           },
+          waitForSettle: () => waitForPageSettled({ actionStartedAt: windowMark?.actionStartedAt }),
           observe: () => this.browser.observe(task, false, false),
           invalidate: () => this.browser.resetObservation(task)
         });
@@ -1154,6 +1285,7 @@ export class NativeControlService {
           task.observation = feedback.observation;
           session.observationGeneration++;
         }
+        const inlineErrors = windowMark ? await collectInlineErrorsForWindow(windowMark) : undefined;
         return {
           result,
           ...feedback,
@@ -1163,9 +1295,73 @@ export class NativeControlService {
                 priorBaseline: options.priorBaseline ?? session.lastObservationBaseline,
                 priorInvalidatedReason: options.priorInvalidatedReason ?? session.baselineInvalidatedReason
               })
-            : undefined
+            : undefined,
+          ...(inlineErrors ? { inlineErrors } : {})
         };
       };
+      const runWait = async (waitParams: Record<string, unknown>, defaultSelectorState: SelectorWaitState) => {
+        if (waitParams.settled === true) {
+          const settled = await waitForPageSettled({
+            ...(waitParams.quietMs !== undefined ? { quietMs: Number(waitParams.quietMs) } : {}),
+            ...(waitParams.maxWaitMs !== undefined ? { maxWaitMs: Number(waitParams.maxWaitMs) } : {})
+          });
+          return { waited: true, ...settled };
+        }
+        const ms = waitParams.ms !== undefined ? Number(waitParams.ms) : undefined;
+        if (ms !== undefined) {
+          if (!Number.isFinite(ms) || ms < 0 || ms > 30000) throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait ms 必须在 0–30000 之间。");
+          await new Promise((r) => setTimeout(r, ms));
+          return { waited: true, waitedMs: ms };
+        }
+        const timeoutMs = Math.min(30000, Math.max(100, Number(waitParams.timeoutMs ?? waitParams.timeout ?? 10000)));
+        const deadline = Date.now() + timeoutMs;
+        while (true) {
+          if (typeof waitParams.text === "string") {
+            const matched = await evalInTab(`String(document.body?.innerText || "").includes(${JSON.stringify(waitParams.text)})`);
+            if (matched) return { waited: true, matched: "text", text: waitParams.text };
+          } else if (typeof waitParams.selector === "string") {
+            let selectorState: SelectorWaitState = defaultSelectorState;
+            if (waitParams.visible === true) {
+              selectorState = "visible";
+            } else if (waitParams.state !== undefined) {
+              const rawState = String(waitParams.state);
+              if (!["attached", "detached", "visible", "hidden"].includes(rawState)) {
+                throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait state 必须为 attached、detached、visible 或 hidden。");
+              }
+              selectorState = rawState as SelectorWaitState;
+            }
+            const probe = await evalInTab(buildSelectorWaitStateScript(waitParams.selector, selectorState));
+            if (probe && typeof probe === "object" && probe.error) {
+              throw new NativeControlError("NATIVE_INVALID_REQUEST", `无效选择器 "${waitParams.selector}"：${probe.error}`);
+            }
+            if (probe && typeof probe === "object" && probe.matched === true) {
+              return {
+                waited: true,
+                matched: "selector",
+                selector: waitParams.selector,
+                state: selectorState,
+                ...(selectorState === "visible" ? { visible: true } : {})
+              };
+            }
+          } else if (typeof waitParams.url === "string") {
+            const actualUrl = String(await evalInTab("location.href") || "");
+            const matched = /[*?]/.test(waitParams.url) ? globToRegExp(waitParams.url).test(actualUrl) : actualUrl.includes(waitParams.url);
+            if (matched) return { waited: true, matched: "url", url: actualUrl };
+          } else if (typeof waitParams.fn === "string") {
+            const matched = await evalInTab(`Boolean((() => (${waitParams.fn}))())`);
+            if (matched) return { waited: true, matched: "fn" };
+          } else {
+            throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait 需要 settled、ms、text、selector、url 或 fn。");
+          }
+          if (Date.now() >= deadline) {
+            throw new NativeControlError("NATIVE_BROWSER_ERROR", `wait 超时（${timeoutMs}ms）。`);
+          }
+          await new Promise((r) => setTimeout(r, 120));
+        }
+      };
+      if (method === "wait") {
+        return runWait(params, "visible");
+      }
       if (method === "dialog") {
         const accept = typeof params.accept === "boolean"
           ? params.accept
@@ -1176,6 +1372,7 @@ export class NativeControlService {
               : undefined;
         if (typeof accept !== "boolean") throw new NativeControlError("NATIVE_INVALID_REQUEST", "dialog 需要布尔值 accept 或 action: accept/dismiss。");
         task.observation = undefined;
+        const windowMark = await armActionWindow();
         const dialogResult = this.browserCdp.has(task.sessionId)
           ? await this.browserCdp.handleDialog(task.sessionId, accept, typeof params.promptText === "string" ? params.promptText : undefined)
           : await this.bridge.request(task.profileId, "dialog", {
@@ -1183,12 +1380,13 @@ export class NativeControlService {
               accept,
               ...(typeof params.promptText === "string" ? { promptText: params.promptText } : {})
             });
-        return finishAction(dialogResult);
+        return finishAction(dialogResult, { windowMark });
       }
       if (method === "act") {
         const deltaRequested = parseDeltaFlag(params, "act");
         const priorBaseline = session.lastObservationBaseline;
         const priorInvalidatedReason = session.baselineInvalidatedReason;
+        const windowMark = await armActionWindow();
         const { result, metadata } = await executeNativeBrowserAct({
           params,
           task,
@@ -1204,7 +1402,7 @@ export class NativeControlService {
           uploadFiles: (ref, files) => this.browser.uploadFiles(task, ref, files),
           consumeObservation: () => { task.observation = undefined; }
         });
-        return { ...metadata, ...await finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason }) };
+        return { ...metadata, ...await finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason, windowMark }) };
       }
       if (method === "fill-secret") {
         const ref = typeof params.ref === "string" ? params.ref.trim() : "";
@@ -1287,6 +1485,7 @@ export class NativeControlService {
           );
         }
         const observation = task.observation;
+        const windowMark = await armActionWindow();
         let result: unknown;
         try {
           if (method === "pointer") {
@@ -1307,17 +1506,8 @@ export class NativeControlService {
             }
           }
         } finally { task.observation = undefined; }
-        return finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason });
+        return finishAction(result, { delta: deltaRequested, priorBaseline, priorInvalidatedReason, windowMark });
       }
-      const evalInTab = async (expression: string) => {
-        const res = this.browserCdp.has(task.sessionId)
-          ? await this.browserCdp.sendCdp(task.sessionId, "Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, undefined, 15000)
-          : await this.bridge.request(task.profileId, "cdp", { sessionId: task.sessionId, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } }, 15000);
-        if (res?.exceptionDetails) {
-          throw new NativeControlError("NATIVE_BROWSER_ERROR", `页面脚本执行失败：${res.exceptionDetails.exception?.description || res.exceptionDetails.text || "unknown error"}`);
-        }
-        return res?.result?.value;
-      };
       if (method === "screenshot") {
         const invalidShot = (message: string): never => { throw new NativeControlError("NATIVE_INVALID_REQUEST", message); };
         const hasRedline = guardedParams.redline !== undefined;
@@ -1482,33 +1672,8 @@ export class NativeControlService {
             return { ok: true, result: { url: parsedUrl.href, version: (fb.observation as any)?.version, title: (fb.observation as any)?.title } };
           }
           if (step.op === "wait") {
-            const ms = step.ms !== undefined ? Number(step.ms) : undefined;
-            if (ms !== undefined) {
-              if (!Number.isFinite(ms) || ms < 0 || ms > 30000) throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait ms 必须在 0–30000 之间。");
-              await new Promise((r) => setTimeout(r, ms));
-              return { ok: true, result: { waitedMs: ms } };
-            }
-            const timeoutMs = Math.min(30000, Math.max(100, Number(step.timeoutMs ?? step.timeout ?? 10000)));
-            const deadline = Date.now() + timeoutMs;
-            while (true) {
-              if (typeof step.text === "string") {
-                const matched = await evalInTab(`String(document.body?.innerText || "").includes(${JSON.stringify(step.text)})`);
-                if (matched) return { ok: true, result: { matched: "text", text: step.text } };
-              } else if (typeof step.selector === "string") {
-                const matched = await evalInTab(`Boolean(document.querySelector(${JSON.stringify(step.selector)}))`);
-                if (matched) return { ok: true, result: { matched: "selector", selector: step.selector } };
-              } else if (typeof step.url === "string") {
-                const actualUrl = String(await evalInTab("location.href") || "");
-                const matched = /[*?]/.test(step.url) ? globToRegExp(step.url).test(actualUrl) : actualUrl.includes(step.url);
-                if (matched) return { ok: true, result: { matched: "url", url: actualUrl } };
-              } else {
-                throw new NativeControlError("NATIVE_INVALID_REQUEST", "wait 步骤需要 ms、text、selector 或 url。");
-              }
-              if (Date.now() >= deadline) {
-                throw new NativeControlError("NATIVE_BROWSER_ERROR", `wait 超时（${timeoutMs}ms）。`);
-              }
-              await new Promise((r) => setTimeout(r, 150));
-            }
+            const waitOutcome = await runWait(step, "attached");
+            return { ok: true, result: waitOutcome };
           }
           if (step.op === "observe") {
             if (session.strictBackground && (step.safeActivate === true || step.foreground === true) && step.allowActivate !== true) {

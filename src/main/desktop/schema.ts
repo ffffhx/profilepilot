@@ -5,14 +5,22 @@ export const desktopWindowIdSchema = z.string().regex(/^[a-f0-9]{32}$/);
 const coordinate = z.number().int().min(0).max(8191);
 const pointerKinds = new Set(['click', 'double_click', 'move', 'drag', 'wheel']);
 const referenceKinds = new Set(['invoke', 'set_value', 'toggle', 'select', 'expand', 'collapse', 'scroll', 'focus', 'restore', 'minimize', 'maximize']);
+const commonVerificationFields = ['verifyWindow', 'expectedWindow'] as const;
 const actionFields = {
-  invoke: ['ref'], set_value: ['ref', 'value'], toggle: ['ref'], select: ['ref'],
-  expand: ['ref'], collapse: ['ref'], scroll: ['ref', 'horizontal', 'vertical'], focus: ['ref'],
-  restore: ['ref'], minimize: ['ref'], maximize: ['ref'],
-  click: ['ref', 'x', 'y', 'button', 'coordSpace'], double_click: ['ref', 'x', 'y', 'button', 'coordSpace'],
-  move: ['ref', 'x', 'y', 'coordSpace'], drag: ['ref', 'x', 'y', 'toX', 'toY', 'button', 'coordSpace'],
-  wheel: ['ref', 'x', 'y', 'deltaX', 'deltaY', 'coordSpace'], type_text: ['ref', 'value'], press_key: ['ref', 'keys']
+  invoke: ['ref', ...commonVerificationFields], set_value: ['ref', 'value', 'verifyEcho', 'echoPaceMs', ...commonVerificationFields], toggle: ['ref', ...commonVerificationFields], select: ['ref', ...commonVerificationFields],
+  expand: ['ref', ...commonVerificationFields], collapse: ['ref', ...commonVerificationFields], scroll: ['ref', 'horizontal', 'vertical', ...commonVerificationFields], focus: ['ref', ...commonVerificationFields],
+  restore: ['ref', ...commonVerificationFields], minimize: ['ref', ...commonVerificationFields], maximize: ['ref', ...commonVerificationFields],
+  click: ['ref', 'x', 'y', 'button', 'coordSpace', ...commonVerificationFields], double_click: ['ref', 'x', 'y', 'button', 'coordSpace', ...commonVerificationFields],
+  move: ['ref', 'x', 'y', 'coordSpace', ...commonVerificationFields], drag: ['ref', 'x', 'y', 'toX', 'toY', 'button', 'coordSpace', ...commonVerificationFields],
+  wheel: ['ref', 'x', 'y', 'deltaX', 'deltaY', 'coordSpace', ...commonVerificationFields], type_text: ['ref', 'value', 'verifyEcho', 'echoPaceMs', ...commonVerificationFields], press_key: ['ref', 'keys', ...commonVerificationFields]
 } satisfies Record<string, string[]>;
+
+export const desktopExpectedWindowSchema = z.object({
+  id: desktopWindowIdSchema.optional(),
+  title: z.string().max(512).optional(),
+  process: z.string().min(1).max(256).optional(),
+  pid: z.number().int().positive().optional()
+}).strict().refine(value => Object.values(value).some(item => item !== undefined), 'expectedWindow 至少提供一个窗口身份匹配字段。');
 
 // Keep a common object type for the service while rejecting fields that a
 // particular action would otherwise silently ignore.
@@ -25,7 +33,11 @@ export const desktopActionSchema = z.object({
   x: coordinate.optional(), y: coordinate.optional(), toX: coordinate.optional(), toY: coordinate.optional(),
   coordSpace: z.enum(['image', 'normalized', 'physical']).optional(),
   deltaX: z.number().int().min(-1200).max(1200).optional(), deltaY: z.number().int().min(-1200).max(1200).optional(),
-  button: z.enum(['left', 'right', 'middle']).optional()
+  button: z.enum(['left', 'right', 'middle']).optional(),
+  verifyWindow: z.boolean().optional(),
+  expectedWindow: desktopExpectedWindowSchema.optional(),
+  verifyEcho: z.boolean().optional(),
+  echoPaceMs: z.number().int().min(0).max(500).optional()
 }).strict().superRefine((action, ctx) => {
   const invalid = (field: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message });
   const allowed = new Set<string>(['version', 'kind', ...actionFields[action.kind]]);

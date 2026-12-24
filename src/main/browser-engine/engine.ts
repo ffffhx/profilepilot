@@ -28,6 +28,27 @@ import {
 import { BrowserDebugSession } from '../browser-debug/session';
 import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
+import {
+  buildSettleTrackerInstallScript,
+  buildSettledWaitScript,
+  normalizeSettledWaitOptions,
+  type SettledWaitOptions,
+  type SettledWaitResult
+} from '../../shared/browser-settled-wait';
+import {
+  buildInlineActionErrors,
+  type InlineActionErrors,
+  type RawInlineHttpError,
+  type RawInlinePageError
+} from '../../shared/browser-inline-errors';
+import {
+  checkClickHitTestInPage,
+  formValidationErrorCode,
+  validateFormElementInPage,
+  type ClickHitTestResult,
+  type FormPreActionValidationResult,
+  type InterceptingElementInfo
+} from '../../shared/browser-action-guards';
 import { runBrowserAssertions } from '../native-control/assert';
 import { BrowserTabRecorder, isFfmpegAvailable, type RecordFormat } from '../native-control/recorder';
 import { runOrchestratedRecording } from '../native-control/record-run-orchestrator';
@@ -134,9 +155,47 @@ export async function verifyHiddenPageInput<T>(
       move: 0,
       hit: 0,
       releaseFirst: false,
+      intercepting: null as InterceptingElementInfo | null,
       on(event: Event) {
         if (!event.isTrusted) return;
-        if (press.includes(event.type)) { probe.press += 1; if (event.composedPath().includes(element)) probe.hit += 1; }
+        if (press.includes(event.type)) {
+          probe.press += 1;
+          if (event.composedPath().includes(element)) {
+            probe.hit += 1;
+          } else if (!probe.intercepting) {
+            const target = (event.composedPath()[0] || event.target) as Element | null;
+            if (target && typeof target.tagName === "string") {
+              const tag = target.tagName.toLowerCase();
+              const id = typeof (target as HTMLElement).id === "string" && (target as HTMLElement).id.trim()
+                ? (target as HTMLElement).id.trim().slice(0, 120) : undefined;
+              const cls = typeof target.getAttribute === "function" ? target.getAttribute("class") : "";
+              const className = typeof cls === "string" && cls.trim() ? cls.trim().replace(/\s+/g, " ").slice(0, 160) : undefined;
+              const role = target.getAttribute?.("role")?.trim().slice(0, 64) || undefined;
+              const ariaLabel = target.getAttribute?.("aria-label")?.trim().replace(/\s+/g, " ").slice(0, 120) || undefined;
+              const isPw = tag === "input" && String((target as HTMLInputElement).type || "").toLowerCase() === "password";
+              const rawText = isPw ? "" : String((target as HTMLElement).innerText || target.textContent || "").replace(/\s+/g, " ").trim();
+              const text = rawText ? rawText.slice(0, 120) : undefined;
+              const r = typeof target.getBoundingClientRect === "function" ? target.getBoundingClientRect() : null;
+              const box = r && Number.isFinite(r.x) && Number.isFinite(r.y)
+                ? { x: Math.round(r.x * 100) / 100, y: Math.round(r.y * 100) / 100, width: Math.round(r.width * 100) / 100, height: Math.round(r.height * 100) / 100 }
+                : undefined;
+              const pe = event as MouseEvent;
+              const point = Number.isFinite(pe.clientX) && Number.isFinite(pe.clientY)
+                ? { x: Math.round(pe.clientX * 100) / 100, y: Math.round(pe.clientY * 100) / 100 }
+                : undefined;
+              probe.intercepting = {
+                tag,
+                ...(id ? { id } : {}),
+                ...(className ? { className } : {}),
+                ...(role ? { role } : {}),
+                ...(ariaLabel ? { ariaLabel } : {}),
+                ...(text ? { text } : {}),
+                ...(box ? { box } : {}),
+                ...(point ? { point } : {})
+              };
+            }
+          }
+        }
         else if (release.includes(event.type)) { if (!probe.press) probe.releaseFirst = true; }
         else probe.move += 1;
       },
@@ -154,7 +213,13 @@ export async function verifyHiddenPageInput<T>(
       const probe = (element.ownerDocument.defaultView as any)?.__ppilotInputProbe;
       if (!probe) return null;
       probe.off();
-      return { press: probe.press as number, move: probe.move as number, hit: probe.hit as number, releaseFirst: probe.releaseFirst as boolean };
+      return {
+        press: probe.press as number,
+        move: probe.move as number,
+        hit: probe.hit as number,
+        releaseFirst: probe.releaseFirst as boolean,
+        interceptingElement: (probe.intercepting || undefined) as InterceptingElementInfo | undefined
+      };
     }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => null);
     const judged = Boolean(failure) || options.judgeSuccess !== false;
     const received = !seen || (expect === "press" ? seen.press > 0 : seen.press + seen.move > 0);
@@ -173,7 +238,8 @@ export async function verifyHiddenPageInput<T>(
     if (seen && !failure && options.judgeTarget && seen.press > 0 && seen.hit === 0) {
       throw new EngineError(
         "Another element received the click: something lies on top of the target at the point clicked. Read the page (snapshot) to see what covers it and what the click did before acting again.",
-        "BROWSER_CLICK_INTERCEPTED"
+        "BROWSER_CLICK_INTERCEPTED",
+        seen.interceptingElement ? { interceptingElement: seen.interceptingElement } : undefined
       );
     }
   }
@@ -497,6 +563,59 @@ export class BrowserEngine {
     }
     return newTabs;
   }
+  private async waitForPageSettled(options: SettledWaitOptions = {}): Promise<SettledWaitResult> {
+    const normalized = normalizeSettledWaitOptions(options, (msg) => {
+      throw new EngineError(msg, "BROWSER_INVALID_ARGUMENTS");
+    });
+    const frame = this.frame;
+    if (!frame || (typeof frame.isDetached === "function" && frame.isDetached()) || typeof frame.evaluate !== "function") {
+      const started = Date.now();
+      return {
+        settled: true,
+        timedOut: false,
+        reason: "fallback",
+        elapsedMs: Date.now() - started,
+        quietMs: normalized.quietMs,
+        maxWaitMs: normalized.maxWaitMs,
+        mutationCount: 0,
+        completedRequests: 0,
+        pendingRequests: 0,
+        scrollEvents: 0
+      };
+    }
+    const started = Date.now();
+    try {
+      const raw = await frame.evaluate(buildSettledWaitScript(normalized));
+      if (raw && typeof raw === "object" && typeof (raw as SettledWaitResult).settled === "boolean") {
+        return raw as SettledWaitResult;
+      }
+      return {
+        settled: true,
+        timedOut: false,
+        reason: "fallback",
+        elapsedMs: Date.now() - started,
+        quietMs: normalized.quietMs,
+        maxWaitMs: normalized.maxWaitMs,
+        mutationCount: 0,
+        completedRequests: 0,
+        pendingRequests: 0,
+        scrollEvents: 0
+      };
+    } catch {
+      return {
+        settled: false,
+        timedOut: false,
+        reason: "navigated",
+        elapsedMs: Date.now() - started,
+        quietMs: normalized.quietMs,
+        maxWaitMs: normalized.maxWaitMs,
+        mutationCount: 0,
+        completedRequests: 0,
+        pendingRequests: 0,
+        scrollEvents: 0
+      };
+    }
+  }
   async execute(command: EngineCommand): Promise<any> {
     const isTopLevel = this.batchDepth === 0;
     if (isTopLevel && command.args[0] === "connect") {
@@ -504,53 +623,150 @@ export class BrowserEngine {
     }
     const pageBefore = this.page;
     const dialogSeqBefore = pageBefore ? (this.lastDialogs.get(pageBefore)?.seq || 0) : this.dialogSeq;
-    const data = await this.withCommandTimeout(() => this.executeCommand(command), command.args[0] === 'connect' ? Math.max(35000, command.timeout) : command.timeout);
-    const activePage = this.page || pageBefore;
-    const latestDialogRecord = activePage ? this.lastDialogs.get(activePage) : undefined;
-    const dialogFiredDuringCommand = Boolean(latestDialogRecord && latestDialogRecord.seq > dialogSeqBefore);
-    const pendingDialog = this.pendingDialogInfo(this.page);
-    const newTabs = isTopLevel && !["tab", "tabs", "window", "connect", "close", "quit", "exit"].includes(command.args[0])
-      ? await this.drainNewTabs()
-      : [];
-    const attachWatchdogFields = (target: any): any => {
-      if (!target || typeof target !== "object" || Array.isArray(target)) return target;
-      const extra: Record<string, unknown> = {};
-      if (newTabs.length > 0 && !("newTabs" in target)) extra.newTabs = newTabs;
-      if (pendingDialog && !("pendingDialog" in target)) extra.pendingDialog = pendingDialog;
-      if (dialogFiredDuringCommand && latestDialogRecord && !("lastDialog" in target)) {
-        const { seq: _seq, ...publicDialog } = latestDialogRecord;
-        extra.lastDialog = publicDialog;
-      }
-      return Object.keys(extra).length > 0 ? { ...target, ...extra } : target;
+    const needsObserve = commandNeedsObservation(command.args);
+    const trackInlineErrors = isTopLevel && (needsObserve || command.args[0] === "act" || command.args[0] === "action");
+    const collectedPageErrors: RawInlinePageError[] = [];
+    const collectedHttpErrors: RawInlineHttpError[] = [];
+    const debugCursorBefore = trackInlineErrors && this.debug?.status().active ? this.debug.currentSequence() : undefined;
+
+    let trackedPage: Page | undefined;
+    const onPageError = (err: Error) => {
+      collectedPageErrors.push({ kind: "pageerror", message: err?.message || String(err) });
     };
-    if (command.observeAfterAction === false || !commandNeedsObservation(command.args)) {
-      return attachWatchdogFields(data);
-    }
-    let postActionDelta = false;
-    if (["action", "act"].includes(command.args[0])) {
-      const rawParams = option(command.args.slice(1), "--params");
-      if (rawParams) {
-        try {
-          const parsedParams = JSON.parse(rawParams) as { delta?: unknown; diff?: unknown };
-          postActionDelta = parsedParams.delta === true || parsedParams.diff === true;
-        } catch { /* ignore malformed params; executeCommand already validates */ }
+    const onConsole = (msg: { type?: () => string; text?: () => string; location?: () => { url?: string; lineNumber?: number } }) => {
+      if (typeof msg?.type === "function" && msg.type() === "error") {
+        const loc = typeof msg.location === "function" ? msg.location() : undefined;
+        collectedPageErrors.push({
+          kind: "console",
+          message: typeof msg.text === "function" ? msg.text() : String(msg),
+          ...(loc?.url ? { url: loc.url } : {}),
+          ...(typeof loc?.lineNumber === "number" ? { line: loc.lineNumber } : {})
+        });
       }
+    };
+    const onResponse = (res: { status?: () => number; statusText?: () => string; url?: () => string; request?: () => { method?: () => string } }) => {
+      const status = typeof res?.status === "function" ? res.status() : 0;
+      if (status >= 400) {
+        const req = typeof res.request === "function" ? res.request() : undefined;
+        collectedHttpErrors.push({
+          status,
+          method: typeof req?.method === "function" ? req.method() : undefined,
+          url: typeof res.url === "function" ? res.url() : "",
+          message: typeof res.statusText === "function" ? res.statusText() : undefined
+        });
+      }
+    };
+    const onRequestFailed = (req: { url?: () => string; method?: () => string; failure?: () => { errorText?: string } | null }) => {
+      const failure = typeof req?.failure === "function" ? req.failure() : null;
+      const errText = failure?.errorText || "";
+      if (/ERR_ABORTED/i.test(errText)) return;
+      collectedHttpErrors.push({
+        method: typeof req?.method === "function" ? req.method() : undefined,
+        url: typeof req?.url === "function" ? req.url() : "",
+        message: errText || "network request failed"
+      });
+    };
+
+    const attachErrorWatchers = (target: Page | undefined) => {
+      if (!trackInlineErrors || !target || typeof target.on !== "function" || typeof target.off !== "function") return;
+      trackedPage = target;
+      target.on("pageerror", onPageError as any);
+      target.on("console", onConsole as any);
+      target.on("response", onResponse as any);
+      target.on("requestfailed", onRequestFailed as any);
+    };
+    const detachErrorWatchers = () => {
+      if (!trackedPage || typeof trackedPage.off !== "function") return;
+      trackedPage.off("pageerror", onPageError as any);
+      trackedPage.off("console", onConsole as any);
+      trackedPage.off("response", onResponse as any);
+      trackedPage.off("requestfailed", onRequestFailed as any);
+      trackedPage = undefined;
+    };
+
+    const actionStartedAt = Date.now();
+    if (needsObserve && this.frame && typeof this.frame.evaluate === "function" && !(typeof this.frame.isDetached === "function" && this.frame.isDetached())) {
+      await this.frame.evaluate(buildSettleTrackerInstallScript()).catch(() => undefined);
     }
-    const epoch = this.controlEpoch;
-    const feedback = await observeAfterBrowserAction({
-      check: () => { if (epoch !== this.controlEpoch) throw new EngineError('Control changed after input', 'BROWSER_USER_IN_CONTROL'); },
-      observe: () => this.withCommandTimeout(async () => {
-        await this.transport!.request('Browser.getVersion');
-        if (this.page && this.dialogs.has(this.page)) throw new EngineError('A native dialog is pending', 'BROWSER_DIALOG_PENDING');
-        const observation = await this.observeCommon(
-          postActionDelta ? ["--params", JSON.stringify({ delta: true })] : []
-        );
-        await this.transport!.request('Browser.getVersion');
-        return observation;
-      }, 8000),
-      invalidate: () => this.references.clear()
-    });
-    return attachWatchdogFields({ ...data, ...feedback });
+
+    attachErrorWatchers(pageBefore);
+    try {
+      const data = await this.withCommandTimeout(() => this.executeCommand(command), command.args[0] === 'connect' ? Math.max(35000, command.timeout) : command.timeout);
+      const activePage = this.page || pageBefore;
+      const latestDialogRecord = activePage ? this.lastDialogs.get(activePage) : undefined;
+      const dialogFiredDuringCommand = Boolean(latestDialogRecord && latestDialogRecord.seq > dialogSeqBefore);
+      const pendingDialog = this.pendingDialogInfo(this.page);
+      const newTabs = isTopLevel && !["tab", "tabs", "window", "connect", "close", "quit", "exit"].includes(command.args[0])
+        ? await this.drainNewTabs()
+        : [];
+      const collectInlineErrors = (): InlineActionErrors | undefined => {
+        if (!trackInlineErrors) return undefined;
+        const pageErrs = [...collectedPageErrors];
+        const httpErrs = [...collectedHttpErrors];
+        if (debugCursorBefore !== undefined && this.debug?.status().active) {
+          const sum = this.debug.summary({ sinceCursor: debugCursorBefore });
+          for (const item of sum.pageErrors.items) {
+            if (!pageErrs.some((p) => p.message === item.text)) {
+              pageErrs.push({ kind: "pageerror", message: item.text, url: item.url, line: item.line });
+            }
+          }
+          for (const item of sum.console.recentErrors) {
+            if (!pageErrs.some((p) => p.message === item.text)) {
+              pageErrs.push({ kind: "console", message: item.text, url: item.url, line: item.line });
+            }
+          }
+          for (const req of sum.network.failedRequests) {
+            if (!httpErrs.some((h) => h.url === req.url && h.status === req.status)) {
+              httpErrs.push({ status: req.status, method: req.method, url: req.url, message: req.failure || req.statusText });
+            }
+          }
+        }
+        return buildInlineActionErrors({ pageErrors: pageErrs, httpErrors: httpErrs });
+      };
+      const attachWatchdogFields = (target: any, inlineErrors?: InlineActionErrors): any => {
+        if (!target || typeof target !== "object" || Array.isArray(target)) return target;
+        const extra: Record<string, unknown> = {};
+        if (newTabs.length > 0 && !("newTabs" in target)) extra.newTabs = newTabs;
+        if (pendingDialog && !("pendingDialog" in target)) extra.pendingDialog = pendingDialog;
+        if (dialogFiredDuringCommand && latestDialogRecord && !("lastDialog" in target)) {
+          const { seq: _seq, ...publicDialog } = latestDialogRecord;
+          extra.lastDialog = publicDialog;
+        }
+        if (inlineErrors && !("inlineErrors" in target)) extra.inlineErrors = inlineErrors;
+        return Object.keys(extra).length > 0 ? { ...target, ...extra } : target;
+      };
+      if (command.observeAfterAction === false || !needsObserve) {
+        return attachWatchdogFields(data, collectInlineErrors());
+      }
+      let postActionDelta = false;
+      if (["action", "act"].includes(command.args[0])) {
+        const rawParams = option(command.args.slice(1), "--params");
+        if (rawParams) {
+          try {
+            const parsedParams = JSON.parse(rawParams) as { delta?: unknown; diff?: unknown };
+            postActionDelta = parsedParams.delta === true || parsedParams.diff === true;
+          } catch { /* ignore malformed params; executeCommand already validates */ }
+        }
+      }
+      const epoch = this.controlEpoch;
+      const feedback = await observeAfterBrowserAction({
+        check: () => { if (epoch !== this.controlEpoch) throw new EngineError('Control changed after input', 'BROWSER_USER_IN_CONTROL'); },
+        waitForSettle: () => this.waitForPageSettled({ actionStartedAt }),
+        observe: () => this.withCommandTimeout(async () => {
+          await this.transport!.request('Browser.getVersion');
+          if (this.page && this.dialogs.has(this.page)) throw new EngineError('A native dialog is pending', 'BROWSER_DIALOG_PENDING');
+          const observation = await this.observeCommon(
+            postActionDelta ? ["--params", JSON.stringify({ delta: true })] : []
+          );
+          await this.transport!.request('Browser.getVersion');
+          return observation;
+        }, 8000),
+        invalidate: () => this.references.clear()
+      });
+      return attachWatchdogFields({ ...data, ...feedback }, collectInlineErrors());
+    } finally {
+      detachErrorWatchers();
+    }
   }
   private isTransportHealthy(): boolean {
     if (!this.browser?.isConnected() || !this.transport) return false;
@@ -1353,7 +1569,55 @@ export class BrowserEngine {
     if (kind === "click") await this.recorder.animateClickAt(cx, cy);
     else await this.recorder.animatePointerTo(cx, cy);
   }
+  private async preValidateElementAction(locator: Locator, verb: string, args: string[]): Promise<void> {
+    if (["click", "dblclick", "hover", "focus", "fill", "type", "check", "uncheck", "select", "upload"].includes(verb) && typeof locator.count === "function") {
+      const count = await locator.count().catch(() => 1);
+      if (count > 1) {
+        throw new EngineError(
+          `Selector matched ${count} elements ambiguously; narrow the selector or use a unique @ref.`,
+          formValidationErrorCode("ambiguous"),
+          { validationCode: "ambiguous", matchCount: count }
+        );
+      }
+    }
+    if (["click", "dblclick", "fill", "type", "check", "uncheck", "select", "upload"].includes(verb) && typeof locator.evaluate === "function") {
+      const validation = await locator
+        .evaluate(validateFormElementInPage, { verb, values: verb === "select" ? args : undefined })
+        .catch(() => undefined) as FormPreActionValidationResult | undefined;
+      if (validation && typeof validation === "object" && validation.ok === false && validation.validationCode) {
+        throw new EngineError(
+          validation.message || `Form pre-action validation failed: ${validation.validationCode}`,
+          formValidationErrorCode(validation.validationCode),
+          {
+            validationCode: validation.validationCode,
+            ...(validation.availableOptions ? { availableOptions: validation.availableOptions } : {}),
+            ...(validation.matchCount !== undefined ? { matchCount: validation.matchCount } : {})
+          }
+        );
+      }
+    }
+    if ((verb === "click" || verb === "dblclick") && typeof locator.evaluate === "function") {
+      const hitTest = await locator
+        .evaluate(checkClickHitTestInPage)
+        .catch(() => undefined) as ClickHitTestResult | undefined;
+      if (hitTest && typeof hitTest === "object" && hitTest.occluded === true) {
+        const culprit = hitTest.interceptingElement;
+        const label = culprit
+          ? `<${culprit.tag}${culprit.id ? `#${culprit.id}` : ""}${culprit.role ? `[role="${culprit.role}"]` : ""}>`
+          : "another element";
+        throw new EngineError(
+          `Click target is intercepted by ${label} even after scrolling to center. Inspect details.interceptingElement before acting again.`,
+          "BROWSER_CLICK_INTERCEPTED",
+          {
+            ...(culprit ? { interceptingElement: culprit } : {}),
+            scrolledToCenter: hitTest.scrolledToCenter
+          }
+        );
+      }
+    }
+  }
   private async interact(locator: Locator, verb: string, args: string[]): Promise<any> {
+    await this.preValidateElementAction(locator, verb, args);
     const recActive = Boolean(this.recorder?.hasPointerOverlay());
     const pointer = ["click", "dblclick", "hover", "check", "uncheck"].includes(verb)
       ? await hiddenPagePointerOptions(this.current().page, locator)
@@ -1366,19 +1630,40 @@ export class BrowserEngine {
         judgeTarget: verb === "click" || verb === "dblclick"
       })
       : run();
+    const runWithInterceptAttribution = async <T>(run: () => Promise<T>): Promise<T> => {
+      try {
+        return await run();
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        if (/intercepts pointer events/i.test(msg) && !(error instanceof EngineError)) {
+          const hitTest = typeof locator.evaluate === "function"
+            ? await locator.evaluate(checkClickHitTestInPage).catch(() => undefined) as ClickHitTestResult | undefined
+            : undefined;
+          throw new EngineError(
+            "Click target was intercepted by another element. Inspect details.interceptingElement before acting again.",
+            "BROWSER_CLICK_INTERCEPTED",
+            {
+              ...(hitTest?.interceptingElement ? { interceptingElement: hitTest.interceptingElement } : {}),
+              scrolledToCenter: Boolean(hitTest?.scrolledToCenter)
+            }
+          );
+        }
+        throw error;
+      }
+    };
     switch (verb) {
       case "click":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
-          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
+          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), runWithInterceptAttribution(() => act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] })))]);
           await this.select(popup); return { url: popup.url() };
         }
-        await act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER }));
+        await runWithInterceptAttribution(() => act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER })));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "dblclick":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await act(() => locator.dblclick({ ...pointer, ...SEQUENTIAL_POINTER }));
+        await runWithInterceptAttribution(() => act(() => locator.dblclick({ ...pointer, ...SEQUENTIAL_POINTER })));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "hover":
@@ -1447,7 +1732,7 @@ export class BrowserEngine {
             : '[role="option"], [role="menuitemradio"], [role="listbox"] > li';
           const candidates = frame.locator(optionSelector);
           await candidates.first().waitFor({ state: "visible", timeout: Math.min(this.timeout, 5000) }).catch(() => undefined);
-          const matchedIndex = await candidates.evaluateAll((elements, desired) => {
+          const rawMatchResult: any = await candidates.evaluateAll((elements, desired) => {
             const norm = (s: string) => s.replace(/\s+/g, " ").trim();
             const targetNorm = norm(desired);
             const targetLower = targetNorm.toLowerCase();
@@ -1458,28 +1743,49 @@ export class BrowserEngine {
               const rect = htmlEl.getBoundingClientRect();
               return rect.width > 0 && rect.height > 0;
             };
-            const visibleIndices = elements
+            const visibleItems = elements
               .map((el, idx) => ({ el, idx }))
               .filter(({ el }) => isVisible(el));
-            const exact = visibleIndices.find(({ el }) => {
+            const availableOptions = visibleItems.slice(0, 20).map(({ el }) => ({
+              value: String(el.getAttribute("data-value") ?? el.getAttribute("value") ?? ""),
+              label: norm((el as HTMLElement).innerText || el.textContent || el.getAttribute("aria-label") || "")
+            }));
+            const exact = visibleItems.filter(({ el }) => {
               const dataVal = el.getAttribute("data-value") ?? el.getAttribute("value");
               const ariaLabel = el.getAttribute("aria-label");
               const text = norm((el as HTMLElement).innerText || el.textContent || "");
               return dataVal === desired || (ariaLabel !== null && norm(ariaLabel) === targetNorm) || text === targetNorm;
             });
-            if (exact) return exact.idx;
-            const insensitive = visibleIndices.find(({ el }) => {
+            if (exact.length === 1) return { status: "ok" as const, index: exact[0].idx, availableOptions };
+            if (exact.length > 1) return { status: "ambiguous" as const, matchCount: exact.length, availableOptions };
+            const insensitive = visibleItems.filter(({ el }) => {
               const dataVal = (el.getAttribute("data-value") ?? el.getAttribute("value") ?? "").toLowerCase();
               const ariaLabel = norm(el.getAttribute("aria-label") || "").toLowerCase();
               const text = norm((el as HTMLElement).innerText || el.textContent || "").toLowerCase();
               return dataVal === targetLower || ariaLabel === targetLower || text === targetLower;
             });
-            return insensitive ? insensitive.idx : -1;
+            if (insensitive.length === 1) return { status: "ok" as const, index: insensitive[0].idx, availableOptions };
+            if (insensitive.length > 1) return { status: "ambiguous" as const, matchCount: insensitive.length, availableOptions };
+            return { status: "option_not_found" as const, availableOptions };
           }, targetValue);
-          if (matchedIndex < 0) {
-            throw new EngineError(`Option "${targetValue}" not found in custom combobox/listbox`, "BROWSER_ELEMENT_NOT_FOUND");
+          const matchResult = typeof rawMatchResult === "number"
+            ? (rawMatchResult >= 0 ? { status: "ok" as const, index: rawMatchResult } : { status: "option_not_found" as const })
+            : rawMatchResult;
+          if (matchResult?.status === "ambiguous") {
+            throw new EngineError(
+              `Option "${targetValue}" matched ${matchResult.matchCount} visible options ambiguously in custom combobox/listbox`,
+              formValidationErrorCode("ambiguous"),
+              { validationCode: "ambiguous", matchCount: matchResult.matchCount, availableOptions: matchResult.availableOptions }
+            );
           }
-          await candidates.nth(matchedIndex).click(SEQUENTIAL_POINTER);
+          if (!matchResult || matchResult.status !== "ok" || typeof matchResult.index !== "number" || matchResult.index < 0) {
+            throw new EngineError(
+              `Option "${targetValue}" not found in custom combobox/listbox`,
+              formValidationErrorCode("option_not_found"),
+              { validationCode: "option_not_found", ...(matchResult?.availableOptions ? { availableOptions: matchResult.availableOptions } : {}) }
+            );
+          }
+          await candidates.nth(matchResult.index).click(SEQUENTIAL_POINTER);
         }
         break;
       }
@@ -1561,6 +1867,17 @@ export class BrowserEngine {
   }
   private async wait(args: string[]): Promise<any> {
     const { page, frame } = this.current();
+    const settledInline = args.find((a) => a.startsWith("--settled="));
+    const settledRequested = has(args, "--settled") || settledInline !== undefined;
+    if (settledRequested) {
+      const quietArg = option(args, "--quiet-ms");
+      const maxArg = option(args, "--max-ms") ?? (settledInline ? settledInline.slice("--settled=".length) : undefined);
+      const settled = await this.waitForPageSettled({
+        ...(quietArg !== undefined ? { quietMs: Number(quietArg) } : {}),
+        ...(maxArg !== undefined && maxArg !== "" ? { maxWaitMs: Number(maxArg) } : {})
+      });
+      return { waited: true, ...settled };
+    }
     const text = option(args, "--text"), url = option(args, "--url"), load = option(args, "--load"), fn = option(args, "--fn");
     if (text !== undefined) await frame.getByText(text).first().waitFor({ state: "visible" });
     else if (url !== undefined) await frame.waitForURL(url, { timeout: this.timeout });

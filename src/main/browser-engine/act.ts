@@ -120,7 +120,12 @@ export async function executeEngineBrowserAct(
     },
     consumeObservation: () => deps.references.clear(),
     createStaleError: (message) => new EngineError(message, "BROWSER_STALE_REF"),
-    createRelocationError: (_reason, message) => new EngineError(message, "BROWSER_ELEMENT_NOT_FOUND")
+    createRelocationError: (reason, message) =>
+      new EngineError(
+        message,
+        "BROWSER_ELEMENT_NOT_FOUND",
+        reason === "ambiguous" ? { validationCode: "ambiguous" } : undefined
+      )
   });
 
   return {

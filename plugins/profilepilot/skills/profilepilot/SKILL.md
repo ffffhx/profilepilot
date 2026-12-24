@@ -80,12 +80,12 @@ The extension route can run without the desktop app once the CLI and extension a
 Do **not** write ad-hoc sleep/`eval` polling loops when waiting for UI readiness or chaining steps. Use native `batch` + `wait`, and match the exact wire format of the active connection — Extension and Gateway use **incompatible** input and result schemas:
 
 - **Extension (`ppilot browser --session TASK batch --file plan.json`)**:
-  - Input: JSON or YAML (`--file`, `--steps`, `--stdin`; `bail` defaults to `true`, pass `--continue-on-error` to keep running after a step failure). Empty `steps` and nested `batch` ops are rejected (`NATIVE_INVALID_REQUEST`, exit `64`). There is **no** standalone Extension `wait` command — use `op: "wait"` inside `batch`.
+  - Input: JSON or YAML (`--file`, `--steps`, `--stdin`; `bail` defaults to `true`, pass `--continue-on-error` to keep running after a step failure). Empty `steps` and nested `batch` ops are rejected (`NATIVE_INVALID_REQUEST`, exit `64`). Standalone `wait` is also available (`ppilot browser --session TASK wait --settled [--quiet-ms 120] [--max-ms 2000]`, or `wait SELECTOR [--visible|--state visible|attached|detached|hidden]`).
   - Verified template (`plan.json`):
     ```json
     {"bail":true,"steps":[{"op":"wait","selector":"[data-testid=report]","timeoutMs":8000},{"op":"wait","text":"打分详情","timeoutMs":8000},{"op":"observe"}]}
     ```
-  - Semantics & error propagation: `wait.selector` checks **DOM existence** (`document.querySelector`), **not** visibility — pair with `wait.text` or `assert --selector ... --visible` when visibility matters. Check top-level `ok`, **numeric** `result.failed` (`> 0` exits `1`), and per-step `result.steps[].ok` (plus `code`/`error`).
+  - Semantics & error propagation: `wait.selector` inside `batch` supports `visible: true` (and `state: "visible"|"attached"|"detached"|"hidden"`, matching Gateway visibility semantics) as well as `settled: true`; standalone `wait SELECTOR` defaults to `visible`. Check top-level `ok`, **numeric** `result.failed` (`> 0` exits `1`), and per-step `result.steps[].ok` (plus `code`/`error`).
 - **Gateway (`ppilot browser --session TASK --cdp PORT` / `ppilot electron --session TASK --cdp PORT`)**:
   - Input: JSON array of string command arrays via `--json batch --stdin --bail` (or quoted command strings). Passing Extension-style object rows (`{"op":...}`) or nested `batch` is rejected (`BROWSER_INVALID_ARGUMENTS`, exit `64`). `--bail` is opt-in; without it, remaining rows run and any failure still exits `1`.
   - Verified template:
@@ -94,15 +94,20 @@ Do **not** write ad-hoc sleep/`eval` polling loops when waiting for UI readiness
     [["wait","[data-testid=report]","--state","visible"],["wait","--text","打分详情"],["observe"]]
     EOF
     ```
-  - Standalone `wait`: `ppilot browser --session TASK --cdp PORT --timeout 8000 wait "[data-testid=report]" --state visible` (supports `--state attached|detached|visible|hidden`, `MS`, `--text`, `--url`, `--load`, `--fn`). Check `ppilot browser --connection gateway batch --help` and `ppilot browser --connection gateway wait --help` anytime.
+  - Standalone `wait`: `ppilot browser --session TASK --cdp PORT wait --settled [--quiet-ms 120] [--max-ms 2000]` or `wait "[data-testid=report]" --state visible` (supports `--settled`, `--state attached|detached|visible|hidden`, `MS`, `--text`, `--url`, `--load`, `--fn`). Check `ppilot browser --connection gateway batch --help` and `ppilot browser --connection gateway wait --help` anytime.
   - Semantics & error propagation: check **boolean** `data.failed` (`true` exits `1`) and per-step `data.results[].success` (plus `error` and optional failure `observation`).
 
 | Dimension | Extension (`ppilot browser`) | Gateway (`--cdp PORT` / `ppilot electron`) |
 | --- | --- | --- |
 | Input format | JSON/YAML `{bail, steps:[{op,...}]}` via `batch --file plan.json` | JSON `string[][]` via `--json batch --stdin --bail` |
-| Selector wait | Existence only (`document.querySelector`) | Visibility/state (`--state visible\|attached\|detached\|hidden`, default `visible`) |
-| Standalone `wait` | No (use `batch` step `op: "wait"`) | Yes (`wait SELECTOR\|MS\|--text\|--url\|--load\|--fn`) |
+| Selector wait | `visible: true` / `state` (`visible\|attached\|detached\|hidden`); standalone defaults `visible` | Visibility/state (`--state visible\|attached\|detached\|hidden`, default `visible`) |
+| Standalone `wait` | Yes (`wait --settled\|SELECTOR\|MS\|--text\|--url\|--fn`) | Yes (`wait --settled\|SELECTOR\|MS\|--text\|--url\|--load\|--fn`) |
 | Failure check | Numeric `result.failed` (`> 0`) & `steps[].ok` | Boolean `data.failed` & `results[].success` |
+
+**Post-action settled wait, inline errors & pre-action guards (Extension & Gateway)**:
+- Browser actions replace fixed 500 ms sleeps with a bounded event-driven `settled` heuristic (default quiet window `120 ms`, max bound `2000 ms`) watching DOM mutations, action-triggered `fetch`/`XHR` completion, and scroll settle while explicitly ignoring `setInterval` heartbeats, SSE (`text/event-stream`), and WebSockets.
+- Newly occurring uncaught page/console errors and failed HTTP responses (`status >= 400`) during an action window are attached directly as a compact, secret-redacted `inlineErrors` summary (`pageErrorCount`, `httpErrorCount`, top entries; zero raw auth tokens).
+- Click occlusion (`BROWSER_CLICK_INTERCEPTED`) scrolls to center and re-checks before failing with structured `details.interceptingElement` metadata (`tag`, `id`, `className`, `role`, `text`, `box`, `point`). Pre-action form validation fails closed before dispatching blind input with stable `details.validationCode` values: `not_editable`, `read_only`, `disabled`, `option_not_found`, and `ambiguous`.
 
 Report observed results and remaining prerequisites. A successful CLI call does not by itself prove that the website or device completed the intended operation. Local screenshots and outputs may contain private content; save only what the task needs. The host agent may transmit observations to its model provider under the host's data settings.
 

@@ -1,6 +1,10 @@
 export const ENGINE_VERSION = "1.3.0";
 export class EngineError extends Error {
-  constructor(message: string, readonly code = "BROWSER_ENGINE_ERROR") { super(message); }
+  constructor(
+    message: string,
+    readonly code = "BROWSER_ENGINE_ERROR",
+    readonly details?: Record<string, unknown>
+  ) { super(message); }
 }
 export interface EngineCommand {
   session: string;
@@ -91,7 +95,7 @@ export function splitCommand(line: string): string[] {
 
 export const engineHelp = `ProfilePilot TypeScript browser engine ${ENGINE_VERSION}
 Use ppilot browser --session TASK --cdp LOGICAL_PORT COMMAND
-Page actions wait 500 ms and include a fresh observation. --no-observe skips
+Page actions use an event-driven bounded settled wait (DOM mutations, action-triggered fetch/XHR, scroll settle) and include a fresh observation. --no-observe skips
 this feedback when a higher-level caller observes after a composite operation.
 
 open URL | back | forward | reload
@@ -112,7 +116,7 @@ get text|html|value|attr|count|box|styles SELECTOR [ATTRIBUTE]
 get title|url | is visible|enabled|checked SELECTOR
 find role|text|label|placeholder|alt|title|testid QUERY ACTION [VALUE]
 find first|last SELECTOR ACTION | find nth INDEX SELECTOR ACTION
-wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
+wait SELECTOR [--state attached|detached|visible|hidden] | wait --settled [--quiet-ms MS] [--max-ms MS] | wait MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
 tab [list|new [URL]|close [ID]|ID] | window new [URL] | frame SELECTOR|main
 screenshot [PATH] [--output|--out PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT] | pdf PATH
 record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]

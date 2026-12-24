@@ -127,6 +127,10 @@ the action instead of silently clamping the point onto another window.
 
 Supported action kinds:
 
+- **Closed-loop window & typing verification (opt-in)**:
+  - Pass `--verify-window` (or `"verifyWindow": true` / `"expectedWindow": {"id","title","process","pid"}` in action JSON, or CLI `--expected-app` / `--expected-window-title`) to verify exact live target window identity (`id`, `pid`, `process`, optional `title`, enabled/non-minimized state) right before input dispatch. Any mismatch fails closed with `DESKTOP_WINDOW_MISMATCH` (exit `75`, `actionOutcome: "not-executed"`) without sending input.
+  - Pass `--verify-echo` (or `"verifyEcho": true` with optional `"echoPaceMs": 0..500` on `type_text` / `set_value`) for echo-paced closed-loop verification against readable Accessibility/UIA values (`echoVerification: {status, verified, chunksSent, totalChunks, expectedLength, observedLength}`). Password/secure/redacted controls (`password: true` / `valueStatus: "redacted"`) skip readback (`status: "skipped_sensitive"`, `secretRedacted: true`) and apps that do not expose readable `AXValue`/UIA value fall back cleanly (`status: "unverifiable"`) without breaking input or ever echoing secret values.
+
 | Kind | Parameters and behavior |
 | --- | --- |
 | `invoke`, `toggle`, `select`, `expand`, `collapse`, `focus` | Use a fresh `ref`; use the actions reported for that control. |

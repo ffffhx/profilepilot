@@ -43,7 +43,7 @@ export async function requestNativeControl(command: any, root = nativeControlRoo
         const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         noteControlTraceResponse({ ok: value.ok, requestId: value.requestId || command.requestId, code: value.code, recovery: value.recovery });
         if (value.ok) resolve(value.result);
-        else reject(Object.assign(new NativeControlError(value.code || "NATIVE_BROWSER_ERROR", value.error, value.recovery),
+        else reject(Object.assign(new NativeControlError(value.code || "NATIVE_BROWSER_ERROR", value.error, value.recovery, value.details),
           { requestId: value.requestId, sessionId: value.sessionId, partialResult: value.partialResult }));
       } catch (error) { reject(error); } });
     });
@@ -87,8 +87,10 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
              [--selector CSS] [--container CSS] [--context-padding PX]
              [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]
                                  PNG capture (with optional element crop, context padding & Figma-style DOM redline)
+  wait --settled [--quiet-ms MS] [--max-ms MS] | wait SELECTOR [--visible|--state STATE] | wait MS | wait --text STR | wait --url PAT | wait --fn JS
+                                 Event-driven bounded settle or selector/text/url/fn wait
   batch [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]
-                                 Run multi-step JSON/YAML sequence with console/network summary
+                                 Run multi-step JSON/YAML sequence with console/network summary (wait supports visible:true and settled:true)
   assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow]
          [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]
                                  Run E2E assertions; exits non-zero with structured failures
@@ -296,6 +298,57 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     } catch (error) {
       if (error instanceof VaultError) throw new NativeControlError(error.code, error.message);
       throw error;
+    }
+  } else if (method === "wait") {
+    params = readParams(inline, file, stdin);
+    while (args.length) {
+      const arg = args.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (!parsed) {
+        if (arg.startsWith("-")) invalidInput(`未知 wait 参数：${arg}。运行 ppilot browser wait --help 查看用法。`);
+        if (/^\d+$/.test(arg) && params.selector === undefined && params.ms === undefined) {
+          params.ms = Number(arg);
+        } else if (params.selector === undefined) {
+          params.selector = arg;
+        } else {
+          invalidInput(`wait 不支持多余位置参数：${arg}。`);
+        }
+        continue;
+      }
+      const key = parsed.flag;
+      const takeVal = () => {
+        const val = parsed.hasInlineValue ? parsed.inlineValue : args.shift();
+        if (val === undefined) invalidInput(`${key} 需要参数。`);
+        return val;
+      };
+      if (key === "--settled") {
+        params.settled = true;
+        if (parsed.hasInlineValue && parsed.inlineValue && parsed.inlineValue.length > 0) {
+          params.maxWaitMs = Number(parsed.inlineValue);
+        }
+      } else if (key === "--quiet-ms") {
+        params.quietMs = Number(takeVal());
+      } else if (key === "--max-ms") {
+        params.maxWaitMs = Number(takeVal());
+      } else if (key === "--visible") {
+        if (parsed.hasInlineValue) invalidInput(`${key} 不接受参数值。`);
+        params.visible = true;
+      } else if (key === "--state") {
+        params.state = takeVal();
+      } else if (key === "--text") {
+        params.text = takeVal();
+      } else if (key === "--url") {
+        params.url = takeVal();
+      } else if (key === "--fn") {
+        params.fn = takeVal();
+      } else if (key === "--timeout") {
+        params.timeoutMs = Number(takeVal());
+      } else {
+        invalidInput(`未知 wait 参数：${arg}。运行 ppilot browser wait --help 查看用法。`);
+      }
+    }
+    if (params.selector !== undefined && params.visible === undefined && params.state === undefined) {
+      params.state = "visible";
     }
   } else if (method === "batch") {
     const batchFile = takeLongFlag(args, "--file", { onError: invalidInput, missingMessage: "--file 需要文件路径。" });

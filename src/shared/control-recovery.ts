@@ -24,9 +24,17 @@ export function controlRecovery(code: string, context: Partial<Pick<ControlRecov
     stage: "validation", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-connection",
     instruction: "已阻止新 Profile 静默覆盖已绑定的主 Profile；请先显式断开原绑定或确认替换，再重新配对。"
   };
-  else if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED|CONFIRMATION_REQUIRED/.test(code)) result = {
+  else if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED|CONFIRMATION_REQUIRED|FORM_NOT_EDITABLE|FORM_READ_ONLY|FORM_DISABLED|FORM_OPTION_NOT_FOUND|FORM_AMBIGUOUS/.test(code)) result = {
     stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "fix-input",
     instruction: "修正参数后重新调用；不要从失败结果中读取会话或元素引用。"
+  };
+  else if (code === "BROWSER_CLICK_INTERCEPTED" || code === "NATIVE_CLICK_INTERCEPTED") result = {
+    stage: "observation", actionOutcome: "not-executed", requiresUser: false, nextStep: "reobserve",
+    instruction: "目标元素被页面上的其他元素遮挡（详见 details.interceptingElement）；先关闭遮挡浮层或滚动页面后再重新观察并操作。"
+  };
+  else if (code === "DESKTOP_WINDOW_MISMATCH") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "reobserve",
+    instruction: "目标窗口身份校验未通过（详见 details），本次输入未发送。请重新运行 desktop windows / observe 确认目标窗口。"
   };
   else if (code === "NATIVE_FRAME_SESSION_STALE") result = {
     stage: "observation", actionOutcome: "unknown", requiresUser: false, nextStep: "reobserve",

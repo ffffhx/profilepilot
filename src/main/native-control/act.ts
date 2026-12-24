@@ -133,7 +133,12 @@ export async function executeNativeBrowserAct(
     },
     consumeObservation: deps.consumeObservation,
     createStaleError: (message) => new NativeControlError("NATIVE_OBSERVATION_STALE", message),
-    createRelocationError: (_reason, message) =>
-      new NativeControlError("NATIVE_ELEMENT_NOT_FOUND", message)
+    createRelocationError: (reason, message) =>
+      new NativeControlError(
+        "NATIVE_ELEMENT_NOT_FOUND",
+        message,
+        undefined,
+        reason === "ambiguous" ? { validationCode: "ambiguous" } : undefined
+      )
   });
 }

@@ -9,11 +9,12 @@ export class NativeControlError extends Error {
   requestId?: string;
   sessionId?: string;
   partialResult?: unknown;
+  details?: Record<string, unknown>;
   retryable?: boolean;
   actionOutcome?: ControlRecovery["actionOutcome"];
   nextStep?: string;
-  constructor(readonly code: string, message: string, recovery?: unknown) {
-    super(message); this.name = "NativeControlError"; this.recovery = parseControlRecovery(recovery);
+  constructor(readonly code: string, message: string, recovery?: unknown, details?: Record<string, unknown>) {
+    super(message); this.name = "NativeControlError"; this.recovery = parseControlRecovery(recovery); this.details = details;
   }
 }
 
@@ -69,6 +70,7 @@ export function nativeControlError(error: unknown): {
   requestId?: string;
   sessionId?: string;
   partialResult?: unknown;
+  details?: Record<string, unknown>;
 } {
   if (isSandboxSocketPermissionError(error)) {
     const wrapped = createSandboxSocketEpermError(error);
@@ -87,7 +89,7 @@ export function nativeControlError(error: unknown): {
   }
   const message = error instanceof Error ? error.message : String(error);
   const explicit = (error as { code?: unknown })?.code;
-  const code = typeof explicit === "string" && (explicit.startsWith("NATIVE_") || explicit.startsWith("VAULT_")) ? explicit
+  const code = typeof explicit === "string" && (explicit.startsWith("NATIVE_") || explicit.startsWith("VAULT_") || explicit === "BROWSER_CLICK_INTERCEPTED" || explicit.startsWith("BROWSER_FORM_")) ? explicit
     // These bounded visual reads do not revoke ownership in the extension.
     // Match the complete legacy messages so real stop/takeover errors still win.
     : explicit === "BROWSER_INVALID_ARGUMENTS" || (error as Error)?.name === "ZodError" ? "NATIVE_INVALID_REQUEST"
@@ -109,6 +111,7 @@ export function nativeControlError(error: unknown): {
   const recovery = parseControlRecovery(detail?.recovery) || controlRecovery(code,
     message.startsWith("滚动已执行") ? { actionOutcome: "completed" } : {});
   return { code, message, recovery,
+    ...(detail?.details !== undefined ? { details: detail.details } : {}),
     ...(detail?.partialResult !== undefined ? { partialResult: detail.partialResult } : {}),
     ...(detail?.requestId ? { requestId: detail.requestId } : {}), ...(detail?.sessionId ? { sessionId: detail.sessionId } : {}),
     exitCode: ["NATIVE_USER_IN_CONTROL", "NATIVE_SESSION_CONFLICT", "NATIVE_FOCUS_LOCK_TIMEOUT", "NATIVE_OBSERVATION_STALE", "NATIVE_FRAME_SESSION_STALE", "NATIVE_TIMEOUT_UNCERTAIN", "NATIVE_COMMAND_TIMEOUT"].includes(code)

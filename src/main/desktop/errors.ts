@@ -7,6 +7,7 @@ const messages: Record<string, string> = {
   DESKTOP_SESSION_ENDED: '当前桌面会话已结束或不再有效。请检查 desktop status；新任务应使用新的会话名。',
   DESKTOP_BUSY: '上一次桌面操作尚未结束，请先检查状态和已有回执。',
   DESKTOP_WINDOW_CHANGED: '目标窗口已变化，请重新读取 desktop windows 并确认目标。',
+  DESKTOP_WINDOW_MISMATCH: '目标窗口身份校验未通过（窗口 ID、进程、PID 或标题不匹配），本次输入未发送。请重新运行 desktop windows / observe 确认目标窗口。',
   DESKTOP_INPUT_OBSERVER_UNAVAILABLE: '输入观察器尚未就绪，不能开始或恢复桌面控制。请检查 ProfilePilot 的输入观察组件。',
   DESKTOP_INPUT_OBSERVER_INSTANCE_BUSY: '另一个 ProfilePilot 输入观察组件已占用当前 Windows 会话的观察锁。请核查其他 App 实例，确认原组件退出后再明确恢复控制。',
   DESKTOP_INPUT_OBSERVER_ACCESS_UNAVAILABLE: '无法访问当前 Windows 会话的输入观察锁。请核查 ProfilePilot 实例的权限与锁访问条件；本次未启用桌面控制。',

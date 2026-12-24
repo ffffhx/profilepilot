@@ -7,6 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
+const { fixtureHomeEnv } = require("./helpers/fixture-home.cjs");
 
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
@@ -102,12 +103,12 @@ test("late connect results cannot revive a completed or replaced driver", () => 
   const args = ["--session", session, "--cdp", "9223", "snapshot"];
   try {
     const original = readOrCreateBrowserGatewayDaemonIdentity(session, home);
-    assert.doesNotThrow(() => assertGatewayConnectStillCurrent(args, {HOME:home}, session, original, home));
+    assert.doesNotThrow(() => assertGatewayConnectStillCurrent(args, fixtureHomeEnv(home), session, original, home));
     clearBrowserGatewayDaemonIdentity(session, home);
-    assert.throws(() => assertGatewayConnectStillCurrent(args, {HOME:home}, session, original, home), {code:"AGENT_TASK_STOPPED"});
+    assert.throws(() => assertGatewayConnectStillCurrent(args, fixtureHomeEnv(home), session, original, home), {code:"AGENT_TASK_STOPPED"});
     const replacement = readOrCreateBrowserGatewayDaemonIdentity(session, home);
-    assert.throws(() => assertGatewayConnectStillCurrent(args, {HOME:home}, session, original, home), {code:"AGENT_TASK_STOPPED"});
-    assert.doesNotThrow(() => assertGatewayConnectStillCurrent(args, {HOME:home}, session, replacement, home));
+    assert.throws(() => assertGatewayConnectStillCurrent(args, fixtureHomeEnv(home), session, original, home), {code:"AGENT_TASK_STOPPED"});
+    assert.doesNotThrow(() => assertGatewayConnectStillCurrent(args, fixtureHomeEnv(home), session, replacement, home));
   } finally {
     rmSync(home, {recursive:true, force:true});
   }
@@ -273,7 +274,7 @@ test("profilepilot profiles uses Profile names as selection hints and publishes 
   ], home);
   const writes = captureProcessWrites();
   try {
-    assert.equal(await runAgentBrowserWrapper(["profilepilot", "profiles"], { HOME: home }), 0);
+    assert.equal(await runAgentBrowserWrapper(["profilepilot", "profiles"], fixtureHomeEnv(home)), 0);
     const output = JSON.parse(writes.stdout.join(""));
     assert.match(output.selection_guidance, /Profile 名称就是选择提示/);
     assert.deepEqual(output.profiles.map((profile) => ({
@@ -305,12 +306,12 @@ test("profilepilot use resolves an exact Profile name into the protected Gateway
     assert.deepEqual(
       resolveProfilePilotUseArgs(
         ["profilepilot", "use", "PPE 验证"],
-        { HOME: home, AGENT_BROWSER_SESSION: "cx-use-profile" }
+        { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-use-profile" }
       ),
       ["--session", "cx-use-profile", "--cdp", "9323", "connect", "9323"]
     );
     assert.throws(
-      () => resolveProfilePilotUseArgs(["profilepilot", "use", "PPE 验证"], { HOME: home }),
+      () => resolveProfilePilotUseArgs(["profilepilot", "use", "PPE 验证"], fixtureHomeEnv(home)),
       /当前终端没有 Agent Session/
     );
   } finally {
@@ -329,7 +330,7 @@ test("profilepilot readiness returns a structured hard stop when the target Prof
       "readiness",
       "--expect-profile",
       "PPE 验证"
-    ], { HOME: home });
+    ], fixtureHomeEnv(home));
     assert.equal(exitCode, PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE);
     const receipt = JSON.parse(writes.stderr.join(""));
     assert.equal(receipt.version, 1);
@@ -451,7 +452,7 @@ test("ProfilePilot configures a stopped logical Profile with an isolated Bifrost
       { id: "profile-b", name: "B", dirName: "b", createdAt: "", lastLaunchedAt: null, fixedCdpPort: 9226 }
     ]
   }, null, 2)}\n`);
-  const env = { HOME: home, CPM_DATA_DIR: dataDir };
+  const env = { ...fixtureHomeEnv(home), CPM_DATA_DIR: dataDir };
 
   const updated = setConfiguredAgentBrowserProfileBifrostProxySync(9226, {
     listenerPort: 18889,
@@ -492,7 +493,7 @@ test("ProfilePilot rejects Bifrost listener collisions with another Profile", ()
       { id: "profile-b", name: "B", dirName: "b", createdAt: "", lastLaunchedAt: null, fixedCdpPort: 9226 }
     ]
   }, null, 2)}\n`);
-  const env = { HOME: home, CPM_DATA_DIR: dataDir };
+  const env = { ...fixtureHomeEnv(home), CPM_DATA_DIR: dataDir };
   assert.throws(
     () => setConfiguredAgentBrowserProfileBifrostProxySync(9226, {
       listenerPort: 18889,
@@ -536,7 +537,7 @@ test("profilepilot bifrost command persists the rule without requiring an Agent 
       "--rule",
       "FlowPD-FE-BotStudio-3001-8081"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       CPM_DATA_DIR: dataDir,
       BIFROST_BINARY: fakeBifrost,
       PATH: process.env.PATH
@@ -591,7 +592,7 @@ test("profilepilot bifrost --clear removes a stopped Profile rule and destroys i
       "bifrost",
       "--clear"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       CPM_DATA_DIR: dataDir,
       BIFROST_BINARY: fakeBifrost,
       PATH: process.env.PATH
@@ -658,7 +659,7 @@ test("profilepilot bifrost command hot-updates rules for a running Profile on th
       "--rule",
       "worktree-new"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       CPM_DATA_DIR: dataDir,
       BIFROST_BINARY: fakeBifrost,
       PATH: process.env.PATH
@@ -698,7 +699,7 @@ test("compatibility wrapper ignores managed and global PATH launchers in favor o
   process.env.PATH = [path.dirname(managedLauncher), path.dirname(realAgentBrowser), process.env.PATH || ""].join(path.delimiter);
   try {
     assert.equal(resolveRealAgentBrowser({
-      HOME: home,
+      ...fixtureHomeEnv(home),
       PATH: process.env.PATH,
       PROFILEPILOT_AGENT_BROWSER_LAUNCHER: managedLauncher
     }, path.join(home, "profilepilot-agent-browser-wrapper.cjs")), require('../dist/main/tasks/browser-runtime').bundledBrowserExecutable());
@@ -838,7 +839,7 @@ test("agent-browser wrapper finds active ProfilePilot hard-stop notices", () => 
   );
 
   const match = findActiveProfilePilotNotice(["--cdp", "9223", "open", "https://example.test"], {
-    HOME: home,
+    ...fixtureHomeEnv(home),
     AGENT_BROWSER_SESSION: "cx-one"
   }, Date.parse("2026-07-09T00:05:00.000Z"));
 
@@ -876,7 +877,7 @@ test("agent-browser wrapper hard-stops while Agent completion is still draining"
   );
 
   const match = findActiveProfilePilotNotice(["snapshot"], {
-    HOME: home,
+    ...fixtureHomeEnv(home),
     AGENT_BROWSER_SESSION: "cx-one"
   }, Date.parse("2099-07-10T08:00:00.000Z"));
 
@@ -909,7 +910,7 @@ test("agent-browser wrapper permanently rejects a Session released after reconne
   })}\n`);
 
   const match = findActiveProfilePilotNotice(["snapshot"], {
-    HOME: home,
+    ...fixtureHomeEnv(home),
     AGENT_BROWSER_SESSION: "cx-expired"
   }, Date.parse("2099-07-10T08:00:00.000Z"));
   assert.equal(match.notice.code, "AGENT_DRIVER_RECONNECT_FAILED");
@@ -954,7 +955,7 @@ fs.writeFileSync(noticePath, JSON.stringify({
   try {
     const exitCode = await runAgentBrowserWrapper(["open", "https://example.test"], {
       ...process.env,
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-one",
       PROFILEPILOT_AGENT_BROWSER_REAL: fakeAgentBrowser
     });
@@ -996,7 +997,7 @@ test("agent-browser wrapper completion releases the Session and Profile lease", 
   let exitCode;
   try {
     exitCode = await runAgentBrowserWrapper(["profilepilot", "complete"], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-complete"
     });
   } finally {
@@ -1079,7 +1080,7 @@ test("profilepilot close shuts down its own Gateway Profile and releases the Ses
       "profilepilot",
       "close"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: session
     });
     assert.equal(exitCode, 0);
@@ -1115,7 +1116,7 @@ test("agent-browser wrapper requires an explicit reason for handoff", async () =
   let exitCode;
   try {
     exitCode = await runAgentBrowserWrapper(["profilepilot", "handoff"], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-handoff"
     });
   } finally {
@@ -1201,7 +1202,7 @@ test("agent-browser wrapper reconciles its lease from Gateway ownership after a 
       "--reason",
       "完成登录"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: session
     });
   } finally {
@@ -1242,7 +1243,7 @@ test("agent-browser wrapper requires an absolute validated unpacked extension pa
       "load-unpacked",
       "relative/extension"
     ], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-extension"
     });
   } finally {
@@ -1306,7 +1307,7 @@ test("agent-browser wrapper waits for the durable user-return event without reti
   try {
     let settled = false;
     const waiting = runAgentBrowserWrapper(["profilepilot", "wait-control"], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-wait"
     });
     waiting.finally(() => {
@@ -1359,7 +1360,7 @@ test("agent-browser wrapper can clear ProfilePilot notices for explicit resume",
 
   const cleared = clearProfilePilotNoticesForSession("cx-one", home);
   assert.deepEqual(cleared, [noticePath, mirrorPath]);
-  assert.equal(findActiveProfilePilotNotice(["open", "https://example.test"], { HOME: home, AGENT_BROWSER_SESSION: "cx-one" }), null);
+  assert.equal(findActiveProfilePilotNotice(["open", "https://example.test"], { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" }), null);
   writeAgentBrowserSessionActivitySync({
     session: "cx-one",
     command: "snapshot",
@@ -1369,8 +1370,8 @@ test("agent-browser wrapper can clear ProfilePilot notices for explicit resume",
   }, home);
   const writes = captureProcessWrites();
   try {
-    assert.equal(await runAgentBrowserWrapper(["profilepilot", "resume"], { HOME: home, AGENT_BROWSER_SESSION: "cx-one" }), 0);
-    assert.equal(await runAgentBrowserWrapper(["profilepilot", "resume"], { HOME: home }), PROFILEPILOT_AGENT_BROWSER_USAGE_EXIT_CODE);
+    assert.equal(await runAgentBrowserWrapper(["profilepilot", "resume"], { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" }), 0);
+    assert.equal(await runAgentBrowserWrapper(["profilepilot", "resume"], fixtureHomeEnv(home)), PROFILEPILOT_AGENT_BROWSER_USAGE_EXIT_CODE);
   } finally {
     writes.restore();
   }
@@ -1407,7 +1408,7 @@ test("agent-browser wrapper explicitly releases its Session and Profile lease", 
   let exitCode;
   try {
     exitCode = await runAgentBrowserWrapper(["profilepilot", "release"], {
-      HOME: home,
+      ...fixtureHomeEnv(home),
       AGENT_BROWSER_SESSION: "cx-one"
     });
   } finally {
@@ -1451,7 +1452,7 @@ test("agent-browser wrapper consumes and reports a user-return notice without ha
 
   const match = consumeProfilePilotReturnNotice(
     ["--cdp", "9223", "snapshot"],
-    { HOME: home, AGENT_BROWSER_SESSION: "cx-one" },
+    { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" },
     Date.parse("2026-07-09T00:11:00.000Z")
   );
 
@@ -1461,12 +1462,12 @@ test("agent-browser wrapper consumes and reports a user-return notice without ha
   assert.equal(
     consumeProfilePilotReturnNotice(
       ["snapshot"],
-      { HOME: home, AGENT_BROWSER_SESSION: "cx-one" },
+      { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" },
       Date.parse("2026-07-09T00:11:00.000Z")
     ),
     null
   );
-  assert.equal(findActiveProfilePilotNotice(["snapshot"], { HOME: home, AGENT_BROWSER_SESSION: "cx-one" }), null);
+  assert.equal(findActiveProfilePilotNotice(["snapshot"], { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" }), null);
 
   rmSync(home, { recursive: true, force: true });
 });
@@ -1495,7 +1496,7 @@ test("agent-browser wrapper ignores expired notices", () => {
   );
 
   assert.equal(
-    findActiveProfilePilotNotice(["open", "https://example.test"], { HOME: home, AGENT_BROWSER_SESSION: "cx-one" }, Date.parse("2026-07-09T00:31:00.000Z")),
+    findActiveProfilePilotNotice(["open", "https://example.test"], { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-one" }, Date.parse("2026-07-09T00:31:00.000Z")),
     null
   );
 
@@ -1537,14 +1538,14 @@ test("ppilot browser and legacy commands fail fast on Profile conflict without s
   }, home);
 
   const unified = acquireProfileLeaseForCommandWithAutomaticSwitch(["--cdp", "9223", "snapshot"], {
-    HOME: home, AGENT_BROWSER_SESSION: "cc-unified", PROFILEPILOT_BROWSER_CLI: "1"
+    ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cc-unified", PROFILEPILOT_BROWSER_CLI: "1"
   });
   assert.equal(unified.lease.ok, false);
   assert.equal(unified.automaticSwitch, null);
   assert.equal(readAgentBrowserProfileLeaseSync(9224, home), null);
 
   const resolution = acquireProfileLeaseForCommandWithAutomaticSwitch(["snapshot"], {
-    HOME: home,
+    ...fixtureHomeEnv(home),
     PWD: "/tmp/second-project",
     AGENT_BROWSER_SESSION: "cc-second"
   });
@@ -1593,7 +1594,7 @@ test("explicit --cdp conflict fails fast even when the current Session owns anot
 
   const resolution = acquireProfileLeaseForCommandWithAutomaticSwitch(
     ["--cdp", "9223", "snapshot"],
-    { HOME: home, AGENT_BROWSER_SESSION: "cx-requester" }
+    { ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: "cx-requester" }
   );
 
   assert.equal(resolution.lease.ok, false);
@@ -1616,7 +1617,7 @@ test("agent-browser wrapper hard-stops when no available alternative Profile exi
     acquiredAt: "2026-07-10T00:00:00.000Z",
     updatedAt: "2026-07-10T00:00:00.000Z",
     expiresAt: "2026-07-10T00:30:00.000Z"
-  }, "cc-second", ["snapshot"], { HOME: home, PROFILEPILOT_HOME: home });
+  }, "cc-second", ["snapshot"], { ...fixtureHomeEnv(home), PROFILEPILOT_HOME: home });
 
   assert.match(output, /"hard_stop": true/);
   assert.match(output, /"retryable_with_alternative_profile": false/);
@@ -1674,7 +1675,7 @@ if (args.includes('connect')) fs.writeFileSync(process.env.DIALOG_DRIVER, JSON.s
 else if (!fs.existsSync(process.env.DIALOG_DRIVER) || JSON.parse(fs.readFileSync(process.env.DIALOG_DRIVER, 'utf8')) !== value) process.exitCode = 92;
 `);
   chmodSync(executable, 0o755);
-  const env = { ...process.env, HOME: home, AGENT_BROWSER_SESSION: session, AGENT_BROWSER_CONFIG: configPath,
+  const env = { ...process.env, ...fixtureHomeEnv(home), AGENT_BROWSER_SESSION: session, AGENT_BROWSER_CONFIG: configPath,
     AGENT_BROWSER_NO_AUTO_DIALOG: undefined, PROFILEPILOT_AGENT_BROWSER_REAL: executable,
     DIALOG_CALLS: callsPath, DIALOG_DRIVER: driverPath };
   writeAgentBrowserRuntimeProfilesSync([{ profileId: "profile-dialog", profileName: "Dialog", cdpPort: port, running: true }], home);

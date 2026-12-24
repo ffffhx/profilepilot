@@ -7,7 +7,7 @@ const path = require("node:path");
 const http = require("node:http");
 const vm = require("node:vm");
 const { randomUUID, webcrypto } = require("node:crypto");
-const { spawn } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const { buildSync } = require("esbuild");
 const { loadCli } = require("./cli-test-build.cjs");
 
@@ -580,6 +580,41 @@ steps:
 // ============================================================================
 // Item 5 (P2): Tab-isolated screen recording + one-click E2E assert
 // ============================================================================
+// The recorder spawns ffmpeg directly, without a shell. POSIX can run a script
+// that way; Windows cannot, so the stand-in there is a small compiled program.
+function writeMockFfmpeg(root) {
+  if (process.platform === "win32") {
+    const source = path.join(root, "mock-ffmpeg.cs");
+    const executable = path.join(root, "mock-ffmpeg.exe");
+    fs.writeFileSync(source, `using System;
+using System.IO;
+static class MockFfmpeg {
+  static int Main(string[] args) {
+    if (args.Length == 0) return 2;
+    if (args[0] == "-version") { Console.WriteLine("ffmpeg version mock"); return 0; }
+    File.WriteAllText(args[args.Length - 1], "MOCK-MP4-DATA");
+    return 0;
+  }
+}
+`);
+    const compiler = path.join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET/Framework64/v4.0.30319/csc.exe");
+    execFileSync(compiler, ["/nologo", "/target:exe", `/out:${executable}`, source], { windowsHide: true, encoding: "utf8", timeout: 20000 });
+    return executable;
+  }
+  const script = path.join(root, "mock-ffmpeg.sh");
+  fs.writeFileSync(
+    script,
+    `#!/bin/sh
+if [ "$1" = "-version" ]; then echo "ffmpeg version mock"; exit 0; fi
+eval out=\\\${$#}
+printf 'MOCK-MP4-DATA' > "$out"
+exit 0
+`,
+    { mode: 0o755 }
+  );
+  return script;
+}
+
 test("P2-5: tab-isolated BrowserTabRecorder degrades cleanly without ffmpeg and encodes with ffmpeg", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pp-rec-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -614,17 +649,7 @@ test("P2-5: tab-isolated BrowserTabRecorder degrades cleanly without ffmpeg and 
   assert.ok(stoppedDegraded.installHint.includes("ffmpeg"));
 
   // 5b. With mock ffmpeg binary: produces target mp4 and removes temporary framesDir
-  const mockFfmpeg = path.join(root, "mock-ffmpeg.sh");
-  fs.writeFileSync(
-    mockFfmpeg,
-    `#!/bin/sh
-if [ "$1" = "-version" ]; then echo "ffmpeg version mock"; exit 0; fi
-eval out=\\\${$#}
-printf 'MOCK-MP4-DATA' > "$out"
-exit 0
-`,
-    { mode: 0o755 }
-  );
+  const mockFfmpeg = writeMockFfmpeg(root);
   const outMp4 = path.join(root, "capture.mp4");
   const recWithFfmpeg = new BrowserTabRecorder(transport, root, { ...process.env, PROFILEPILOT_FFMPEG_BIN: mockFfmpeg });
   await recWithFfmpeg.start({ format: "mp4", outputPath: outMp4, tabId: 42 });

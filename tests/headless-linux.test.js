@@ -276,14 +276,11 @@ test("Linux window focus and Gateway handoff/reveal degrade gracefully without t
 
 test("resolveBrowserGatewayDaemonScriptPath prefers bundled .cjs and falls back to .js", () => {
   assert.equal(typeof resolveBrowserGatewayDaemonScriptPath, "function");
-  assert.equal(
-    resolveBrowserGatewayDaemonScriptPath("/opt/ppilot/lib", {}, (p) => p === "/opt/ppilot/lib/browser-gateway-daemon.cjs"),
-    "/opt/ppilot/lib/browser-gateway-daemon.cjs"
-  );
-  assert.equal(
-    resolveBrowserGatewayDaemonScriptPath("/opt/ppilot/dist/main", {}, (p) => p === "/opt/ppilot/dist/main/browser-gateway-daemon.js"),
-    "/opt/ppilot/dist/main/browser-gateway-daemon.js"
-  );
+  // The resolver joins with the host separator, so expectations do too.
+  const bundled = path.join("/opt/ppilot/lib", "browser-gateway-daemon.cjs");
+  assert.equal(resolveBrowserGatewayDaemonScriptPath("/opt/ppilot/lib", {}, (p) => p === bundled), bundled);
+  const compiled = path.join("/opt/ppilot/dist/main", "browser-gateway-daemon.js");
+  assert.equal(resolveBrowserGatewayDaemonScriptPath("/opt/ppilot/dist/main", {}, (p) => p === compiled), compiled);
 });
 
 test("Non-Electron headless Linux CLI manages gateway daemon and persistent profiles end-to-end", async () => {

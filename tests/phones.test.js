@@ -5,14 +5,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { loadCli } = require('./cli-test-build.cjs');
+const { fixtureTempDir } = require('./helpers/fixture-home.cjs');
 const { PhonesService } = loadCli('src/main/phones/service.ts');
 const { parseAdbDevices, deviceShell, validateDeviceId } = loadCli('src/main/phones/adb.ts');
 const { runPhoneCli } = loadCli('src/main/phones/cli.ts');
 const { executePhoneCommand } = loadCli('src/main/phones/management.ts');
 
 function harness(t, smsInbox) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-phone-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = fixtureTempDir('pp-phone-');
   const token = 'a'.repeat(64), id = 'SERIAL-1', calls = [];
   fs.writeFileSync(path.join(root, 'devices.json'), JSON.stringify({ [id]: { token } }));
   const h = { id, root, calls, fail: false, installed: false, deviceOutput: `${id} device product:test model:Test_Phone usb:1`, hook: null,
@@ -816,8 +816,8 @@ test('phone IPC only allows local workspace main frames and restricts mutation t
   const instance = new Module(source, module); instance.filename = source; instance.paths = Module._nodeModulePaths(path.dirname(source));
   instance.require = name => name === 'electron' ? { BrowserWindow: { getAllWindows: () => [] }, ipcMain: { handle: (_, callback) => handle = callback } } : Module.prototype.require.call(instance, name);
   instance._compile(bundle.outputFiles[0].text, source);
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pp-phone-ipc-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // Removed after service.close() below; see fixtureTempDir.
+  const root = fixtureTempDir('pp-phone-ipc-');
   const service = instance.exports.registerPhones(root, '', false);
   t.after(() => service.close());
   const url = page => pathToFileURL(path.resolve(__dirname, '../public', page)).href;

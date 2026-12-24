@@ -21,6 +21,7 @@ export interface BrowserActInput {
   requireVisible: boolean;
   relocate: boolean;
   target?: BrowserActTargetHint;
+  delta?: boolean;
 }
 
 export type BrowserActRelocationReason = "not-visible" | "element-not-found" | "stale-ref";
@@ -149,6 +150,16 @@ export function parseBrowserActInput(
   if (p.relocate !== undefined && typeof p.relocate !== "boolean") {
     invalid("act.relocate 必须是布尔值。");
   }
+  if (p.delta !== undefined && typeof p.delta !== "boolean") {
+    invalid("act.delta 必须是布尔值。");
+  }
+  if (p.diff !== undefined && typeof p.diff !== "boolean") {
+    invalid("act.diff 必须是布尔值。");
+  }
+  if (typeof p.delta === "boolean" && typeof p.diff === "boolean" && p.delta !== p.diff) {
+    invalid("act 不能同时传入不一致的 delta 与 diff。");
+  }
+  const delta = typeof p.delta === "boolean" ? p.delta : typeof p.diff === "boolean" ? p.diff : undefined;
   const requireVisible = p.requireVisible !== undefined ? (p.requireVisible as boolean) : kind !== "upload";
   const relocate = p.relocate !== undefined ? (p.relocate as boolean) : true;
   const target = parseTargetHint(p.target, invalid);
@@ -162,7 +173,8 @@ export function parseBrowserActInput(
     ...(files ? { files } : {}),
     requireVisible,
     relocate,
-    ...(target ? { target } : {})
+    ...(target ? { target } : {}),
+    ...(delta !== undefined ? { delta } : {})
   };
 }
 
@@ -177,7 +189,8 @@ export const browserActOperationContract = {
     files: "absolute paths for upload",
     requireVisible: "boolean (default true except upload)",
     relocate: "boolean (default true; max 1 non-execution relocate)",
-    target: "optional {role,name,label,text,href,inputType}"
+    target: "optional {role,name,label,text,href,inputType}",
+    delta: "optional boolean (alias: diff) to return post-action delta observation"
   },
   result: ["actionOutcome", "observationVersion", "snapshotGeneration", "visibilityChecked", "relocated", "relocationCount", "observationStatus", "observation", "nextStep"]
 } as const;

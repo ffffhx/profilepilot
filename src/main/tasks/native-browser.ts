@@ -125,8 +125,9 @@ export class NativeBrowser implements BrowserAdapter {
     return { ...capture.result, capturedAt: capture.capturedAt, stable: capture.stable,
       coordinateObservation: false };
   }
-  async observe(task: BrowserTask, screenshot = false, retainScreenshot = true, options: { allowActivate?: boolean } = {}): Promise<BrowserObservation> {
-    let observation = await this.fast.reobserve(task);
+  async observe(task: BrowserTask, screenshot = false, retainScreenshot = true, options: { allowActivate?: boolean; root?: string } = {}): Promise<BrowserObservation> {
+    const rootOpt = options.root ? { root: options.root } : {};
+    let observation = await this.fast.reobserve(task, rootOpt);
     const availability = (): NonNullable<BrowserObservation["availability"]> => ({
       dom: { status: "available", observedAt: observation.at || new Date().toISOString() },
       screenshot: { status: screenshot ? "unavailable" : "not-requested" },
@@ -147,7 +148,7 @@ export class NativeBrowser implements BrowserAdapter {
         ({ result, visual, capturedAt, stable, captureState } = await this.fast.captureScreenshot(task, options.allowActivate ? { allowActivate: true } : {}, true));
         // Capturing can wake a hidden renderer and replace its virtualized DOM.
         // Bind refs/version to that final page, never to the pre-capture list.
-        observation = await this.fast.reobserve(task);
+        observation = await this.fast.reobserve(task, rootOpt);
         stable = stable !== false && JSON.stringify(await this.fast.visualState(task)) === JSON.stringify(visual);
         if (stable && captureState) stable = JSON.stringify(await this.fast.captureState(task)) === JSON.stringify(captureState);
       } catch (error) {
@@ -155,7 +156,7 @@ export class NativeBrowser implements BrowserAdapter {
         // Keep the successful DOM read when only the image is unavailable.
         // A real takeover, disconnect or session change still stops the task.
         if (!state?.connected || state.ownerSessionId !== task.sessionId || state.ownership !== "agent" || state.pausedByBrowser) throw error;
-        observation = await this.fast.reobserve(task);
+        observation = await this.fast.reobserve(task, rootOpt);
         observation.availability = availability();
         observation.availability.screenshot = { status: "unavailable", code: (error as { code?: string })?.code || "NATIVE_RENDER_UNAVAILABLE",
           reason: (error instanceof Error ? error.message : String(error)).slice(0, 1000) };

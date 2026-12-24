@@ -26,7 +26,11 @@ Keep the user's foreground window and active tab unchanged unless the requested 
 
 `observe` returns DOM, element refs and a `version`. Internal guards remain in the independent browser service; the CLI returns public page data and usable refs with the same action/version contract. Successful page actions, pointer operations and open/newTab/switch wait 500 ms and return `actionOutcome: completed`, `observationStatus` and a fresh `observation`. Use its version/refs for the next action without another observe. The observation retains the selected frame/range and pagination; read further only as needed. If observation is unavailable, check control or observe again, without repeating the completed input. This is a current-page observation, not proof of business success or a history of transient messages. Save JSON to a UTF-8 file (with or without BOM) on either Windows or macOS:
 
-Each `fast.candidates[].semantics` retains known effects, Enter effects, search/menu/toggle/download flags and command names so callers can distinguish controls with ambiguous labels. Exact links and pagination metadata remain available.
+Each `fast.candidates[].semantics` retains known effects, Enter effects, search/menu/toggle/download flags and command names so callers can distinguish controls with ambiguous labels. Exact links and pagination metadata remain available. Unnamed (icon-only) controls and controls whose accessible name appears multiple times on the page automatically attach a compact deterministic `fast.candidates[].hint` (nearest table row / list item text, `data-testid`, `id`/`name`, `aria-describedby`, or icon filename) so callers can disambiguate duplicate "Edit"/"Delete" or icon buttons.
+
+**Delta observation (`--delta` / `--diff`) & subtree scope (`--root <CSS|@ref>`)**:
+- Pass `--delta` (or `--diff`) on `observe`, `action`, `act`, `click`, or `fill` (or `"delta": true` / `"diff": true` in JSON params) to receive `{ delta: true, unchanged: true, observationVersion, previousObservationVersion, refCount }` when nothing semantically changed, or bounded `{ delta: true, unchanged: false, counts, added, changed, removed }` hunks when only part of the page changed. The browser service still retains the full ref map and increments `observationVersion` / `snapshotGeneration`, so subsequent `act`/`action` calls continue to resolve every valid ref (unchanged, changed, or added). On navigation, baseline expiry, root change, or control takeover/handoff, `--delta` gracefully falls back to a full observation with `deltaFallback: true` and `deltaFallbackReason`.
+- Pass `--root <CSS|@ref>` after `observe` (e.g., `ppilot browser --session research observe --root "[role=dialog]"` or `observe --root "@e5"`; note leading `--root PATH` before `observe` still overrides the browser service data directory) to restrict DOM/text/candidate observation to that modal, dialog, form, or container subtree. Unresolvable selectors/refs fail cleanly with `NATIVE_ELEMENT_NOT_FOUND` (or `NATIVE_INVALID_REQUEST` for invalid CSS syntax).
 
 ```json
 {"kind":"fill","ref":"e1","value":"hello","version":"VERSION_FROM_OBSERVE"}
@@ -34,9 +38,13 @@ Each `fast.candidates[].semantics` retains known effects, Enter effects, search/
 
 ```sh
 ppilot browser --session research action --params-file action.json
+ppilot browser --session research action --delta --params-file action.json
+ppilot browser --session research act --delta --params-file act.json
 ppilot browser --session research click e1
 ppilot browser --session research fill e2 "hello"
 ppilot browser --session research observe
+ppilot browser --session research observe --delta
+ppilot browser --session research observe --root "[role=dialog]" --delta
 ppilot browser --session research screenshot page.png
 ppilot browser --session research screenshot --out card.png --container ".hero-card" --context-padding 48
 ppilot browser --session research screenshot --out redline.png --redline ".card-title, .card-cta" --container ".hero-card" --context-padding 56 --redline-title "Card Spec"

@@ -15,6 +15,7 @@ export interface BrowserActCandidate {
   kind?: string;
   visible?: boolean;
   offscreen?: boolean;
+  hint?: string;
 }
 
 export interface BrowserActObservationSnapshot {

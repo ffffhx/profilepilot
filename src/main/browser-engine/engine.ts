@@ -4,10 +4,27 @@ import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EngineError, type EngineCommand, required, option, has, positiveNumber, splitCommand, parseEngineCommand } from "./arguments";
-import { EngineReferences } from "./snapshot";
+import { EngineReferences, type PreserveRefEntry } from "./snapshot";
 import { executeEngineBrowserAct } from "./act";
 import { EngineTransport } from "./transport";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
+import {
+  buildDeltaBaseline,
+  computeObservationDelta,
+  DEFAULT_DELTA_BASELINE_TTL_MS,
+  evaluateDeltaFallback,
+  type ObservationDeltaBaseline,
+  type ObservationDeltaCandidate,
+  type ObservationDeltaFallbackReason
+} from "../../shared/observation-delta";
+import {
+  attachDisambiguationHints,
+  extractAriaAncestorHints,
+  extractIconToken,
+  isUnnamedControlLabel,
+  normalizeAccessibleName,
+  type CandidateHintSignals
+} from "../../shared/observation-hints";
 import { BrowserDebugSession } from '../browser-debug/session';
 import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
@@ -272,14 +289,24 @@ export class BrowserEngine {
   private controlEpoch = 0;
   private readonly vaultStore: VaultStore;
   private readonly cdpKeyDispatcherOverride?: CdpKeyEventDispatcher;
+  private navigationEpoch = 0;
+  private lastObservationBaseline?: ObservationDeltaBaseline;
+  private lastBaselineSourceRefs = new Map<string, string>();
+  private baselineInvalidatedReason?: ObservationDeltaFallbackReason;
+  deltaBaselineTtlMs = DEFAULT_DELTA_BASELINE_TTL_MS;
+  now: () => number = () => Date.now();
   constructor(options: { vaultStore?: VaultStore; cdpKeyDispatcher?: CdpKeyEventDispatcher } = {}) {
     this.vaultStore = options.vaultStore ?? new VaultStore();
     this.cdpKeyDispatcherOverride = options.cdpKeyDispatcher;
   }
-  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed');void this.clickFeedback?.cleanup(); }
+  invalidateReferences(): void { this.controlEpoch++; this.baselineInvalidatedReason = "control-changed"; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed');void this.clickFeedback?.cleanup(); }
 
   async disconnect(): Promise<void> {
     this.controlEpoch++;
+    this.navigationEpoch++;
+    this.lastObservationBaseline = undefined;
+    this.lastBaselineSourceRefs.clear();
+    this.baselineInvalidatedReason = undefined;
     this.connectionStage = "disconnected";
     this.debug?.suspend('disconnected');this.debug=undefined;this.debugSessionId=undefined;this.debugTarget=undefined;this.debugAllowed=false;
     this.recorder?.suspend('disconnected');this.recorder=undefined;void this.clickFeedback?.cleanup();this.clickFeedback=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
@@ -350,8 +377,8 @@ export class BrowserEngine {
   private register(page: Page): void {
     if (this.tabs.has(page)) return;
     this.tabs.set(page, { id: `t${++this.tabSequence}` });
-    page.on("framenavigated", () => { if (this.page === page) this.references.clear(); });
-    page.on("framedetached", () => { if (this.page === page) this.references.clear(); });
+    page.on("framenavigated", () => { if (this.page === page) { this.navigationEpoch++; this.references.clear(); } });
+    page.on("framedetached", () => { if (this.page === page) { this.navigationEpoch++; this.references.clear(); } });
     page.on("close", () => {
       this.tabs.delete(page); this.dialogs.delete(page); this.lastDialogs.delete(page); this.viewportSessions.delete(page);
       this.newlyOpenedPages = this.newlyOpenedPages.filter(candidate => candidate !== page);
@@ -380,6 +407,7 @@ export class BrowserEngine {
   }
   private async select(page: Page): Promise<void> {
     if(this.page && this.page!==page) {
+      this.navigationEpoch++;
       await this.detachDebug();
       await this.detachRecorder('target-changed');
     }
@@ -498,13 +526,25 @@ export class BrowserEngine {
     if (command.observeAfterAction === false || !commandNeedsObservation(command.args)) {
       return attachWatchdogFields(data);
     }
+    let postActionDelta = false;
+    if (["action", "act"].includes(command.args[0])) {
+      const rawParams = option(command.args.slice(1), "--params");
+      if (rawParams) {
+        try {
+          const parsedParams = JSON.parse(rawParams) as { delta?: unknown; diff?: unknown };
+          postActionDelta = parsedParams.delta === true || parsedParams.diff === true;
+        } catch { /* ignore malformed params; executeCommand already validates */ }
+      }
+    }
     const epoch = this.controlEpoch;
     const feedback = await observeAfterBrowserAction({
       check: () => { if (epoch !== this.controlEpoch) throw new EngineError('Control changed after input', 'BROWSER_USER_IN_CONTROL'); },
       observe: () => this.withCommandTimeout(async () => {
         await this.transport!.request('Browser.getVersion');
         if (this.page && this.dialogs.has(this.page)) throw new EngineError('A native dialog is pending', 'BROWSER_DIALOG_PENDING');
-        const observation = await this.observeCommon([]);
+        const observation = await this.observeCommon(
+          postActionDelta ? ["--params", JSON.stringify({ delta: true })] : []
+        );
         await this.transport!.request('Browser.getVersion');
         return observation;
       }, 8000),
@@ -561,12 +601,13 @@ export class BrowserEngine {
       case "act": return this.actCommon(args);
       case "open": case "goto": case "navigate": {
         const url = arg(0, "URL");
+        this.navigationEpoch++;
         await frame.goto(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`, { waitUntil: "domcontentloaded" });
         return { url: page.url(), title: await page.title() };
       }
-      case "back": await page.goBack({ waitUntil: "domcontentloaded" }); return { url: page.url() };
-      case "forward": await page.goForward({ waitUntil: "domcontentloaded" }); return { url: page.url() };
-      case "reload": await page.reload({ waitUntil: "domcontentloaded" }); return { url: page.url() };
+      case "back": this.navigationEpoch++; await page.goBack({ waitUntil: "domcontentloaded" }); return { url: page.url() };
+      case "forward": this.navigationEpoch++; await page.goForward({ waitUntil: "domcontentloaded" }); return { url: page.url() };
+      case "reload": this.navigationEpoch++; await page.reload({ waitUntil: "domcontentloaded" }); return { url: page.url() };
       case "snapshot": return this.references.snapshot(page, frame, args);
       case "read": return this.readStructured(args);
       case "eval": return { result: await frame.evaluate(arg(0, "JavaScript")) };
@@ -782,10 +823,109 @@ export class BrowserEngine {
       }
     }
   }
+  private async enrichGatewayCandidateHints(
+    page: Page,
+    frame: Frame,
+    snapshot: string,
+    candidates: ObservationDeltaCandidate[]
+  ): Promise<void> {
+    if (!candidates.length) return;
+    const signals = extractAriaAncestorHints(snapshot);
+
+    // Determine which candidates are unnamed or have duplicate accessible names.
+    const nameCounts = new Map<string, number>();
+    for (const candidate of candidates) {
+      if (isUnnamedControlLabel(candidate.label)) continue;
+      const key = normalizeAccessibleName(candidate.label);
+      if (key) nameCounts.set(key, (nameCounts.get(key) || 0) + 1);
+    }
+    const ambiguous = candidates.filter((candidate) => {
+      if (isUnnamedControlLabel(candidate.label)) return true;
+      const key = normalizeAccessibleName(candidate.label);
+      return key.length > 0 && (nameCounts.get(key) || 0) > 1;
+    });
+
+    // Bounded live DOM probe for unnamed/duplicate candidates (max 40) when
+    // locator.evaluate is available; mock/synthetic locators fall back cleanly
+    // to ARIA tree ancestor signals.
+    const probeLimit = Math.min(ambiguous.length, 40);
+    for (let i = 0; i < probeLimit; i++) {
+      const candidate = ambiguous[i];
+      let loc: Locator | undefined;
+      try {
+        loc = this.references.locator(page, frame, candidate.ref);
+      } catch {
+        continue;
+      }
+      if (!loc || typeof loc.evaluate !== "function") continue;
+      const domSignals = await loc.evaluate((el: Element) => {
+        const clean = (s: unknown, n = 120) => String(s || "").replace(/\s+/g, " ").trim().slice(0, n);
+        const rowContainer = el.closest?.('tr,[role="row"],li,[role="listitem"],article,[role="article"],dialog,[role="dialog"],fieldset,form');
+        const rowTag = rowContainer?.tagName || "";
+        const rowRole = rowContainer?.getAttribute?.("role") || "";
+        const containerKind = rowTag === "LI" || rowRole === "listitem" || rowTag === "ARTICLE" || rowRole === "article"
+          ? "listitem"
+          : rowTag === "DIALOG" || rowRole === "dialog"
+            ? "dialog"
+            : rowTag === "FORM" || rowTag === "FIELDSET"
+              ? "form"
+              : "row";
+        const rootNode = (el.getRootNode?.() || document) as Document | ShadowRoot;
+        const describedIds = (el.getAttribute?.("aria-describedby") || "").split(/\s+/).filter(Boolean);
+        const describedBy = describedIds.length
+          ? clean(describedIds.map((id) => rootNode.getElementById?.(id)?.textContent || "").join(" "), 120)
+          : "";
+        const imgEl = el.tagName === "IMG" ? el : el.querySelector?.("img[src]");
+        const useEl = el.tagName?.toLowerCase() === "use" ? el : el.querySelector?.("use");
+        const iconEl = el.querySelector?.("[data-icon],svg,i,span[class*='icon']") || el;
+        return {
+          rowText: rowContainer && rowContainer !== el ? clean(rowContainer.textContent, 120) : undefined,
+          containerKind,
+          testId: clean(el.getAttribute?.("data-testid") || el.getAttribute?.("data-test-id") || el.getAttribute?.("data-cy"), 60) || undefined,
+          describedBy: describedBy || undefined,
+          nameAttr: clean(el.getAttribute?.("name"), 60) || undefined,
+          idAttr: clean(el.getAttribute?.("id"), 60) || undefined,
+          imgSrc: clean(imgEl?.getAttribute?.("src"), 200) || undefined,
+          svgUseHref: clean(useEl?.getAttribute?.("href") || useEl?.getAttribute?.("xlink:href"), 120) || undefined,
+          dataIcon: clean(el.getAttribute?.("data-icon") || iconEl?.getAttribute?.("data-icon"), 60) || undefined,
+          className: clean(`${el.getAttribute?.("class") || ""} ${iconEl && iconEl !== el ? iconEl.getAttribute?.("class") || "" : ""}`, 160) || undefined
+        };
+      }, undefined, { timeout: 500 }).catch(() => undefined);
+
+      if (domSignals && typeof domSignals === "object") {
+        const existing: CandidateHintSignals = signals.get(candidate.ref) || {};
+        const icon = extractIconToken({
+          imgSrc: domSignals.imgSrc,
+          svgUseHref: domSignals.svgUseHref,
+          dataIcon: domSignals.dataIcon,
+          className: domSignals.className
+        });
+        signals.set(candidate.ref, {
+          ...existing,
+          ...(domSignals.rowText ? { rowText: domSignals.rowText, containerKind: domSignals.containerKind } : {}),
+          ...(domSignals.testId ? { testId: domSignals.testId } : {}),
+          ...(domSignals.describedBy ? { describedBy: domSignals.describedBy } : {}),
+          ...(domSignals.nameAttr ? { nameAttr: domSignals.nameAttr } : {}),
+          ...(domSignals.idAttr ? { idAttr: domSignals.idAttr } : {}),
+          ...(icon ? { icon } : {})
+        });
+      }
+    }
+
+    attachDisambiguationHints(candidates, signals);
+    const hintMap = new Map<string, string>();
+    for (const candidate of candidates) {
+      if (candidate.hint) hintMap.set(candidate.ref, candidate.hint);
+    }
+    if (hintMap.size > 0) this.references.setCandidateHints(hintMap);
+  }
   private async observeCommon(args: string[]) {
     const { page, frame } = this.current();
     const input = JSON.parse(option(args, "--params") || "{}");
     const output = option(args, "--output");
+    const deltaRequested = input.delta === true || input.diff === true;
+    const observeRoot = typeof input.root === "string" && input.root.trim() ? input.root.trim() : undefined;
+
     let image: Buffer | undefined, capturedAt: string | undefined, imageError: string | undefined;
     if (input.screenshot === true || output) {
       try { image = await page.screenshot({ type: "png" }); capturedAt = new Date().toISOString(); }
@@ -795,22 +935,193 @@ export class BrowserEngine {
         imageError = error instanceof Error ? error.message : String(error);
       }
     }
-    const observed = await this.references.snapshot(page, frame, []);
+
+    const currentUrl = frame.url();
+    const documentKey = `${this.selectedTargetId || ""}:${this.navigationEpoch}`;
+    const priorBaseline = this.lastObservationBaseline;
+    const priorInvalidatedReason = this.baselineInvalidatedReason;
+    const nowMs = this.now();
+
+    const canPreserveRefs =
+      deltaRequested &&
+      evaluateDeltaFallback(
+        priorBaseline,
+        { url: currentUrl, documentKey, root: observeRoot },
+        { nowMs, ttlMs: this.deltaBaselineTtlMs, invalidatedReason: priorInvalidatedReason }
+      ) === undefined;
+
+    const preserveRefs: PreserveRefEntry[] | undefined =
+      canPreserveRefs && priorBaseline
+        ? priorBaseline.candidates.map((candidate) => ({
+            ref: candidate.ref,
+            sourceRef: this.lastBaselineSourceRefs.get(candidate.ref),
+            role: candidate.role,
+            name: candidate.label
+          }))
+        : undefined;
+
+    const snapshotArgs = observeRoot ? ["--root", observeRoot] : [];
+    const observed = await this.references.snapshot(
+      page,
+      frame,
+      snapshotArgs,
+      preserveRefs ? { preserveRefs } : {}
+    );
     const at = new Date().toISOString();
     if (output && image) await writeFile(output, image, { mode: 0o600 });
+    const title = await page.title();
     const pendingDialog = this.pendingDialogInfo(page);
     const lastDialog = this.lastDialogInfo(page);
-    const observation = { version: observed.version, snapshotGeneration: observed.snapshotGeneration, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
-      fast: { candidates: Object.entries(observed.refs).map(([ref, item]) => ({ ref, role: item.role, label: item.name,
-        kind: ["textbox", "searchbox", "spinbutton"].includes(item.role) ? "fill" : item.role === "combobox" ? "select" : "click" })) },
-      availability: { dom: { status: "available", observedAt: at },
-        screenshot: { status: image ? "available" : input.screenshot || output ? "unavailable" : "not-requested", capturedAt, reason: imageError },
-        coordinates: { status: "unavailable", reason: "通过本次元素引用操作；独立截图不作为坐标授权。" } },
+
+    const candidates: ObservationDeltaCandidate[] = Object.entries(observed.refs).map(([ref, item]) => ({
+      ref,
+      role: item.role,
+      label: item.name,
+      kind: ["textbox", "searchbox", "spinbutton"].includes(item.role)
+        ? "fill"
+        : item.role === "combobox"
+          ? "select"
+          : "click",
+      ...(item.value !== undefined ? { value: item.value } : {}),
+      ...(item.checked !== undefined ? { checked: item.checked } : {}),
+      ...(item.href !== undefined ? { href: item.href } : {}),
+      ...(item.semantics !== undefined ? { semantics: item.semantics } : {})
+    }));
+    await this.enrichGatewayCandidateHints(page, frame, observed.snapshot, candidates);
+
+    const availability = {
+      dom: { status: "available" as const, observedAt: at },
+      screenshot: {
+        status: image ? ("available" as const) : input.screenshot || output ? ("unavailable" as const) : ("not-requested" as const),
+        capturedAt,
+        reason: imageError
+      },
+      coordinates: { status: "unavailable" as const, reason: "通过本次元素引用操作；独立截图不作为坐标授权。" }
+    };
+    const screenshotFields = image
+      ? output
+        ? { screenshotPath: path.resolve(output) }
+        : { screenshotDataUrl: `data:image/png;base64,${image.toString("base64")}` }
+      : {};
+    const dialogFields = {
       ...(pendingDialog ? { pendingDialog } : {}),
-      ...(lastDialog ? { lastDialog } : {}),
-      ...(image ? output ? { screenshotPath: path.resolve(output) } : { screenshotDataUrl: `data:image/png;base64,${image.toString("base64")}` } : {}) };
-    if (output && !image) throw Object.assign(new EngineError("截图不可用；partialResult 包含本次 DOM，不使用已有的输出文件。", "BROWSER_RENDER_UNAVAILABLE"), { partialResult: observation });
-    return observation;
+      ...(lastDialog ? { lastDialog } : {})
+    };
+    const rootField = observeRoot ? { root: observeRoot } : {};
+
+    const fullObservation = {
+      version: observed.version,
+      snapshotGeneration: observed.snapshotGeneration,
+      at,
+      url: currentUrl,
+      title,
+      ...rootField,
+      snapshot: observed.snapshot,
+      fast: { candidates },
+      availability,
+      ...dialogFields,
+      ...screenshotFields
+    };
+
+    // Always store full baseline & sourceRef map for subsequent --delta calls.
+    this.lastObservationBaseline = buildDeltaBaseline({
+      observationVersion: observed.version,
+      snapshotGeneration: observed.snapshotGeneration,
+      url: currentUrl,
+      title,
+      documentKey,
+      root: observeRoot,
+      capturedAtMs: nowMs,
+      candidates,
+      snapshot: observed.snapshot
+    });
+    this.lastBaselineSourceRefs = new Map(Object.entries(observed.sourceRefs || {}));
+    this.baselineInvalidatedReason = undefined;
+
+    if (output && !image) {
+      throw Object.assign(
+        new EngineError("截图不可用；partialResult 包含本次 DOM，不使用已有的输出文件。", "BROWSER_RENDER_UNAVAILABLE"),
+        { partialResult: fullObservation }
+      );
+    }
+
+    if (!deltaRequested) {
+      return fullObservation;
+    }
+
+    const computed = computeObservationDelta(
+      priorBaseline,
+      {
+        observationVersion: observed.version,
+        snapshotGeneration: observed.snapshotGeneration,
+        url: currentUrl,
+        title,
+        documentKey,
+        root: observeRoot,
+        candidates,
+        snapshot: observed.snapshot
+      },
+      {
+        nowMs,
+        ttlMs: this.deltaBaselineTtlMs,
+        invalidatedReason: priorInvalidatedReason
+      }
+    );
+
+    if (computed.mode === "fallback") {
+      return {
+        ...fullObservation,
+        observationVersion: observed.version,
+        delta: true,
+        deltaFallback: true,
+        deltaFallbackReason: computed.deltaFallbackReason,
+        ...(computed.previousObservationVersion ? { previousObservationVersion: computed.previousObservationVersion } : {}),
+        ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {})
+      };
+    }
+
+    if (computed.mode === "unchanged") {
+      return {
+        delta: true,
+        unchanged: true,
+        version: observed.version,
+        observationVersion: observed.version,
+        previousObservationVersion: computed.previousObservationVersion,
+        snapshotGeneration: observed.snapshotGeneration,
+        ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {}),
+        at,
+        url: currentUrl,
+        title,
+        ...rootField,
+        refCount: computed.refCount,
+        availability,
+        ...dialogFields,
+        ...screenshotFields
+      };
+    }
+
+    return {
+      delta: true,
+      unchanged: false,
+      version: observed.version,
+      observationVersion: observed.version,
+      previousObservationVersion: computed.previousObservationVersion,
+      snapshotGeneration: observed.snapshotGeneration,
+      ...(computed.previousSnapshotGeneration !== undefined ? { previousSnapshotGeneration: computed.previousSnapshotGeneration } : {}),
+      at,
+      url: currentUrl,
+      title,
+      ...rootField,
+      counts: computed.counts,
+      added: computed.added,
+      changed: computed.changed,
+      removed: computed.removed,
+      ...(computed.truncated ? { truncated: true, omitted: computed.omitted } : {}),
+      ...(computed.contentChanged ? { contentChanged: true, contentDelta: computed.contentDelta } : {}),
+      availability,
+      ...dialogFields,
+      ...screenshotFields
+    };
   }
   private async readStructured(args: string[]): Promise<any> {
     const { page, frame } = this.current();

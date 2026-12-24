@@ -4,7 +4,17 @@ import { latestUserRequest } from "./turn-request";
 import type { SdkPromptState } from "./sdk-history";
 
 export const MAX_RETAINED_SCREENSHOT_OBSERVATIONS = 3;
+export const SCREENSHOT_PRUNE_BATCH_SIZE = 4;
+export const MAX_SCREENSHOT_BUDGET_BEFORE_PRUNE =
+  MAX_RETAINED_SCREENSHOT_OBSERVATIONS + SCREENSHOT_PRUNE_BATCH_SIZE - 1;
 export const PRUNED_SCREENSHOT_NOTE = "[历史观察截图已省略，仅保留最近观察截图；文字快照仍保留]";
+
+export interface ScreenshotPruneOptions {
+  /** Number of most-recent screenshots retained right after a batch prune fires. */
+  keepRecent?: number;
+  /** Number of older screenshots evicted per batch; prefix stays byte-stable across turns until the next batch boundary. */
+  batchSize?: number;
+}
 
 const DATA_IMAGE_RE = /data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{128,}/g;
 const JSON_SCREENSHOT_RE = /"screenshotDataUrl"\s*:\s*"data:image\/[^"]+"/g;
@@ -50,21 +60,60 @@ function stripInlineScreenshot<T>(value: T): T {
   return clone as T;
 }
 
-/** Retain Base64 screenshot payloads only for the most recent `keepRecent`
- * observations/events; summarize older ones so consecutive observe(screenshot:true)
- * steps never blow up context tokens or memory. Items without screenshots are
- * returned by reference so SDK transcript digests remain exact. */
-export function pruneContextScreenshots<T>(items: readonly T[], keepRecent = MAX_RETAINED_SCREENSHOT_OBSERVATIONS): T[] {
-  const limit = Math.max(0, Math.floor(keepRecent));
+/**
+ * Compute how many oldest screenshot-bearing items should be pruned under
+ * prompt-cache-friendly batch-threshold eviction.
+ *
+ * Instead of per-step sliding eviction (which mutates an earlier message on
+ * every turn and invalidates the LLM prompt cache prefix), older screenshots
+ * are pruned strictly in batches of `batchSize` once the total count reaches
+ * `keepRecent + batchSize`. Between batch boundaries the prefix stays
+ * byte-identical across turns, maximizing prompt cache hits while bounding
+ * retained screenshots to `[keepRecent, keepRecent + batchSize - 1]`.
+ */
+export function batchScreenshotPruneCount(
+  totalScreenshots: number,
+  keepRecent = MAX_RETAINED_SCREENSHOT_OBSERVATIONS,
+  batchSize = SCREENSHOT_PRUNE_BATCH_SIZE
+): number {
+  const total = Math.max(0, Math.floor(totalScreenshots));
+  const keep = Math.max(0, Math.floor(keepRecent));
+  const batch = Math.max(1, Math.floor(batchSize));
+  if (total < keep + batch) return 0;
+  return Math.floor((total - keep) / batch) * batch;
+}
+
+/**
+ * Prune Base64 screenshot payloads in deterministic prompt-cache-friendly
+ * batches so consecutive turns before each batch boundary keep a byte-stable
+ * history prefix, while older screenshots are evicted in batches once the
+ * budget reaches `keepRecent + batchSize`.
+ *
+ * Items without screenshots (and unpruned items) are returned by exact
+ * reference identity so SDK transcript digests remain exact.
+ */
+export function pruneContextScreenshots<T>(
+  items: readonly T[],
+  keepRecentOrOptions: number | ScreenshotPruneOptions = MAX_RETAINED_SCREENSHOT_OBSERVATIONS,
+  batchSize = SCREENSHOT_PRUNE_BATCH_SIZE
+): T[] {
+  const keep = typeof keepRecentOrOptions === "number"
+    ? keepRecentOrOptions
+    : keepRecentOrOptions.keepRecent ?? MAX_RETAINED_SCREENSHOT_OBSERVATIONS;
+  const batch = typeof keepRecentOrOptions === "number"
+    ? batchSize
+    : keepRecentOrOptions.batchSize ?? SCREENSHOT_PRUNE_BATCH_SIZE;
+
+  const screenshotIndices: number[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (hasInlineScreenshot(items[i])) screenshotIndices.push(i);
+  }
+
+  const pruneCount = batchScreenshotPruneCount(screenshotIndices.length, keep, batch);
   const result = items.slice();
-  let retained = 0;
-  for (let i = result.length - 1; i >= 0; i--) {
-    if (!hasInlineScreenshot(result[i])) continue;
-    if (retained < limit) {
-      retained++;
-      continue;
-    }
-    result[i] = stripInlineScreenshot(result[i]);
+  for (let i = 0; i < pruneCount; i++) {
+    const idx = screenshotIndices[i];
+    result[idx] = stripInlineScreenshot(result[idx]);
   }
   return result;
 }

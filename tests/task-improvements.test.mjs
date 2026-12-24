@@ -248,7 +248,9 @@ test("Excel/CSV workbook cache reuses parsed workbooks across paginated reads an
 });
 
 test("device-only tasks skip browser preparation, run multi-device tools, prune 20 screenshots, and record review tokens", async t => {
-  // 1) Context screenshot pruning: 20 consecutive screenshot observations -> only last 3 retain base64
+  // 1) Context screenshot pruning (prompt-cache batch-threshold eviction):
+  //    20 consecutive screenshot observations with keepRecent=3, batchSize=4 ->
+  //    batch boundary fires at 7/11/15/19, evicting 16 oldest screenshots and retaining 4 (within [3, 6]).
   const fakeBase64 = "data:image/png;base64," + "A".repeat(400);
   const twentyObservations = Array.from({ length: 20 }, (_, i) => ({
     id: `obs-${i}`,
@@ -260,9 +262,11 @@ test("device-only tasks skip browser preparation, run multi-device tools, prune 
   assert.equal(pruned.length, 20);
   const withRawImage = pruned.filter(item => item.text.includes("AAAA"));
   const withNote = pruned.filter(item => item.text.includes(PRUNED_SCREENSHOT_NOTE));
-  assert.equal(withRawImage.length, 3, "only the 3 most recent screenshots keep base64 bytes");
-  assert.equal(withNote.length, 17, "older 17 screenshots are summarized");
+  assert.equal(withRawImage.length, 4, "batch-threshold pruning retains 4 screenshots at count=20 (within [3, 6] budget)");
+  assert.equal(withNote.length, 16, "oldest 4 batches (16 screenshots) are summarized");
   assert.equal(pruned[19].text.includes("AAAA"), true);
+  assert.equal(pruned[16].text.includes("AAAA"), true);
+  assert.equal(pruned[15].text.includes("AAAA"), false);
   assert.equal(pruned[0].text.includes("AAAA"), false);
 
   // Plain events keep exact reference identity for SDK transcript digests

@@ -46,6 +46,7 @@ ppilot flow patches rollback <name> --to-version <N> [--json]
   - `{{paramName}}` / `{{inputs.paramName}}` — validated runtime input parameters
   - `{{vars.varName}}` / `{{vars.order.items.0.id}}` — extracted runtime values (dotted JSON paths supported)
   - `{{secret:slotName}}` — ephemeral in-memory secret slots (never written to receipts or disk; `sms.wait_code` binds OTPs strictly into `secretSlots`)
+  - `{{secret:vault/<alias>}}` / `{{totp:vault/<alias>}}` — local zero-plaintext credential vault references (`ppilot vault`). On browser routes, pure vault `fill`/`type` steps delegate directly to local Browser Service `fill-secret` real-keystroke injection; mixed templates or other routes resolve ephemerally in memory and scrub immediately in `finally`. Never exposed in dry-run plans, stream events, or saved receipts.
 - **Control flow & reliability**:
   - `branch` (`condition` + `thenSteps` + `elseSteps`, max nesting depth 6)
   - `wait_for` (bounded polling on `textAppears`, `textMatches`, `urlMatches`, `elementExists`, or `varName`)

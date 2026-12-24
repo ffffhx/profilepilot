@@ -1,6 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BrowserAction, BrowserObservation, BrowserTask } from "../../shared/tasks";
 import { FastBrowser, readLinkGuard, type PageReadOptions, type PageSlice, type PagedObservation } from "./fast-browser";
+import {
+  FOCUS_EDITABLE_ELEMENT_FN,
+  VERIFY_BOUND_TARGET_FN,
+  type CdpKeyEventDispatcher,
+  type FillSecretReceipt
+} from "../vault/keystroke";
+import { resolveAndDispatchFillSecret } from "../vault/fill-secret";
+import type { VaultStore } from "../vault/store";
+import { redactSecretText, VaultError } from "../vault/types";
 
 export type NativeCdp = (task: BrowserTask, method: string, params?: Record<string, unknown>, cdpSessionId?: string) => Promise<any>;
 export interface FrameInfo { id: string; parentId?: string; url: string; name?: string; oopif: boolean; }
@@ -421,6 +430,129 @@ export class NativePage {
       await driver.raw(task, "Input.dispatchKeyEvent", { ...release, type: "keyUp" });
     } catch (error) { failed = true; throw error; }
     finally {
+      try { await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: false }); }
+      catch (error) { if (!failed) throw error; }
+    }
+  }
+  async fillSecret(
+    task: BrowserTask,
+    input: {
+      ref: string;
+      vaultStore: VaultStore;
+      secretAlias?: string;
+      template?: string;
+      totp?: boolean;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  ): Promise<FillSecretReceipt> {
+    const trimmedRef = input.ref.trim();
+    const isObsRef = /^@?(?:e\d+|f\d+e\d+)$/.test(trimmedRef);
+    const bindToken = randomUUID();
+    const focusOpts = { selectAll: false, bindToken, markSecret: true };
+    let frame: Frame;
+    let evalExpression: string;
+    if (isObsRef) {
+      await this.assertFresh(task);
+      const bound = this.binding(task);
+      frame = bound.frame;
+      const local = bound.binding.refs[trimmedRef.replace(/^@/, "")];
+      if (!local) throw new Error("元素引用已失效，请重新观察。");
+      evalExpression = `(${FOCUS_EDITABLE_ELEMENT_FN})(window.__profilepilot_jev_dom_v1?.nodes.get(${JSON.stringify(local)}), ${JSON.stringify(focusOpts)})`;
+    } else {
+      const state = await this.discover(task);
+      const selectedFrame = state.selection?.frameId ? state.frames.get(state.selection.frameId) : undefined;
+      const rootFrame = selectedFrame || [...state.frames.values()].find(f => !f.parentId);
+      if (!rootFrame) throw new Error("页面 frame 不可用，请重新观察。");
+      frame = { ...rootFrame, context: await this.context(task, rootFrame) };
+      evalExpression = `(() => {
+        const selector = ${JSON.stringify(trimmedRef)};
+        let target = null;
+        try { target = document.querySelector(selector); } catch { return { ok: false, reason: "invalid-selector" }; }
+        if (!target) {
+          const roots = [document];
+          for (let i = 0; i < roots.length && !target; i++) {
+            for (const el of roots[i].querySelectorAll("*")) {
+              if (el.shadowRoot) {
+                roots.push(el.shadowRoot);
+                try { target = el.shadowRoot.querySelector(selector); } catch {}
+                if (target) break;
+              }
+            }
+          }
+        }
+        return (${FOCUS_EDITABLE_ELEMENT_FN})(target, ${JSON.stringify(focusOpts)});
+      })()`;
+    }
+    await this.scrollAncestors(task, frame);
+    let failed = false;
+    let firstClearSelectDone = !input.clear;
+    try {
+      await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      const checkRes = await this.cdp(
+        task,
+        "Runtime.evaluate",
+        { expression: evalExpression, contextId: frame.context, returnByValue: true },
+        frame.session
+      );
+      const status = checkRes?.result?.value as { ok?: boolean; reason?: string; multiline?: boolean } | undefined;
+      if (checkRes?.exceptionDetails || !status?.ok) {
+        const reason = status?.reason || "not-editable";
+        throw Object.assign(
+          new Error(`目标元素不可编辑或无法聚焦 (${reason})，未注入凭据。`),
+          { code: reason === "detached" || reason === "not-found" ? "NATIVE_ELEMENT_NOT_FOUND" : "NATIVE_INVALID_REQUEST" }
+        );
+      }
+      const driver = this.scoped(task, frame);
+      const dispatch: CdpKeyEventDispatcher = (method, params) => driver.raw(task, method, params);
+      const verifyTarget = async (): Promise<{ ok: boolean; reason?: string }> => {
+        const selectAll = !firstClearSelectDone;
+        firstClearSelectDone = true;
+        const verifyRes = await this.cdp(
+          task,
+          "Runtime.evaluate",
+          {
+            expression: `(${VERIFY_BOUND_TARGET_FN})(${JSON.stringify({ bindToken, selectAll })})`,
+            contextId: frame.context,
+            returnByValue: true
+          },
+          frame.session
+        );
+        if (verifyRes?.exceptionDetails) return { ok: false, reason: "verify-exception" };
+        return (verifyRes?.result?.value as { ok: boolean; reason?: string }) || { ok: false, reason: "verify-failed" };
+      };
+      return await resolveAndDispatchFillSecret({
+        vaultStore: input.vaultStore,
+        ref: trimmedRef,
+        secretAlias: input.secretAlias,
+        template: input.template,
+        totp: Boolean(input.totp),
+        clear: Boolean(input.clear),
+        submit: Boolean(input.submit),
+        multiline: Boolean(status.multiline),
+        dispatch,
+        verifyTarget
+      });
+    } catch (error) {
+      failed = true;
+      if (error instanceof VaultError && error.code === "VAULT_TARGET_DRIFT") {
+        throw Object.assign(new Error(redactSecretText(error.message)), { code: "NATIVE_TARGET_DRIFT" });
+      }
+      if (error instanceof Error) {
+        error.message = redactSecretText(error.message);
+      }
+      throw error;
+    } finally {
+      await this.cdp(
+        task,
+        "Runtime.evaluate",
+        {
+          expression: `(${VERIFY_BOUND_TARGET_FN})(${JSON.stringify({ bindToken, release: true })})`,
+          contextId: frame.context,
+          returnByValue: true
+        },
+        frame.session
+      ).catch(() => {});
       try { await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: false }); }
       catch (error) { if (!failed) throw error; }
     }

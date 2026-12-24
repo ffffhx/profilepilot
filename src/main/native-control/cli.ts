@@ -17,6 +17,8 @@ import { splitLongFlag, takeBooleanFlag, takeLongFlag } from '../cli-flag-parser
 import { loadBatchPlanFromInput } from './batch';
 import { loadRedlineSpecFromInputs, parseContextPadding } from '../browser-media/redline';
 import { applyExtensionRecordCliArgs } from '../browser-media/record-cli-args';
+import { parseFillSecretCliArgs } from '../vault/fill-secret';
+import { VaultError } from '../vault/types';
 export { nativeControlError } from "./errors";
 
 export function nativeControlRoot(env: NodeJS.ProcessEnv = process.env): string { return env.PROFILEPILOT_NATIVE_ROOT || path.join(env.CPM_DATA_DIR || defaultDataDir(env), "browser-tasks"); }
@@ -74,6 +76,8 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   act --params JSON              Observation-version & visibility gated action (at most 1 non-execution relocate)
   click REF [--version VER]      Shortcut for action {kind:"click"} using latest/explicit ref
   fill REF TEXT [--version VER]  Shortcut for action {kind:"fill"} using latest/explicit ref
+  fill-secret REF --secret ALIAS [--totp] [--clear] [--submit] [--version VER]
+                                 Resolve vault secret inside local Browser Service and type via real keystrokes (zero plaintext in CLI)
   pointer --params JSON          Coordinates from a screenshot observation
   screenshot [PATH] [--output|--out PATH] [--allow-activate]
              [--selector CSS] [--container CSS] [--context-padding PX]
@@ -238,6 +242,23 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     if (versionFlag !== undefined) params.version = versionFlag;
     else if (params.version === undefined) params.useLatestVersion = true;
     method = "action";
+  } else if (method === "fill-secret") {
+    params = readParams(inline, file, stdin);
+    try {
+      const parsed = parseFillSecretCliArgs(args, params);
+      params = {
+        ref: parsed.ref,
+        ...(parsed.secretAlias !== undefined ? { secretAlias: parsed.secretAlias } : {}),
+        ...(parsed.template !== undefined ? { template: parsed.template } : {}),
+        totp: parsed.totp,
+        clear: parsed.clear,
+        submit: parsed.submit,
+        ...(parsed.version !== undefined ? { version: parsed.version } : { useLatestVersion: true })
+      };
+    } catch (error) {
+      if (error instanceof VaultError) throw new NativeControlError(error.code, error.message);
+      throw error;
+    }
   } else if (method === "batch") {
     const batchFile = takeLongFlag(args, "--file", { onError: invalidInput, missingMessage: "--file 需要文件路径。" });
     const batchSteps = takeLongFlag(args, "--steps", { onError: invalidInput, missingMessage: "--steps 需要 JSON。", allowLeadingDash: true });
@@ -470,6 +491,9 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       process.exitCode = code;
       return code;
     }
+    return 0;
+  } else if (method === "fill-secret") {
+    process.stdout.write(JSON.stringify({ ...result, ok: true, requestId }) + "\n");
     return 0;
   } else {
     process.stdout.write(JSON.stringify({ ok: true, requestId, result }) + "\n");

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { isValidVaultAlias } from "../vault/types";
 import {
   FLOW_EFFECTS,
   FLOW_HEAL_POLICIES,
@@ -88,13 +89,26 @@ const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)
 
 /**
  * Supports:
- * - {{secret:slotName}}
+ * - {{secret:vault/<alias>}} (local zero-plaintext credential vault)
+ * - {{totp:vault/<alias>}} (local credential vault dynamic RFC6238 TOTP)
+ * - {{secret:slotName}} (ephemeral in-memory secret slot)
  * - {{inputs.paramName}}
  * - {{vars.varName}} or {{vars.varName.nested.0.id}}
  * - {{paramName}} (v0.1 compat)
  */
 export const TEMPLATE_TOKEN_RE =
-  /\{\{\s*(?:(secret):([a-zA-Z_][a-zA-Z0-9_-]{0,63})|(inputs)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63})|(vars)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63}(?:\.[a-zA-Z0-9_-]{1,64})*)|([a-zA-Z_][a-zA-Z0-9_-]{0,63}))\s*\}\}/g;
+  /\{\{\s*(?:(secret):vault\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})|(totp):vault\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})|(secret):([a-zA-Z_][a-zA-Z0-9_-]{0,63})|(inputs)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63})|(vars)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63}(?:\.[a-zA-Z0-9_-]{1,64})*)|([a-zA-Z_][a-zA-Z0-9_-]{0,63}))\s*\}\}/g;
+
+const PURE_VAULT_TEMPLATE_RE =
+  /^\{\{\s*(secret|totp):vault\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})\s*\}\}$/;
+
+export function parsePureVaultTemplate(value: string): { alias: string; totp: boolean } | null {
+  const match = PURE_VAULT_TEMPLATE_RE.exec(value.trim());
+  if (!match) return null;
+  const alias = match[2];
+  if (!isValidVaultAlias(alias)) return null;
+  return { alias, totp: match[1] === "totp" };
+}
 
 export interface FlowSecretFinding {
   path: string;
@@ -106,8 +120,9 @@ export interface FlowSecretFinding {
 export interface TemplateReference {
   name: string;
   secret: boolean;
-  scope: "secret" | "inputs" | "vars" | "param";
+  scope: "secret" | "vault_secret" | "vault_totp" | "inputs" | "vars" | "param";
   rootName: string;
+  vaultAlias?: string;
   path?: string[];
 }
 
@@ -849,7 +864,7 @@ const URL_SECRET_QUERY_RE = /[?&](?:token|access_token|id_token|api_key|apikey|p
 function isPlaceholderOnly(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
-  return /^(?:\{\{\s*(?:secret:[a-zA-Z_][a-zA-Z0-9_-]{0,63}|inputs\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}|vars\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}(?:\.[a-zA-Z0-9_-]{1,64})*|[a-zA-Z_][a-zA-Z0-9_-]{0,63})\s*\}\})+$/.test(
+  return /^(?:\{\{\s*(?:secret:vault\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}|totp:vault\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}|secret:[a-zA-Z_][a-zA-Z0-9_-]{0,63}|inputs\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}|vars\.[a-zA-Z_][a-zA-Z0-9_-]{0,63}(?:\.[a-zA-Z0-9_-]{1,64})*|[a-zA-Z_][a-zA-Z0-9_-]{0,63})\s*\}\})+$/.test(
     trimmed
   );
 }
@@ -1021,11 +1036,15 @@ export function extractTemplateReferences(text: string): TemplateReference[] {
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
     if (match[1] && match[2]) {
-      refs.push({ secret: true, scope: "secret", name: match[2], rootName: match[2] });
+      refs.push({ secret: true, scope: "vault_secret", name: `vault/${match[2]}`, rootName: `vault/${match[2]}`, vaultAlias: match[2] });
     } else if (match[3] && match[4]) {
-      refs.push({ secret: false, scope: "inputs", name: match[4], rootName: match[4] });
+      refs.push({ secret: true, scope: "vault_totp", name: `vault/${match[4]}`, rootName: `vault/${match[4]}`, vaultAlias: match[4] });
     } else if (match[5] && match[6]) {
-      const full = match[6];
+      refs.push({ secret: true, scope: "secret", name: match[6], rootName: match[6] });
+    } else if (match[7] && match[8]) {
+      refs.push({ secret: false, scope: "inputs", name: match[8], rootName: match[8] });
+    } else if (match[9] && match[10]) {
+      const full = match[10];
       const segments = full.split(".");
       refs.push({
         secret: false,
@@ -1034,8 +1053,8 @@ export function extractTemplateReferences(text: string): TemplateReference[] {
         rootName: segments[0],
         ...(segments.length > 1 ? { path: segments.slice(1) } : {})
       });
-    } else if (match[7]) {
-      refs.push({ secret: false, scope: "param", name: match[7], rootName: match[7] });
+    } else if (match[11]) {
+      refs.push({ secret: false, scope: "param", name: match[11], rootName: match[11] });
     }
   }
   return refs;
@@ -1253,7 +1272,15 @@ export function validateFlow(input: unknown): FlowValidationResult {
       // Check template references against declared inputs, vars, and secretSlots
       for (const item of collectStringsForTemplateCheck(step)) {
         for (const ref of extractTemplateReferences(item.value)) {
-          if (ref.scope === "secret") {
+          if (ref.scope === "vault_secret" || ref.scope === "vault_totp") {
+            if (!ref.vaultAlias || !isValidVaultAlias(ref.vaultAlias)) {
+              errors.push({
+                path: `${base}.${item.path}`,
+                code: "FLOW_INVALID_VAULT_ALIAS",
+                message: `无效的本地凭据保险箱别名：${ref.name}。`
+              });
+            }
+          } else if (ref.scope === "secret") {
             if (!boundSecretSlots.has(ref.rootName)) {
               errors.push({
                 path: `${base}.${item.path}`,
@@ -1494,8 +1521,46 @@ export function renderFlowTemplate(
     masked += prefix;
 
     if (match[1] && match[2]) {
+      // {{secret:vault/<alias>}}
+      const alias = match[2];
+      const slotKey = `vault/${alias}`;
+      containsSecret = true;
+      const value = secretSlots.get(slotKey);
+      if (value === undefined) {
+        if (options.allowUnresolvedSecrets) {
+          rendered += `<VAULT_SECRET:${alias}>`;
+          masked += `<REDACTED_VAULT_SECRET:${alias}>`;
+        } else {
+          throw Object.assign(new Error(`本地凭据保险箱别名 {{secret:vault/${alias}}} 尚未解析。`), {
+            code: "VAULT_SECRET_NOT_FOUND"
+          });
+        }
+      } else {
+        rendered += value;
+        masked += `<REDACTED_VAULT_SECRET:${alias}>`;
+      }
+    } else if (match[3] && match[4]) {
+      // {{totp:vault/<alias>}}
+      const alias = match[4];
+      const slotKey = `totp:vault/${alias}`;
+      containsSecret = true;
+      const value = secretSlots.get(slotKey);
+      if (value === undefined) {
+        if (options.allowUnresolvedSecrets) {
+          rendered += `<VAULT_TOTP:${alias}>`;
+          masked += `<REDACTED_VAULT_TOTP:${alias}>`;
+        } else {
+          throw Object.assign(new Error(`本地凭据保险箱 TOTP 别名 {{totp:vault/${alias}}} 尚未解析。`), {
+            code: "VAULT_SECRET_NOT_FOUND"
+          });
+        }
+      } else {
+        rendered += value;
+        masked += `<REDACTED_VAULT_TOTP:${alias}>`;
+      }
+    } else if (match[5] && match[6]) {
       // {{secret:slotName}}
-      const key = match[2];
+      const key = match[6];
       containsSecret = true;
       const value = secretSlots.get(key);
       if (value === undefined) {
@@ -1511,9 +1576,9 @@ export function renderFlowTemplate(
         rendered += value;
         masked += `<REDACTED_SECRET:${key}>`;
       }
-    } else if (match[3] && match[4]) {
+    } else if (match[7] && match[8]) {
       // {{inputs.paramName}}
-      const key = match[4];
+      const key = match[8];
       if (Object.prototype.hasOwnProperty.call(publicParams, key)) {
         const value = String(publicParams[key]);
         rendered += value;
@@ -1527,9 +1592,9 @@ export function renderFlowTemplate(
           code: "FLOW_PARAM_MISSING"
         });
       }
-    } else if (match[5] && match[6]) {
+    } else if (match[9] && match[10]) {
       // {{vars.varName}} or {{vars.varName.nested.path}}
-      const fullPath = match[6];
+      const fullPath = match[10];
       const segments = fullPath.split(".");
       const rootName = segments[0];
       const subPath = segments.slice(1);
@@ -1575,9 +1640,9 @@ export function renderFlowTemplate(
           code: "FLOW_VAR_MISSING"
         });
       }
-    } else if (match[7]) {
+    } else if (match[11]) {
       // {{paramName}} (v0.1 compat: checks publicParams -> vars -> secretSlots)
-      const key = match[7];
+      const key = match[11];
       if (Object.prototype.hasOwnProperty.call(publicParams, key)) {
         const value = String(publicParams[key]);
         rendered += value;

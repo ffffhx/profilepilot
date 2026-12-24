@@ -10,6 +10,8 @@ import { NativeControlError } from "../native-control/errors";
 import { runSiteAdapter, siteEvaluationValue } from "../site-adapters/runner";
 import type { SiteInput, SiteResult } from "../site-adapters/catalog";
 import { NativePage } from "./native-page";
+import type { VaultStore } from "../vault/store";
+import type { FillSecretReceipt } from "../vault/keystroke";
 import { registerNativeDownload, taskArtifactDirectory, type NativeDownloadInput, type NativeDownloadItem } from "./native-downloads";
 
 export const isNativeTask = (task: BrowserTask): boolean => task.browserConnection === "extension" || task.profileId.startsWith("native:");
@@ -256,6 +258,21 @@ export class NativeBrowser implements BrowserAdapter {
       }
       throw error;
     }
+  }
+  async fillSecret(
+    task: BrowserTask,
+    input: {
+      ref: string;
+      vaultStore: VaultStore;
+      secretAlias?: string;
+      template?: string;
+      totp?: boolean;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  ): Promise<FillSecretReceipt> {
+    await this.claim(task);
+    return this.fast.fillSecret(task, input);
   }
   async uploadFiles(task: BrowserTask, ref: string, files: string[]): Promise<string> {
     for (const file of files) {

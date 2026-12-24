@@ -15,6 +15,13 @@ const common: Record<string, CommandContract> = {
   action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
   act: { usage: "act --params-file ACT.json | act --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
+  "fill-secret": {
+    usage: "fill-secret REF --secret ALIAS [--totp] [--clear] [--submit]",
+    description: "在本地浏览器服务内部解析凭据保险箱别名（或即时生成 RFC6238 TOTP），通过真实键盘事件注入目标输入框并返回脱敏回执；明文绝不经过 CLI 输出或模型上下文。",
+    input: { ref: "元素引用（如 e4 / @e4）或 CSS 选择器", secret: "ppilot vault 别名", totp: "可选布尔值，强制按 TOTP 动态生成验证码", clear: "可选布尔值，输入前全选清空", submit: "可选布尔值，输入后按 Enter 提交" },
+    example: "fill-secret '@e4' --secret github-pwd --clear --submit",
+    note: "仅允许使用 ppilot vault 中已保存的别名；禁止传递明文 --value。回执仅包含 redacted:true 与 lengthClass，绝不回显凭据内容或精确长度。"
+  },
   doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
   readiness: { usage: "readiness", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展离线或尚未上报时，版本与能力尚无法确认；不据此判定需要更新。" },
   cdp: { usage: "cdp METHOD --params-file PARAMS.json", description: "在已授权的目标内执行 CDP；先检查实际协议能力。", note: "不确定写操作结果时检查状态，不重放。" }

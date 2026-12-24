@@ -34,6 +34,9 @@ import {
   type RedlineInjectResult,
   type RedlineRect
 } from '../browser-media/redline';
+import { VaultStore } from '../vault/store';
+import { validateVaultTemplate } from '../vault/fill-secret';
+import { assertValidVaultAlias, redactSecretText, VaultError } from '../vault/types';
 
 interface Session {
   debug?: BrowserDebugSession;
@@ -124,6 +127,7 @@ export class NativeControlService {
   private readonly browser: NativeBrowser;
   private readonly extensionUi: NativeExtensionUi;
   private readonly browserCdp: NativeBrowserCdpRouter;
+  private readonly vaultStore: VaultStore;
   private readonly sessions = new Map<string, Session>();
   private readonly receipts = new Map<string, Receipt>();
   private readonly statusReceipts = new Map<string, Receipt>();
@@ -144,8 +148,9 @@ export class NativeControlService {
   constructor(
     private readonly bridge: NativeBrowserBridge,
     private readonly root: string,
-    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions } = {}
+    options: { actionReceiptLimit?: number; receiptTtlMs?: number; defaultClaimTtlMs?: number; now?: () => number; browserCdp?: BrowserCdpRouterOptions; vaultStore?: VaultStore } = {}
   ) {
+    this.vaultStore = options.vaultStore ?? new VaultStore();
     this.receiptLimit =
       Number.isSafeInteger(options.actionReceiptLimit) && Number(options.actionReceiptLimit) > 0
         ? Number(options.actionReceiptLimit)
@@ -314,10 +319,21 @@ export class NativeControlService {
   private scheduleSessionTtl(sessionId: string, session: Session): void {
     this.clearSessionTtl(session);
     if (!session.ttlMs || session.ending) return;
-    const remaining = Math.max(1, session.ttlMs - Math.max(0, this.now() - session.lastActivityMs));
+    const idleMs = Math.max(0, this.now() - session.lastActivityMs);
+    const deadlineMs = session.pendingRequests === 0 ? session.ttlMs : session.ttlMs + 60_000;
+    const remaining = Math.max(1, deadlineMs - idleMs);
     session.ttlTimer = setTimeout(() => {
       session.ttlTimer = undefined;
-      if (this.sessions.get(sessionId) === session) void this.reapExpiredSessions();
+      if (this.sessions.get(sessionId) !== session || session.ending || session.ttlMs === undefined) return;
+      const currentIdleMs = this.now() - session.lastActivityMs;
+      if ((session.pendingRequests === 0 && currentIdleMs >= session.ttlMs) || currentIdleMs >= session.ttlMs + 60_000) {
+        void this.reapExpiredSessions();
+        return;
+      }
+      // Monotonic setTimeout can fire slightly before wall-clock Date.now() reaches ttlMs
+      // (especially on Windows), or a request may still be in flight. Reschedule instead of
+      // dropping the timer until the 30s fallback interval.
+      this.scheduleSessionTtl(sessionId, session);
     }, remaining);
     session.ttlTimer.unref?.();
   }
@@ -901,6 +917,70 @@ export class NativeControlService {
           consumeObservation: () => { task.observation = undefined; }
         });
         return { ...metadata, ...await finishAction(result) };
+      }
+      if (method === "fill-secret") {
+        const ref = typeof params.ref === "string" ? params.ref.trim() : "";
+        if (!ref) {
+          throw new NativeControlError("NATIVE_INVALID_REQUEST", "fill-secret 需要非空目标元素引用或选择器 ref。");
+        }
+        if (params.value !== undefined || params.password !== undefined || params.plaintext !== undefined) {
+          throw new NativeControlError("VAULT_PLAINTEXT_ARGV_FORBIDDEN", "fill-secret 禁止传入明文凭据；请仅传递 secretAlias 或 template。");
+        }
+        const rawTemplate = typeof params.template === "string" ? params.template : undefined;
+        let secretAlias: string | undefined;
+        let template: string | undefined;
+        if (rawTemplate !== undefined) {
+          try {
+            validateVaultTemplate(rawTemplate);
+            template = rawTemplate;
+          } catch (error) {
+            throw new NativeControlError(
+              error instanceof VaultError ? error.code : "VAULT_INVALID_ARGUMENT",
+              error instanceof Error ? error.message : "无效的 vault 模板。"
+            );
+          }
+        } else {
+          try {
+            secretAlias = assertValidVaultAlias(params.secretAlias ?? params.secret);
+          } catch (error) {
+            throw new NativeControlError("VAULT_INVALID_ALIAS", error instanceof Error ? error.message : "无效的 vault 别名。");
+          }
+        }
+        const isObsRef = /^@?(?:e\d+|f\d+e\d+)$/.test(ref);
+        if (isObsRef) {
+          const resolvedVersion =
+            params.useLatestVersion === true && params.version === undefined
+              ? task.observation?.version
+              : params.version;
+          if (!task.observation || resolvedVersion !== task.observation.version) {
+            throw new NativeControlError(
+              "NATIVE_OBSERVATION_STALE",
+              params.useLatestVersion === true
+                ? "请先运行 observe 获取当前页面元素引用（ref），再执行 fill-secret。"
+                : "fill-secret 使用元素引用时必须携带最近 observe 返回的 observation.version。"
+            );
+          }
+        }
+        const totp = params.totp === true;
+        const clear = params.clear === true;
+        const submit = params.submit === true;
+        try {
+          return await this.browser.fillSecret(task, {
+            ref,
+            vaultStore: this.vaultStore,
+            secretAlias,
+            template,
+            totp,
+            clear,
+            submit
+          });
+        } catch (error) {
+          const msg = redactSecretText(error instanceof Error ? error.message : String(error));
+          const code = error instanceof VaultError ? error.code : (error as { code?: string })?.code || "NATIVE_BROWSER_ERROR";
+          throw new NativeControlError(code, msg);
+        } finally {
+          task.observation = undefined;
+        }
       }
       if (method === "action" || method === "pointer") {
         const resolvedVersion =

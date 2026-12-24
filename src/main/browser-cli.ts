@@ -68,6 +68,7 @@ Use the target's ProfilePilot logical port, never its native debugging port.
   ppilot browser --session TASK --cdp PORT snapshot -i
   ppilot browser --session TASK --cdp PORT open https://example.com
   ppilot browser --session TASK --cdp PORT click '@e3'
+  ppilot browser --session TASK --cdp PORT fill-secret '@e4' --secret ALIAS [--totp] [--clear] [--submit]
   ppilot browser --session TASK --cdp PORT status
   ppilot browser --session TASK --cdp PORT handoff --reason "Complete sign-in"
   ppilot browser --session TASK --cdp PORT resume
@@ -266,15 +267,15 @@ export async function runBrowserCli(
     // A trailing output switch is harmless for fixed-arity commands. Preserve
     // literal fill/eval values and option values that happen to be '--json'.
     const arity: Record<string, number> = { status: 0, readiness: 0, complete: 0, release: 0, resume: 0, handoff: 0, profiles: 0,
-      observe: 0, action: 0, act: 0, snapshot: 0, screenshot: 0, record: 1, open: 1, click: 1, hover: 1, fill: 2, type: 2, eval: 1,
+      observe: 0, action: 0, act: 0, snapshot: 0, screenshot: 0, record: 1, open: 1, click: 1, hover: 1, fill: 2, "fill-secret": 1, type: 2, eval: 1,
       batch: 1, wait: 1,
       get: tail[0] === "attr" ? 3 : ["title", "url"].includes(tail[0]) ? 1 : 2 };
     if (tail.at(-1) === "--json" && arity[command] !== undefined && tail.length > arity[command] &&
-        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title", "--fps", "--quality", "--quality-preset", "--max-width", "--max-height", "--max-duration", "--steps", "--file", "--text", "--url", "--load", "--fn", "--state", "--commands-json", "-s", "-d"]).has(tail.at(-2) || "")) {
+        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title", "--fps", "--quality", "--quality-preset", "--max-width", "--max-height", "--max-duration", "--steps", "--file", "--text", "--url", "--load", "--fn", "--state", "--commands-json", "--secret", "--template", "-s", "-d"]).has(tail.at(-2) || "")) {
       route.args.pop(); route.args.splice(route.commandIndex, 0, "--json"); route.commandIndex++;
     }
-    if (["click", "dblclick", "hover", "focus", "fill", "type", "check", "uncheck", "select", "upload", "scrollintoview"].includes(command) &&
-        (!tail[0]?.trim() || tail[0] === "--json")) invalid(`${command} 需要非空 selector。PowerShell 中 @e1 会被当作变量展开，请写 '@e1'；例如 ppilot browser --session TASK --cdp PORT ${command} '@e1'${["fill", "type"].includes(command) ? " '文本'" : ""}。`);
+    if (["click", "dblclick", "hover", "focus", "fill", "fill-secret", "type", "check", "uncheck", "select", "upload", "scrollintoview"].includes(command) &&
+        (!tail[0]?.trim() || tail[0] === "--json")) invalid(`${command} 需要非空 selector。PowerShell 中 @e1 会被当作变量展开，请写 '@e1'；例如 ppilot browser --session TASK --cdp PORT ${command} '@e1'${["fill", "type"].includes(command) ? " '文本'" : command === "fill-secret" ? " --secret ALIAS" : ""}。`);
     if (route.args.slice(0, route.commandIndex).some(arg => arg === "--profile" || arg.startsWith("--profile="))) invalid("Gateway 使用 --cdp 选择目标；--profile 用于扩展连接。");
     const internal = INTERNAL_COMMANDS.has(command);
     const local = LOCAL_COMMANDS.has(command) || !command && route.args.some(arg => arg === "--version" || arg === "-V");

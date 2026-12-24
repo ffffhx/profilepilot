@@ -13,6 +13,10 @@ import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
 import { runBrowserAssertions } from '../native-control/assert';
 import { BrowserTabRecorder, isFfmpegAvailable, type RecordFormat } from '../native-control/recorder';
+import { runOrchestratedRecording } from '../native-control/record-run-orchestrator';
+import { ClickFeedbackController } from '../browser-media/click-feedback';
+import { parseGatewayRecordSteps, parseRecordCliArgs } from '../browser-media/record-cli-args';
+import { resolveRecordQualityConfig } from '../browser-media/record-quality';
 import { splitLongFlag } from '../cli-flag-parser';
 import {
   buildElementCropRectScript,
@@ -204,17 +208,18 @@ export class BrowserEngine {
   private debugTarget?: string;
   private debugAllowed = true;
   private recorder?: BrowserTabRecorder;
+  private clickFeedback?: ClickFeedbackController;
   private recordSessionId?: string;
   private recordTarget?: string;
   private viewportSessions = new Map<Page, string>();
   private controlEpoch = 0;
-  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed'); }
+  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed');void this.clickFeedback?.cleanup(); }
 
   async disconnect(): Promise<void> {
     this.controlEpoch++;
     this.connectionStage = "disconnected";
     this.debug?.suspend('disconnected');this.debug=undefined;this.debugSessionId=undefined;this.debugTarget=undefined;this.debugAllowed=false;
-    this.recorder?.suspend('disconnected');this.recorder=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
+    this.recorder?.suspend('disconnected');this.recorder=undefined;void this.clickFeedback?.cleanup();this.clickFeedback=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
     this.viewportSessions.clear();
     const browser = this.browser;
     this.browser = undefined; this.context = undefined; this.page = undefined; this.frame = undefined;
@@ -326,6 +331,9 @@ export class BrowserEngine {
   }
   private async detachRecorder(reason?: string): Promise<void> {
     if (reason) this.recorder?.suspend(reason);
+    const cf = this.clickFeedback;
+    this.clickFeedback = undefined;
+    if (cf) await cf.cleanup().catch(() => {});
     const id = this.recordSessionId;
     this.recordSessionId = undefined;
     this.recordTarget = undefined;
@@ -541,7 +549,7 @@ export class BrowserEngine {
           this.frame = selected; this.references.clear(); return { frame: selected.name(), url: selected.url() };
         }
       case "screenshot": return this.screenshot(args);
-      case "record": return this.record(args);
+      case "record": return this.record(args, command);
       case "pdf": {
         const destination = path.resolve(arg(0, "PDF path")); await mkdir(path.dirname(destination), { recursive: true });
         await page.pdf({ path: destination, printBackground: true }); return { path: destination };
@@ -1355,120 +1363,32 @@ export class BrowserEngine {
         : {})
     };
   }
-  private async record(args: string[]): Promise<any> {
+  private async record(args: string[], parentCommand?: EngineCommand): Promise<any> {
     const { page } = this.current();
     const invalid: (message: string) => never = (message: string) => { throw new EngineError(message, "BROWSER_INVALID_ARGUMENTS"); };
-    const rest = [...args];
-    const sub = rest.length && !rest[0].startsWith("-") ? rest.shift()! : "status";
-    if (!["start", "stop", "status"].includes(sub)) {
-      invalid("record expects start, stop or status");
-    }
-
-    let outputArg: string | undefined;
-    let positionalPath: string | undefined;
-    let format: RecordFormat | undefined;
-    let fps: number | undefined;
-    let quality: number | undefined;
-    let maxWidth: number | undefined;
-    let maxHeight: number | undefined;
-    let maxDurationSec: number | undefined;
-    let cursor: boolean | undefined;
-    let ripple: boolean | undefined;
-    let gif: boolean | undefined;
-    let gifPath: string | undefined;
-    let crisp: boolean | undefined;
-
-    while (rest.length) {
-      const arg = rest.shift()!;
-      const parsed = splitLongFlag(arg);
-      if (!parsed) {
-        if (arg.startsWith("-")) invalid(`Unsupported record option: ${arg}`);
-        if (positionalPath !== undefined) invalid(`Unexpected extra record argument: ${arg}`);
-        positionalPath = arg;
-        continue;
-      }
-      const key = parsed.flag;
-      const takeVal = (label = key): string => {
-        const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
-        if (val === undefined || !val.length) invalid(`${label} requires a value`);
-        return val;
-      };
-      const requireBool = () => {
-        if (parsed.hasInlineValue) invalid(`${key} does not take a value`);
-      };
-      if (key === "--output" || key === "--out") {
-        if (outputArg !== undefined) invalid("Do not specify both --output and --out");
-        outputArg = takeVal();
-      } else if (key === "--format") {
-        format = takeVal() as RecordFormat;
-      } else if (key === "--fps") {
-        fps = Number(takeVal());
-      } else if (key === "--quality") {
-        quality = Number(takeVal());
-      } else if (key === "--max-width") {
-        maxWidth = Number(takeVal());
-      } else if (key === "--max-height") {
-        maxHeight = Number(takeVal());
-      } else if (key === "--max-duration") {
-        maxDurationSec = Number(takeVal());
-      } else if (key === "--cursor") {
-        requireBool(); cursor = true;
-      } else if (key === "--no-cursor") {
-        requireBool(); cursor = false;
-      } else if (key === "--ripple") {
-        requireBool(); ripple = true;
-      } else if (key === "--no-ripple") {
-        requireBool(); ripple = false;
-      } else if (key === "--crisp") {
-        requireBool(); crisp = true;
-      } else if (key === "--gif") {
-        gif = true;
-        if (parsed.hasInlineValue) {
-          if (!parsed.inlineValue) invalid("--gif path cannot be empty");
-          gifPath = parsed.inlineValue;
-        } else if (rest.length && !rest[0].startsWith("-")) {
-          gifPath = rest.shift()!;
-        }
-      } else {
-        invalid(`Unsupported record option: ${arg}`);
-      }
-    }
-
-    if (outputArg !== undefined && positionalPath !== undefined) {
-      invalid("Do not specify both positional record output path and --output/--out");
-    }
-    const outputPath = outputArg || positionalPath;
+    const parsed = parseRecordCliArgs(args, { defaultAction: "status", onError: invalid });
+    const sub = parsed.action;
 
     if (sub === "status") {
       if (!this.recorder) {
         const ffmpeg = isFfmpegAvailable();
         return {
-          active: false,
-          tabIsolated: true,
-          unredacted: true,
-          cursor: false,
-          ripple: false,
-          gif: false,
-          frameCount: 0,
-          droppedFrames: 0,
-          bytes: 0,
-          durationMs: 0,
-          ffmpegAvailable: ffmpeg.available
+          active: false, tabIsolated: true, unredacted: true,
+          cursor: false, ripple: false, clickFeedback: false, gif: false,
+          frameCount: 0, droppedFrames: 0, bytes: 0, durationMs: 0, ffmpegAvailable: ffmpeg.available
         };
       }
-      return this.recorder.status();
+      return { ...this.recorder.status(), clickFeedback: Boolean(this.clickFeedback?.isInstalled()) };
     }
 
-    if (sub === "start") {
+    const createRecorderSession = async () => {
       if (this.recorder?.isActive()) {
         invalid("Recording is already active for this session; run record stop first.");
       }
       if (!this.selectedTargetId) {
         throw new EngineError("No active page target available for recording.", "BROWSER_TARGET_UNAVAILABLE");
       }
-      if (this.recordSessionId) {
-        await this.detachRecorder();
-      }
+      if (this.recordSessionId) await this.detachRecorder();
       const sessionId = await this.transport!.attachDebug(this.selectedTargetId);
       this.recordSessionId = sessionId;
       this.recordTarget = this.selectedTargetId;
@@ -1478,31 +1398,109 @@ export class BrowserEngine {
           throw new EngineError("Recording session detached", "BROWSER_DISCONNECTED");
         }
       };
+      const transport = {
+        check: transportCheck,
+        send: (cdpMethod: string, cdpParams: Record<string, unknown> = {}) => {
+          transportCheck();
+          return this.transport!.request(cdpMethod, cdpParams, sessionId);
+        }
+      };
       this.recorder = new BrowserTabRecorder(
-        {
-          check: transportCheck,
-          send: (cdpMethod, cdpParams = {}) => {
-            transportCheck();
-            return this.transport!.request(cdpMethod, cdpParams, sessionId);
-          }
-        },
+        transport,
         this.artifactsDir || path.join(os.tmpdir(), "profilepilot-recordings")
       );
+      return { recorder: this.recorder, transport };
+    };
+
+    const fallbackFrame = async () => {
       try {
-        return await this.recorder.start({
-          format,
-          outputPath,
-          fps,
-          quality,
-          maxWidth,
-          maxHeight,
-          maxDurationSec,
-          cursor,
-          ripple,
-          gif,
-          gifPath,
-          crisp
+        const buf = await page.screenshot({ type: "jpeg", quality: 90 });
+        return buf.toString("base64");
+      } catch {
+        return undefined;
+      }
+    };
+
+    if (sub === "run") {
+      const { commands: rawRows, bail } = parseGatewayRecordSteps(parsed, invalid);
+      const sessionName = parentCommand?.session || "default";
+      const timeoutVal = String(parentCommand?.timeout || this.timeout);
+      const commands = rawRows.map((row) => parseEngineCommand(["--session", sessionName, "--timeout", timeoutVal, ...row]));
+      if (commands.some((item) => item.session !== sessionName || item.endpoint || ["connect", "close", "quit", "exit", "batch", "record"].includes(item.args[0]))) {
+        invalid("record run steps cannot switch connections, sessions, lifecycle, or nest batch/record.");
+      }
+      const { recorder, transport } = await createRecorderSession();
+      this.batchDepth += 1;
+      try {
+        return await runOrchestratedRecording({
+          recorder,
+          clickFeedbackTransport: transport,
+          outputPath: parsed.outputPath,
+          format: parsed.format,
+          qualityPreset: parsed.qualityPreset,
+          quality: parsed.quality,
+          crisp: parsed.crisp,
+          fps: parsed.fps,
+          maxWidth: parsed.maxWidth,
+          maxHeight: parsed.maxHeight,
+          maxDurationSec: parsed.maxDurationSec,
+          cursor: parsed.cursor,
+          ripple: parsed.ripple,
+          clickFeedback: parsed.clickFeedback,
+          gif: parsed.gif,
+          gifPath: parsed.gifPath,
+          bail,
+          keepTempOnError: parsed.keepTempOnError,
+          fallbackFrame,
+          onSessionClose: () => this.detachRecorder(),
+          steps: commands.map((item) => ({
+            label: item.args.join(" "),
+            execute: async () => {
+              const data = await this.execute(item);
+              return { ok: true, result: data };
+            }
+          }))
         });
+      } finally {
+        this.batchDepth = Math.max(0, this.batchDepth - 1);
+      }
+    }
+
+    if (sub === "start") {
+      const resolvedQuality = resolveRecordQualityConfig({
+        qualityPreset: parsed.qualityPreset,
+        crisp: parsed.crisp,
+        fps: parsed.fps,
+        quality: parsed.quality,
+        maxWidth: parsed.maxWidth,
+        maxHeight: parsed.maxHeight
+      });
+      const { recorder, transport } = await createRecorderSession();
+      try {
+        const started = await recorder.start({
+          format: parsed.format,
+          outputPath: parsed.outputPath,
+          fps: resolvedQuality.fps,
+          quality: resolvedQuality.quality,
+          maxWidth: resolvedQuality.maxWidth,
+          maxHeight: resolvedQuality.maxHeight,
+          maxDurationSec: parsed.maxDurationSec,
+          cursor: parsed.cursor,
+          ripple: parsed.ripple,
+          gif: parsed.gif,
+          gifPath: parsed.gifPath,
+          crisp: resolvedQuality.crisp
+        });
+        let clickFeedbackInstalled = false;
+        if (parsed.clickFeedback === true) {
+          this.clickFeedback = new ClickFeedbackController(transport);
+          clickFeedbackInstalled = await this.clickFeedback.install();
+        }
+        return {
+          ...started,
+          qualityPreset: resolvedQuality.qualityPreset,
+          ...(parsed.clickFeedback !== undefined ? { clickFeedback: clickFeedbackInstalled } : {})
+        };
       } catch (error) {
         await this.detachRecorder();
         throw error;
@@ -1515,18 +1513,11 @@ export class BrowserEngine {
     }
     try {
       return await recorder.stop({
-        outputPath,
-        format,
-        gif,
-        gifPath,
-        fallbackFrame: async () => {
-          try {
-            const buf = await page.screenshot({ type: "jpeg", quality: 90 });
-            return buf.toString("base64");
-          } catch {
-            return undefined;
-          }
-        }
+        outputPath: parsed.outputPath,
+        format: parsed.format,
+        gif: parsed.gif,
+        gifPath: parsed.gifPath,
+        fallbackFrame
       });
     } finally {
       await this.detachRecorder();

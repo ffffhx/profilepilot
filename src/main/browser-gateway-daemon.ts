@@ -15,8 +15,11 @@ import {
   browserGatewayControlTokenPath,
   browserGatewayRoot,
   BROWSER_GATEWAY_PROTOCOL_VERSION,
+  BROWSER_GATEWAY_START_GENERATION_ENV,
   browserGatewaySecretPath,
+  browserGatewayShutdownGenerationPath,
   browserGatewaySocketPath,
+  readBrowserGatewayShutdownGeneration,
   type GatewayControlRequest,
   type GatewayControlResponse
 } from "./browser-gateway-client";
@@ -38,6 +41,7 @@ const DEFAULT_AGENT_COMMAND_QUIESCE_TIMEOUT_MS = 5_000;
 // 往返中会把正在恢复的 Session 误判为失联；无 waiter 的 UI 交还已由 ProfileManager
 // 拒绝，因此这里可以给有效接收方完整的恢复窗口。
 export const DEFAULT_DRIVER_RECONNECT_GRACE_MS = 30_000;
+export const GATEWAY_START_SUPERSEDED = "GATEWAY_START_SUPERSEDED";
 
 export interface BrowserGatewayDaemonOptions {
   focusProfileWindow?: (pids: number[], signal?: AbortSignal) => Promise<boolean>;
@@ -47,6 +51,12 @@ export interface BrowserGatewayDaemonOptions {
   driverReconnectGraceMs?: number;
   driverLifecycle?: BrowserGatewayDriverLifecycle;
   allowTestBrowserExecutable?: boolean;
+  /**
+   * Shutdown generation seen by whoever requested this start. When an orderly
+   * shutdown has happened since, the start is refused with
+   * GATEWAY_START_SUPERSEDED instead of reviving a Gateway the user closed.
+   */
+  expectedShutdownGeneration?: number;
 }
 
 interface ManagedGatewayProfile {
@@ -78,6 +88,7 @@ export class BrowserGatewayDaemon {
   private readonly gateway: BrowserGatewayServer;
   private readonly controlServer: net.Server;
   private ownership?: DatabaseSync;
+  private readonly expectedShutdownGeneration?: number;
   private readonly sockets = new Set<Socket>();
   private readonly subscribers = new Set<Socket>();
   private readonly sessionControlQueues = new Map<string, Promise<void>>();
@@ -106,6 +117,9 @@ export class BrowserGatewayDaemon {
     this.pidPath = path.join(this.root, "daemon.pid");
     this.lockPath = path.join(this.root, "daemon.lock");
     this.managedProfilesPath = path.join(this.root, "managed-profiles.json");
+    this.expectedShutdownGeneration = Number.isSafeInteger(options.expectedShutdownGeneration)
+      ? Number(options.expectedShutdownGeneration)
+      : undefined;
     this.focusProfileWindow = options.focusProfileWindow || focusProfileWindow;
     this.hasCustomFocusProfileWindow = Boolean(options.focusProfileWindow);
     this.platform = options.platform ?? process.platform;
@@ -193,6 +207,9 @@ export class BrowserGatewayDaemon {
 
   private async close(): Promise<void> {
     this.shutdownRequested = true;
+    // Still holding the owner lock: starters requested before this point see a
+    // newer generation once they can take the lock and stand down.
+    if (this.ownership) this.recordShutdownGeneration();
     for (const reconnect of this.driverReconnectTimers.values()) clearTimeout(reconnect.timer);
     this.driverReconnectTimers.clear();
     const controlClosed = new Promise<void>(resolve => this.controlServer.close(() => resolve()));
@@ -1086,13 +1103,37 @@ export class BrowserGatewayDaemon {
     }
   }
 
+  private recordShutdownGeneration(): void {
+    try {
+      writeFileSync(
+        browserGatewayShutdownGenerationPath(this.homeDir),
+        `${readBrowserGatewayShutdownGeneration(this.homeDir) + 1}\n`,
+        { mode: 0o600 }
+      );
+    } catch {
+      // Best effort: without the marker a late starter behaves as before.
+    }
+  }
+
+  private assertStartNotSuperseded(): void {
+    if (this.expectedShutdownGeneration === undefined) return;
+    if (readBrowserGatewayShutdownGeneration(this.homeDir) === this.expectedShutdownGeneration) return;
+    throw Object.assign(new Error("ProfilePilot Gateway 已在本次启动请求之后被关闭，不再接管"), {
+      code: GATEWAY_START_SUPERSEDED
+    });
+  }
+
   private acquireDaemonLock(): void {
+    // Usually decided here, so a superseded starter never touches the lock.
+    this.assertStartNotSuperseded();
     // Keep this inode stable. SQLite releases the OS writer lock even on a crash.
     // The directory/PID pair remains visible to pre-upgrade daemons and CLI readers.
     const ownership = new DatabaseSync(path.join(this.root, "ownership.sqlite"));
     const marker = path.join(this.lockPath, "sqlite-owner");
     try {
       ownership.exec("BEGIN IMMEDIATE");
+      // The previous owner records its shutdown before releasing this lock.
+      this.assertStartNotSuperseded();
       try {
         mkdirSync(this.lockPath);
       } catch (error) {
@@ -1447,13 +1488,20 @@ function isProcessAlive(pid: number): boolean {
 }
 
 if (require.main === module) {
-  const daemon = new BrowserGatewayDaemon();
+  const requestedGeneration = process.env[BROWSER_GATEWAY_START_GENERATION_ENV]?.trim();
+  // It describes this start only; browsers and drivers launched later must not inherit it.
+  delete process.env[BROWSER_GATEWAY_START_GENERATION_ENV];
+  const daemon = new BrowserGatewayDaemon(undefined, {
+    expectedShutdownGeneration: requestedGeneration && /^\d+$/.test(requestedGeneration) ? Number(requestedGeneration) : undefined
+  });
   const shutdown = (): void => {
     void daemon.stop().finally(() => process.exit(0));
   };
   process.once("SIGTERM", shutdown);
   process.once("SIGINT", shutdown);
   void daemon.start().catch((error) => {
+    // Not a failure: the Gateway this starter was meant for has since been closed.
+    if ((error as NodeJS.ErrnoException)?.code === GATEWAY_START_SUPERSEDED) process.exit(0);
     process.stderr.write(`[ProfilePilot Gateway] ${error instanceof Error ? error.stack || error.message : String(error)}\n`);
     process.exit(1);
   });

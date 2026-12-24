@@ -5,6 +5,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const { gatewayFixtureHome } = require("./gateway-fixture-home.cjs");
+const { removeFixtureDir } = require("./helpers/fixture-home.cjs");
 
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
@@ -13,10 +14,14 @@ const {
   runAgentBrowserWrapper
 } = require("../dist/main/agent-browser-wrapper.js");
 const { acquireAgentBrowserProfileLeaseSync, readAgentBrowserProfileLeaseSync } = require("../dist/main/agent-browser-lease.js");
-const { browserGatewaySocketPath, ensureBrowserGatewayDaemon, requestBrowserGateway, subscribeBrowserGatewayEvents } = require("../dist/main/browser-gateway-client.js");
+const {
+  BROWSER_GATEWAY_START_GENERATION_ENV, browserGatewaySocketPath, ensureBrowserGatewayDaemon, readBrowserGatewayShutdownGeneration,
+  requestBrowserGateway, subscribeBrowserGatewayEvents
+} = require("../dist/main/browser-gateway-client.js");
 const {
   BrowserGatewayDaemon,
-  DEFAULT_DRIVER_RECONNECT_GRACE_MS
+  DEFAULT_DRIVER_RECONNECT_GRACE_MS,
+  GATEWAY_START_SUPERSEDED
 } = require("../dist/main/browser-gateway-daemon.js");
 
 test("Gateway gives a waiting Agent enough time to reconnect after user return", () => {
@@ -1684,10 +1689,79 @@ test("cold starters recover a pidless stale lock and keep one subscribed daemon"
       finally { subscriptions.forEach(sub => sub.close()); }
       await requestBrowserGateway({ action: "shutdown" }, { homeDir: home });
       await waitFor(() => !isPidAlive(pids[0]), "fixture daemon shutdown", 5000);
+      // Five of the six starters lost. Any of them still booting now must stand
+      // down rather than take the freed lock, or the next round cannot start.
     }
   } finally {
     await requestBrowserGateway({ action: "shutdown" }, { homeDir: home }).catch(() => {});
-    rmSync(home, { recursive: true, force: true });
+    removeFixtureDir(home);
+  }
+});
+
+test("a start requested before a Gateway shutdown does not bring the Gateway back", async () => {
+  const home = gatewayFixtureHome("pp-late-");
+  const pidPath = path.join(home, ".profilepilot", "gateway", "daemon.pid");
+  const owner = testGatewayDaemon(home);
+  let late, fresh;
+  await owner.start();
+  try {
+    // What a starter spawned now would be told to expect.
+    const requested = readBrowserGatewayShutdownGeneration(home);
+    await owner.stop();
+    assert.equal(readBrowserGatewayShutdownGeneration(home), requested + 1);
+    assert.equal(existsSync(pidPath), false);
+
+    // That starter only reaches the lock after the shutdown: it must stand down.
+    late = testGatewayDaemon(home, { expectedShutdownGeneration: requested });
+    await assert.rejects(late.start(), { code: GATEWAY_START_SUPERSEDED });
+    await late.stop();
+    assert.equal(existsSync(pidPath), false);
+    await assert.rejects(requestBrowserGateway({ action: "ping" }, { homeDir: home, timeoutMs: 500 }), { code: "GATEWAY_UNAVAILABLE" });
+    // Standing down is not a shutdown and leaves the lock free.
+    assert.equal(readBrowserGatewayShutdownGeneration(home), requested + 1);
+
+    // A start requested after the shutdown is a new request and succeeds.
+    fresh = testGatewayDaemon(home, { expectedShutdownGeneration: requested + 1 });
+    await fresh.start();
+    assert.equal((await requestBrowserGateway({ action: "ping" }, { homeDir: home })).pid, process.pid);
+  } finally {
+    await fresh?.stop();
+    await late?.stop();
+    await owner.stop();
+    removeFixtureDir(home);
+  }
+});
+
+test("a daemon process spawned before a shutdown exits instead of reviving the Gateway", async () => {
+  const home = gatewayFixtureHome("pp-late-cli-");
+  const exec = require("node:util").promisify(require("node:child_process").execFile);
+  const daemonPath = require.resolve("../dist/main/browser-gateway-daemon.js");
+  let restarted;
+  try {
+    const started = await ensureBrowserGatewayDaemon({ homeDir: home });
+    const requested = readBrowserGatewayShutdownGeneration(home);
+    await requestBrowserGateway({ action: "shutdown" }, { homeDir: home });
+    await waitFor(() => !isPidAlive(started.pid), "fixture daemon shutdown", 5000);
+
+    // The environment of a starter that was spawned while the old daemon still ran.
+    // It exits by itself. A daemon that stayed up is killed at the timeout, which
+    // rejects; SIGKILL because the daemon turns SIGTERM into a clean exit.
+    await exec(process.execPath, [daemonPath], {
+      timeout: 10000,
+      killSignal: "SIGKILL",
+      env: { ...process.env, HOME: home, PROFILEPILOT_GATEWAY_HOME: home, [BROWSER_GATEWAY_START_GENERATION_ENV]: String(requested) }
+    });
+    await assert.rejects(requestBrowserGateway({ action: "ping" }, { homeDir: home, timeoutMs: 500 }), { code: "GATEWAY_UNAVAILABLE" });
+
+    // Asking again after the shutdown starts a new daemon as before.
+    restarted = await ensureBrowserGatewayDaemon({ homeDir: home });
+    assert.notEqual(restarted.pid, started.pid);
+    assert.equal(isPidAlive(restarted.pid), true);
+  } finally {
+    await requestBrowserGateway({ action: "shutdown" }, { homeDir: home }).catch(() => {});
+    // Windows cannot remove the home while the daemon still has its lock open.
+    if (restarted) await waitFor(() => !isPidAlive(restarted.pid), "fixture daemon shutdown", 5000).catch(() => {});
+    removeFixtureDir(home);
   }
 });
 

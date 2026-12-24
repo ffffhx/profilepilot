@@ -76,8 +76,13 @@ const HIDDEN_INPUT_PROBE_TIMEOUT_MS = 1000;
  * while the page saw nothing. Count trusted pointer events in the element's window around the
  * action and fail with BROWSER_PAGE_INPUT_UNAVAILABLE when the expected kind never arrived.
  *
- * - `expect: "press"` (click, dblclick, check, uncheck) needs a pointerdown or mousedown.
+ * - `expect: "press"` (click, dblclick, check, uncheck) needs a pointerdown or mousedown, and it
+ *   must not come after its release: a page that sees mouseup before mousedown gets no click on
+ *   the element (the Gateway once forwarded pipelined input in that order).
  * - `expect: "move"` (hover) needs any pointer event.
+ * - `judgeTarget` (click, dblclick): the press must land on the element or inside it. A forced
+ *   action skips Playwright's own hit-target check, so a click taken by an element lying on top
+ *   would otherwise be reported as done; it fails with BROWSER_CLICK_INTERCEPTED.
  * - `judgeSuccess: false` only explains a failed action. check/uncheck verify the resulting state
  *   themselves and send no input at all when the element is already in the requested state.
  * If the element or its document is gone afterwards the page reacted (navigation, re-render) and
@@ -86,7 +91,7 @@ const HIDDEN_INPUT_PROBE_TIMEOUT_MS = 1000;
 export async function verifyHiddenPageInput<T>(
   locator: Pick<Locator, "evaluate">,
   action: () => Promise<T>,
-  options: { expect?: "press" | "move"; judgeSuccess?: boolean } = {}
+  options: { expect?: "press" | "move"; judgeSuccess?: boolean; judgeTarget?: boolean } = {}
 ): Promise<T> {
   const expect = options.expect ?? "press";
   const armed = await locator.evaluate((element: Element) => {
@@ -94,11 +99,19 @@ export async function verifyHiddenPageInput<T>(
     if (!view) return false;
     view.__ppilotInputProbe?.off();
     const press = ["pointerdown", "mousedown"];
-    const types = [...press, "pointermove", "mousemove", "mouseover"];
+    const release = ["pointerup", "mouseup"];
+    const types = [...press, ...release, "pointermove", "mousemove", "mouseover"];
     const probe = {
       press: 0,
       move: 0,
-      on(event: Event) { if (!event.isTrusted) return; if (press.includes(event.type)) probe.press += 1; else probe.move += 1; },
+      hit: 0,
+      releaseFirst: false,
+      on(event: Event) {
+        if (!event.isTrusted) return;
+        if (press.includes(event.type)) { probe.press += 1; if (event.composedPath().includes(element)) probe.hit += 1; }
+        else if (release.includes(event.type)) { if (!probe.press) probe.releaseFirst = true; }
+        else probe.move += 1;
+      },
       off() { for (const type of types) view.removeEventListener(type, probe.on, true); delete view.__ppilotInputProbe; }
     };
     for (const type of types) view.addEventListener(type, probe.on, true);
@@ -113,18 +126,51 @@ export async function verifyHiddenPageInput<T>(
       const probe = (element.ownerDocument.defaultView as any)?.__ppilotInputProbe;
       if (!probe) return null;
       probe.off();
-      return { press: probe.press as number, move: probe.move as number };
+      return { press: probe.press as number, move: probe.move as number, hit: probe.hit as number, releaseFirst: probe.releaseFirst as boolean };
     }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => null);
+    const judged = Boolean(failure) || options.judgeSuccess !== false;
     const received = !seen || (expect === "press" ? seen.press > 0 : seen.press + seen.move > 0);
-    if (!received && (failure || options.judgeSuccess !== false)) {
+    if (!received && judged) {
       throw new EngineError(
         "The page did not receive the pointer input: its browser window is hidden (application hidden or minimized), so the action had no effect. Show the browser window, or act through eval (element.click()) or focus plus press, then read the page to confirm.",
         "BROWSER_PAGE_INPUT_UNAVAILABLE"
       );
     }
+    if (seen && expect === "press" && seen.press > 0 && seen.releaseFirst && judged) {
+      throw new EngineError(
+        "The page received the button release before the press, so the element was not clicked and the action had no effect. Act through eval (element.click()) or focus plus press, then read the page to confirm.",
+        "BROWSER_PAGE_INPUT_UNAVAILABLE"
+      );
+    }
+    if (seen && !failure && options.judgeTarget && seen.press > 0 && seen.hit === 0) {
+      throw new EngineError(
+        "Another element received the click: something lies on top of the target at the point clicked. Read the page (snapshot) to see what covers it and what the click did before acting again.",
+        "BROWSER_CLICK_INTERCEPTED"
+      );
+    }
   }
   if (failure) throw failure.error;
   return result as T;
+}
+/**
+ * Playwright sends the events of a click (move, press, release) without waiting for their replies
+ * unless a delay is set. Input goes through the Gateway, and a daemon started by an earlier build
+ * keeps running across app updates and forwards such a burst out of order (release first). With a
+ * delay every event is acknowledged before the next one is sent, whatever daemon is in between.
+ */
+export const SEQUENTIAL_POINTER = { delay: 20 } as const;
+/**
+ * check / uncheck built on the sequential click: Playwright's own check() takes no delay. Like it,
+ * do nothing when the state is already right and fail when the click did not change it.
+ */
+export async function setCheckedSequentially(
+  locator: Pick<Locator, "isChecked" | "click">,
+  checked: boolean,
+  pointer: { force?: true } = {}
+): Promise<void> {
+  if ((await locator.isChecked()) === checked) return;
+  await locator.click({ ...pointer, ...SEQUENTIAL_POINTER });
+  if ((await locator.isChecked()) !== checked) throw new EngineError("Clicking the checkbox did not change its state");
 }
 /**
  * Add a saved storage state to a context without clearing what is already there: cookies are
@@ -811,12 +857,12 @@ export class BrowserEngine {
     switch (kind) {
       case "click":
         if (this.recorder?.hasPointerOverlay()) await this.recorder.animateClickAt(x!, y!);
-        await page.mouse.click(x!, y!, { button });
+        await page.mouse.click(x!, y!, { button, ...SEQUENTIAL_POINTER });
         if (this.recorder?.hasPointerOverlay()) await page.waitForTimeout(140);
         return { pointer: "click", x: x!, y: y!, button };
       case "dblclick":
         if (this.recorder?.hasPointerOverlay()) await this.recorder.animateClickAt(x!, y!);
-        await page.mouse.dblclick(x!, y!, { button });
+        await page.mouse.dblclick(x!, y!, { button, ...SEQUENTIAL_POINTER });
         if (this.recorder?.hasPointerOverlay()) await page.waitForTimeout(140);
         return { pointer: "dblclick", x: x!, y: y!, button };
       case "move":
@@ -900,21 +946,25 @@ export class BrowserEngine {
       : {};
     // On a hidden page the forced action is verified: no trusted pointer event means it never arrived.
     const act = <T>(run: () => Promise<T>): Promise<T> => pointer.force
-      ? verifyHiddenPageInput(locator, run, { expect: verb === "hover" ? "move" : "press", judgeSuccess: verb !== "check" && verb !== "uncheck" })
+      ? verifyHiddenPageInput(locator, run, {
+        expect: verb === "hover" ? "move" : "press",
+        judgeSuccess: verb !== "check" && verb !== "uncheck",
+        judgeTarget: verb === "click" || verb === "dblclick"
+      })
       : run();
     switch (verb) {
       case "click":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
-          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
+          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
           await this.select(popup); return { url: popup.url() };
         }
-        await act(() => locator.click(pointer));
+        await act(() => locator.click({ ...pointer, ...SEQUENTIAL_POINTER }));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "dblclick":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await act(() => locator.dblclick(pointer));
+        await act(() => locator.dblclick({ ...pointer, ...SEQUENTIAL_POINTER }));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "hover":
@@ -935,12 +985,12 @@ export class BrowserEngine {
         break;
       case "check":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await act(() => locator.check(pointer));
+        await act(() => setCheckedSequentially(locator, true, pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "uncheck":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await act(() => locator.uncheck(pointer));
+        await act(() => setCheckedSequentially(locator, false, pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "select": {
@@ -974,7 +1024,7 @@ export class BrowserEngine {
             expanded: el.getAttribute("aria-expanded") === "true"
           }));
           if (stateNow.role !== "listbox" && !stateNow.expanded) {
-            await locator.click();
+            await locator.click(SEQUENTIAL_POINTER);
           }
           const optionSelector = controlMeta.popupIds.length > 0
             ? controlMeta.popupIds
@@ -1015,7 +1065,7 @@ export class BrowserEngine {
           if (matchedIndex < 0) {
             throw new EngineError(`Option "${targetValue}" not found in custom combobox/listbox`, "BROWSER_ELEMENT_NOT_FOUND");
           }
-          await candidates.nth(matchedIndex).click();
+          await candidates.nth(matchedIndex).click(SEQUENTIAL_POINTER);
         }
         break;
       }
@@ -1528,7 +1578,7 @@ export class BrowserEngine {
     await mkdir(path.dirname(destination), { recursive: true });
     await this.transport!.request("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath: this.artifactsDir!, eventsEnabled: true });
     try {
-      const [download] = await Promise.all([page.waitForEvent("download"), this.locator(selector).click()]);
+      const [download] = await Promise.all([page.waitForEvent("download"), this.locator(selector).click(SEQUENTIAL_POINTER)]);
       await download.saveAs(destination);
       const error = await download.failure();
       if (error) throw new EngineError(`Download failed: ${error}`);

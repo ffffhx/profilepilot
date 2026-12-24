@@ -101,6 +101,42 @@ test("background input requests a frame on driver and guarded CDP routes without
   }
 });
 
+test("mouse input sent back to back reaches Chromium in the order the driver sent it", async () => {
+  // Playwright's click sends move, press and release without waiting for replies. Press and move
+  // wait for the overlay avoidance round trip; release must not overtake them.
+  const h = await makeHarness();
+  try {
+    const reply = (m, result = {}) => setTimeout(() => h.backend.emit(JSON.stringify({ id: m.id, sessionId: m.sessionId, result })), 5);
+    h.backend.onSend = (text) => {
+      const m = JSON.parse(text);
+      reply(m, m.method === "Target.getTargets" ? { targetInfos: [{ targetId: "page", type: "page", title: "Fixture", url: "https://example.test" }] } : m.method === "Target.attachToTarget" ? { sessionId: "flat" } : {});
+    };
+    const acquired = h.control.acquire({ publicPort: h.port, sessionId: "order", daemonInstanceId: "driver" });
+    const ws = await openWebSocket(`ws://127.0.0.1:${h.port}/devtools/browser/gateway?ticket=${encodeURIComponent(acquired.ticket)}`);
+    const attached = nextMessage(ws);
+    ws.send(JSON.stringify({ id: 1, method: "Target.attachToTarget", params: { targetId: "page", flatten: true } }));
+    await attached;
+    const burst = [
+      { type: "mouseMoved", x: 10, y: 20 },
+      { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 1 },
+      { type: "mouseReleased", x: 10, y: 20, button: "left", clickCount: 1 },
+      { type: "mousePressed", x: 10, y: 20, button: "left", clickCount: 2 },
+      { type: "mouseReleased", x: 10, y: 20, button: "left", clickCount: 2 }
+    ];
+    const replies = new Set();
+    const done = new Promise((resolve) => ws.addEventListener("message", (event) => {
+      const message = JSON.parse(String(event.data));
+      if (message.id >= 10) replies.add(message.id);
+      if (replies.size === burst.length) resolve();
+    }));
+    burst.forEach((params, index) => ws.send(JSON.stringify({ id: 10 + index, method: "Input.dispatchMouseEvent", params, sessionId: "flat" })));
+    await done;
+    ws.close();
+    const forwarded = h.backend.sent.map(JSON.parse).filter((m) => m.method === "Input.dispatchMouseEvent").map((m) => `${m.params.type}:${m.params.clickCount ?? 0}`);
+    assert.deepEqual(forwarded, burst.map((params) => `${params.type}:${params.clickCount ?? 0}`));
+  } finally { await h.cleanup(); }
+});
+
 test("input frames coalesce during a burst and stop after takeover without masking input errors", async () => {
   const h=await makeHarness();let capture, captureCount=0;
   const reply=(m,payload={result:{}})=>queueMicrotask(()=>h.backend.emit(JSON.stringify({id:m.id,sessionId:m.sessionId,...payload})));

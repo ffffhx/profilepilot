@@ -6,14 +6,22 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const { VaultStore } = require("../dist/main/vault/store.js");
-const { dispatchRealKeystrokes, focusEditableElementInPage } = require("../dist/main/vault/keystroke.js");
+const {
+  dispatchRealKeystrokes,
+  focusEditableElementInPage,
+  validateSecretTextForTarget,
+  verifyBoundTargetInPage,
+  collectSensitiveFieldValuesInPage,
+  isSensitiveElementInPage
+} = require("../dist/main/vault/keystroke.js");
 const { generateTotp } = require("../dist/main/vault/totp.js");
 const { NativeControlService, publicNativeObservation } = require("../dist/main/native-control/service.js");
 const { BrowserEngine } = require("../dist/main/browser-engine/engine.js");
+const { EngineReferences } = require("../dist/main/browser-engine/snapshot.js");
 const { runBrowserCli } = require("../dist/main/browser-cli.js");
 const { validateFlow, renderFlowTemplate } = require("../dist/main/flow/schema.js");
 const { FlowStore } = require("../dist/main/flow/store.js");
-const { runFlow } = require("../dist/main/flow/runner.js");
+const { runFlow, createProfilePilotFlowAdapter } = require("../dist/main/flow/runner.js");
 const { createProfilePilotBrowserExecutor } = require("../dist/main/flow/browser-adapter.js");
 
 function makeTempDir(t, prefix = "ppilot-vault-int-") {
@@ -659,4 +667,282 @@ test("Flow runner dry-run never touches vault; live run resolves vault/totp/lega
   });
   assert.equal(gwRes.ok, true);
   assert.deepEqual(gwCalls[0], ["--session", "flow-gw", "--cdp", "9223", "fill-secret", "@e2", "--secret", "github-2fa", "--totp"]);
+});
+
+// ============================================================================
+// 5. P1-1 through P1-5 Security Regression Tests (Codex Blind Review Fixes)
+// ============================================================================
+test("P1-1: Gateway snapshot/observe and get-value continuously redact password and fill-secret marked fields", async () => {
+  const secretVal = "TestOnly47!";
+  const otpVal = "287082";
+  const refs = new EngineReferences();
+  const fakePage = {
+    getByRef: () => ({}),
+    url: () => "https://login.example.test/"
+  };
+  const fakeFrame = {
+    url: () => "https://login.example.test/",
+    locator: () => ({
+      ariaSnapshot: async () =>
+        `- form:\n  - textbox "Password" [ref=s1]: ${secretVal}\n  - textbox "OTP" [ref=s2]: ${otpVal}\n  - textbox "Username" [ref=s3]: alice`
+    }),
+    evaluate: async (fn) => {
+      if (fn === collectSensitiveFieldValuesInPage) return [secretVal, otpVal];
+      return undefined;
+    }
+  };
+  // Use mainFrame !== frame path so frame.locator('body').ariaSnapshot is invoked
+  fakePage.mainFrame = () => ({});
+  const snap = await refs.snapshot(fakePage, fakeFrame, []);
+  assert.equal(snap.snapshot.includes(secretVal), false, "snapshot must never echo password value");
+  assert.equal(snap.snapshot.includes(otpVal), false, "snapshot must never echo fill-secret OTP value");
+  assert.equal(snap.snapshot.includes("alice"), true, "non-sensitive textbox values stay intact");
+  assert.match(snap.snapshot, /textbox "Password" \[ref=e\d+\]: \[REDACTED\]/);
+  assert.match(snap.snapshot, /textbox "OTP" \[ref=e\d+\]: \[REDACTED\]/);
+});
+
+test("P1-2: Flow vault fill step with same-step extract never leaks secret to result, events, or disk receipt", async (t) => {
+  const tmp = makeTempDir(t, "ppilot-p1-2-");
+  const secretVal = "VaultExtractSecret!99";
+  const flowStore = new FlowStore(path.join(tmp, "flows"));
+  const flowDef = {
+    version: 1,
+    flowVersion: 1,
+    name: "vault-extract-guard",
+    revision: "rev-1",
+    allowedOrigins: ["https://auth.example.test"],
+    steps: [
+      {
+        id: "fill-and-extract",
+        route: "browser",
+        effect: "idempotent_write",
+        healPolicy: "never",
+        intent: "Fill vault secret on textbox with explicit extract",
+        locator: { browser: { role: "textbox", name: "Example" } },
+        op: { kind: "fill", value: "{{secret:vault/sample}}", clearFirst: true },
+        extract: { as: "result", mode: "value" }
+      }
+    ]
+  };
+  // Even if a buggy or custom adapter still returns the secret value in post-observation,
+  // runner MUST force secret extraction so it never enters public extracted/events/disk receipt.
+  const obsWithEcho = {
+    route: "browser",
+    version: "v1",
+    at: new Date().toISOString(),
+    url: "https://auth.example.test/",
+    elements: [{ ref: "e1", role: "textbox", name: "Example", value: secretVal, visible: true }]
+  };
+  const events = [];
+  const res = await runFlow(flowDef, {
+    store: flowStore,
+    saveReceipt: true,
+    onEvent: (e) => events.push(e),
+    adapter: {
+      supportsVaultFillSecret: true,
+      async observe() { return obsWithEcho; },
+      async execute(req) {
+        assert.deepEqual(req.vaultSecret, { alias: "sample", totp: false });
+        return { ok: true, actionOutcome: "completed", observation: obsWithEcho };
+      },
+      async waitSmsCode() { return { ok: false }; }
+    }
+  });
+  assert.equal(res.ok, true, res.message);
+  assert.equal(res.extracted?.result, undefined);
+  assert.equal(res.receipt.extracted?.result, undefined);
+  assert.equal(JSON.stringify(res).includes(secretVal), false);
+  assert.equal(JSON.stringify(events).includes(secretVal), false);
+  assert.equal(fs.readFileSync(res.receiptPath, "utf8").includes(secretVal), false);
+});
+
+test("P1-3: Gateway Flow mixed vault template never expands plaintext into child argv and resolves inside local service", async (t) => {
+  const tmp = makeTempDir(t, "ppilot-p1-3-");
+  const secretVal = "TestOnly47!";
+  const { store: vaultStore, seed } = createMockVaultStore(path.join(tmp, "vault"), {
+    sample: { value: secretVal, kind: "password" }
+  });
+  await seed();
+
+  const flowStore = new FlowStore(path.join(tmp, "flows"));
+  const flowDef = {
+    version: 1,
+    flowVersion: 1,
+    name: "mixed-vault-flow",
+    revision: "rev-1",
+    allowedOrigins: ["https://fixture.invalid"],
+    parameters: { prefix: { type: "string", required: true } },
+    steps: [
+      {
+        id: "fill-mixed",
+        route: "browser",
+        effect: "idempotent_write",
+        healPolicy: "never",
+        intent: "Fill mixed prefix header",
+        locator: { browser: { role: "textbox", name: "Example" } },
+        op: { kind: "fill", value: "{{inputs.prefix}}-{{secret:vault/sample}}", clearFirst: true }
+      }
+    ]
+  };
+
+  const spawnedArgvs = [];
+  const gwExec = createProfilePilotBrowserExecutor({
+    cdpPort: 9223,
+    session: "p1-3-gw",
+    runBrowserCliFn: async (args, io) => {
+      spawnedArgvs.push(args);
+      if (args.includes("observe")) {
+        io.stdout.write(JSON.stringify({
+          ok: true,
+          result: { version: "v1", url: "https://fixture.invalid/", elements: [{ ref: "e1", role: "textbox", name: "Example", visible: true }] }
+        }) + "\n");
+        return 0;
+      }
+      io.stdout.write(JSON.stringify({ ok: true, ref: "e1", secretAlias: "sample", redacted: true, lengthClass: "long", mode: "template" }) + "\n");
+      return 0;
+    }
+  });
+
+  const runRes = await runFlow(flowDef, {
+    params: { prefix: "Bearer" },
+    store: flowStore,
+    adapter: createProfilePilotFlowAdapter({ browserExecutor: gwExec })
+  });
+  assert.equal(runRes.ok, true, runRes.message);
+  const fillCall = spawnedArgvs.find((a) => a.includes("fill-secret"));
+  assert.ok(fillCall, "mixed vault template must route to fill-secret --template");
+  assert.equal(fillCall.join(" ").includes(secretVal), false, "child argv must NEVER contain plaintext secret");
+  assert.ok(fillCall.includes("--template"));
+  assert.ok(fillCall.includes("Bearer-{{secret:vault/sample}}"));
+
+  // Fail-closed: Gateway browser-adapter MUST refuse plaintext containsSecret via action --params
+  const refused = await gwExec.execute({
+    stepId: "s-plain",
+    route: "browser",
+    opKind: "fill",
+    ref: "e1",
+    version: "v1",
+    value: secretVal,
+    containsSecret: true
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.code, "FLOW_SECRET_ARGV_FORBIDDEN");
+
+  // Local BrowserEngine resolves --template strictly in-service and types full expanded value via real keystrokes
+  const cdpKeys = [];
+  const engine = new BrowserEngine({
+    vaultStore,
+    cdpKeyDispatcher: async (_m, p) => { cdpKeys.push(p); }
+  });
+  const fakeLocator = {
+    waitFor: async () => {},
+    evaluate: async () => ({ ok: true, tag: "INPUT", inputType: "password", multiline: false })
+  };
+  engine.browser = { isConnected: () => true };
+  engine.context = { setDefaultTimeout: () => {} };
+  engine.page = { isClosed: () => false, url: () => "https://fixture.invalid/", title: async () => "T" };
+  engine.frame = {
+    isDetached: () => false,
+    locator: () => fakeLocator,
+    evaluate: async () => ({ ok: true })
+  };
+  engine.transport = { request: async () => ({}), isOpen: () => true };
+  engine.selectedTargetId = "t1";
+  engine.connectionStage = "connected";
+  const tmplReceipt = await engine.execute({
+    session: "s",
+    args: ["fill-secret", "#field", "--template", "Bearer-{{secret:vault/sample}}"],
+    json: true,
+    timeout: 15000
+  });
+  assert.equal(tmplReceipt.ok, true);
+  assert.equal(tmplReceipt.mode, "template");
+  assert.equal(JSON.stringify(tmplReceipt).includes(secretVal), false);
+  assert.equal(cdpKeys.filter((e) => e.type === "char").map((e) => e.text).join(""), `Bearer-${secretVal}`);
+});
+
+test("P1-4: TOCTOU target removal or focus drift during async secret resolution aborts with zero keystrokes typed", async (t) => {
+  const tmp = makeTempDir(t, "ppilot-p1-4-");
+  const secretVal = "ToctouSecret!42";
+  const { store: vaultStore, seed } = createMockVaultStore(path.join(tmp, "vault"), {
+    sample: { value: secretVal, kind: "password" }
+  });
+  await seed();
+
+  // Simulate DOM removal + focus shift to #other during async secret resolution
+  let targetStillFocused = true;
+  const origResolve = vaultStore.resolveSecretForExecution.bind(vaultStore);
+  vaultStore.resolveSecretForExecution = async (...args) => {
+    const res = await origResolve(...args);
+    targetStillFocused = false; // target detached / focus moved to #other while awaiting vault!
+    return res;
+  };
+
+  const cdpKeys = [];
+  const engine = new BrowserEngine({
+    vaultStore,
+    cdpKeyDispatcher: async (_m, p) => { cdpKeys.push(p); }
+  });
+  const fakeLocator = {
+    waitFor: async () => {},
+    evaluate: async () => ({ ok: true, tag: "INPUT", inputType: "password", multiline: false })
+  };
+  engine.browser = { isConnected: () => true };
+  engine.context = { setDefaultTimeout: () => {} };
+  engine.page = { isClosed: () => false, url: () => "https://fixture.invalid/", title: async () => "T" };
+  engine.frame = {
+    isDetached: () => false,
+    locator: () => fakeLocator,
+    evaluate: async (_fn, opts) => {
+      if (opts?.release) return { ok: true };
+      return targetStillFocused ? { ok: true } : { ok: false, reason: "detached" };
+    }
+  };
+  engine.transport = { request: async () => ({}), isOpen: () => true };
+  engine.selectedTargetId = "t1";
+  engine.connectionStage = "connected";
+
+  await assert.rejects(
+    () => engine.execute({
+      session: "s",
+      args: ["fill-secret", "#field", "--secret", "sample", "--clear"],
+      json: true,
+      timeout: 15000
+    }),
+    (err) => {
+      assert.equal(err.code, "BROWSER_TARGET_DRIFT");
+      assert.equal(err.message.includes(secretVal), false);
+      return true;
+    }
+  );
+  assert.equal(cdpKeys.length, 0, "ZERO keystrokes may be dispatched after target drift");
+});
+
+test("P1-5: Single-line inputs reject embedded LF/CR and all inputs reject Tab/control chars before typing", async () => {
+  const dispatched = [];
+  const dispatch = async (_m, p) => { dispatched.push(p); };
+
+  // Embedded LF in single-line input must be rejected (prevents implicit form submission when --submit is false)
+  await assert.rejects(
+    () => dispatchRealKeystrokes(dispatch, "first\nsecond", { multiline: false, submit: false }),
+    (err) => err.code === "VAULT_UNSAFE_CONTROL_CHARACTER" && !err.message.includes("first")
+  );
+  await assert.rejects(
+    () => dispatchRealKeystrokes(dispatch, "first\rsecond", { multiline: false, submit: false }),
+    (err) => err.code === "VAULT_UNSAFE_CONTROL_CHARACTER"
+  );
+  // Embedded Tab must be rejected on both single-line and multiline (prevents focus shift to another field)
+  await assert.rejects(
+    () => dispatchRealKeystrokes(dispatch, "first\tsecond", { multiline: false, submit: false }),
+    (err) => err.code === "VAULT_UNSAFE_CONTROL_CHARACTER"
+  );
+  await assert.rejects(
+    () => dispatchRealKeystrokes(dispatch, "first\tsecond", { multiline: true, submit: false }),
+    (err) => err.code === "VAULT_UNSAFE_CONTROL_CHARACTER"
+  );
+  assert.equal(dispatched.length, 0, "no keystrokes should be sent for rejected secrets");
+
+  // Multiline textarea still permits legitimate newline characters
+  await dispatchRealKeystrokes(dispatch, "line1\nline2", { multiline: true, submit: false });
+  assert.ok(dispatched.some((e) => e.type === "char" && e.text === "\r"));
 });

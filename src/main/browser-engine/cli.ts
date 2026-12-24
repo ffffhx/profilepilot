@@ -64,7 +64,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   if (command.args[0] === "record" && command.args[1] === "run" && data && data.ok === false) {
     return data.status === "cancelled" ? 130 : 1;
   }
-  return response.success ? data?.failed ? 1 : 0 : ["BROWSER_INVALID_ARGUMENTS", "VAULT_INVALID_ALIAS", "VAULT_INVALID_ARGUMENT", "VAULT_PLAINTEXT_ARGV_FORBIDDEN"].includes(response.code || "") ? 64 : 1;
+  return response.success ? data?.failed ? 1 : 0 : ["BROWSER_INVALID_ARGUMENTS", "VAULT_INVALID_ALIAS", "VAULT_INVALID_ARGUMENT", "VAULT_PLAINTEXT_ARGV_FORBIDDEN", "VAULT_UNSAFE_CONTROL_CHARACTER"].includes(response.code || "") ? 64 : 1;
 }
 if (require.main === module) {
   void main().then(code => { process.exitCode = code; }).catch(error => {

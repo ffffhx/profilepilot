@@ -29,7 +29,10 @@ import {
 } from '../browser-media/redline';
 import { VaultStore } from '../vault/store';
 import {
+  collectSensitiveFieldValuesInPage,
   focusEditableElementInPage,
+  isSensitiveElementInPage,
+  verifyBoundTargetInPage,
   type CdpKeyEventDispatcher,
   type FillSecretReceipt
 } from '../vault/keystroke';
@@ -711,11 +714,18 @@ export class BrowserEngine {
       if (error instanceof VaultError) throw new EngineError(error.message, error.code);
       throw error;
     }
+    const { page, frame } = this.current();
+    this.references.markSensitivePage(page);
     const locator = this.locator(parsed.ref);
     await locator.waitFor({ state: "attached", timeout: Math.min(this.timeout, 5000) }).catch(() => {
       throw new EngineError("Target element for fill-secret was not found.", "BROWSER_ELEMENT_NOT_FOUND");
     });
-    const focusStatus = await locator.evaluate(focusEditableElementInPage, { selectAll: parsed.clear });
+    const bindToken = randomUUID();
+    const focusStatus = await locator.evaluate(focusEditableElementInPage, {
+      selectAll: false,
+      bindToken,
+      markSecret: true
+    });
     if (!focusStatus?.ok) {
       throw new EngineError(
         `Target element is not editable or focusable (${focusStatus?.reason || "not-editable"}); secret was not typed.`,
@@ -724,6 +734,8 @@ export class BrowserEngine {
     }
 
     let cdpSessionId: string | undefined;
+    let firstClearSelectDone = !parsed.clear;
+    const canVerifyInFrame = typeof (frame as { evaluate?: unknown })?.evaluate === "function";
     try {
       let dispatch: CdpKeyEventDispatcher;
       if (this.cdpKeyDispatcherOverride) {
@@ -739,18 +751,32 @@ export class BrowserEngine {
         vaultStore: this.vaultStore,
         ref: parsed.ref,
         secretAlias: parsed.secretAlias,
+        template: parsed.template,
         totp: parsed.totp,
         clear: parsed.clear,
         submit: parsed.submit,
-        dispatch
+        multiline: Boolean(focusStatus.multiline),
+        dispatch,
+        verifyTarget: canVerifyInFrame
+          ? async () => {
+              const selectAll = !firstClearSelectDone;
+              firstClearSelectDone = true;
+              const status = await frame.evaluate(verifyBoundTargetInPage, { bindToken, selectAll });
+              return status || { ok: false, reason: "verify-failed" };
+            }
+          : undefined
       });
       this.references.clear();
       return receipt;
     } catch (error) {
       const msg = redactSecretText(error instanceof Error ? error.message : String(error));
-      const code = error instanceof VaultError ? error.code : (error as { code?: string })?.code || "BROWSER_ENGINE_ERROR";
+      const rawCode = error instanceof VaultError ? error.code : (error as { code?: string })?.code || "BROWSER_ENGINE_ERROR";
+      const code = rawCode === "VAULT_TARGET_DRIFT" ? "BROWSER_TARGET_DRIFT" : rawCode;
       throw new EngineError(msg, code);
     } finally {
+      if (canVerifyInFrame) {
+        await frame.evaluate(verifyBoundTargetInPage, { bindToken, release: true }).catch(() => {});
+      }
       if (cdpSessionId && this.transport) {
         await this.transport.request("Target.detachFromTarget", { sessionId: cdpSessionId }).catch(() => {});
       }
@@ -808,7 +834,15 @@ export class BrowserEngine {
       throw new EngineError("read textLimit must be an integer between 1 and 200000", "BROWSER_INVALID_ARGUMENTS");
     }
 
-    const fullText = await frame.locator("body").innerText().catch(() => "");
+    let fullText = await frame.locator("body").innerText().catch(() => "");
+    if (typeof (frame as { evaluate?: unknown })?.evaluate === "function") {
+      const sensitiveValues = await frame.evaluate(collectSensitiveFieldValuesInPage).catch(() => [] as string[]);
+      for (const secretVal of sensitiveValues) {
+        if (typeof secretVal === "string" && secretVal.length >= 3 && fullText.includes(secretVal)) {
+          fullText = fullText.split(secretVal).join("[REDACTED]");
+        }
+      }
+    }
     const observed = await this.references.snapshot(page, frame, ["-i"]);
     const needle = query.trim().toLowerCase();
     const allItems = Object.entries(observed.refs)
@@ -1153,7 +1187,11 @@ export class BrowserEngine {
     switch (args[0]) {
       case "text": return { text: await locator.innerText() };
       case "html": return { html: await locator.innerHTML() };
-      case "value": return { value: await locator.inputValue() };
+      case "value": {
+        const sensitive = await locator.evaluate(isSensitiveElementInPage).catch(() => false);
+        if (sensitive) return { value: "[REDACTED]", redacted: true };
+        return { value: await locator.inputValue() };
+      }
       case "attr": return { value: await locator.getAttribute(required(args[2], "attribute")) };
       case "count": return { count: await locator.count() };
       case "box": return { box: await locator.boundingBox() };

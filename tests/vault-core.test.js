@@ -180,6 +180,31 @@ test("TOTP Base32 decoding, 6-digit codes, otpauth:// URI parsing, and secret-fr
       return true;
     }
   );
+
+  // RFC 4648 §6 rejects invalid 5-pad length ("MZX=====")
+  assert.throws(
+    () => decodeBase32("MZX====="),
+    (err) => err instanceof VaultError && err.code === "VAULT_INVALID_TOTP_SECRET"
+  );
+});
+
+test("ppilot vault set preserves 8-digit otpauth:// URI params when no CLI TOTP override flags are passed", async (t) => {
+  const tmp = makeTempDir(t, "ppilot-otpauth-test-");
+  const mockKeychain = createInMemoryBackend("keychain");
+  const store = new VaultStore({ vaultDir: tmp, platform: "darwin", backends: { keychain: mockKeychain } });
+  const uri = "otpauth://totp/Example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&algorithm=SHA1&period=30";
+  const cap = captureIo();
+  const code = await runVaultCli(["set", "otp8", "--kind", "totp", "--stdin", "--json"], cap.io, {
+    store,
+    platform: "darwin",
+    stdin: Readable.from([`${uri}\n`])
+  });
+  assert.equal(code, 0, cap.err());
+  const out = JSON.parse(cap.out());
+  assert.deepEqual(out.entry.totp, { algorithm: "sha1", digits: 8, period: 30 });
+  const resolved = await store.resolveSecretForExecution("otp8", { nowMs: 59_000 });
+  assert.equal(resolved.valueBuffer.toString("utf8"), "94287082");
+  resolved.valueBuffer.fill(0);
 });
 
 // ============================================================================
@@ -391,13 +416,20 @@ test("ppilot vault CLI refuses raw --value/argv secrets and enforces 0600 on --v
     assert.equal(cap.err().includes(rawSecret), false);
   }
 
-  // 2. Refuse insecure permissions (0644) and symlinks on --value-file
+  // 2. Refuse insecure POSIX permissions (0644) and symlinks on --value-file
   const insecureFile = path.join(tmp, "insecure.secret");
   fs.writeFileSync(insecureFile, `${rawSecret}\n`, { mode: 0o644 });
-  fs.chmodSync(insecureFile, 0o644);
+  if (process.platform !== "win32") fs.chmodSync(insecureFile, 0o644);
   {
     const cap = captureIo();
-    const code = await runVaultCli(["set", "my-pass", "--value-file", insecureFile, "--json"], cap.io, { store, platform: "darwin" });
+    const code = await runVaultCli(["set", "my-pass", "--value-file", insecureFile, "--json"], cap.io, {
+      store,
+      platform: "darwin",
+      hostPlatform: "darwin",
+      ...(process.platform === "win32"
+        ? { lstatFn: async () => ({ isSymbolicLink: () => false, isFile: () => true, mode: 0o100644, size: rawSecret.length + 1 }) }
+        : {})
+    });
     assert.equal(code, 64);
     assert.equal(JSON.parse(cap.err()).code, "VAULT_INSECURE_FILE_PERMISSIONS");
     assert.equal(cap.err().includes(rawSecret), false);
@@ -405,7 +437,7 @@ test("ppilot vault CLI refuses raw --value/argv secrets and enforces 0600 on --v
 
   const secureFile = path.join(tmp, "secure.secret");
   fs.writeFileSync(secureFile, `${rawSecret}\n`, { mode: 0o600 });
-  fs.chmodSync(secureFile, 0o600);
+  if (process.platform !== "win32") fs.chmodSync(secureFile, 0o600);
   const symlinkFile = path.join(tmp, "link.secret");
   fs.symlinkSync(secureFile, symlinkFile);
   {
@@ -415,7 +447,7 @@ test("ppilot vault CLI refuses raw --value/argv secrets and enforces 0600 on --v
     assert.equal(JSON.parse(cap.err()).code, "VAULT_INSECURE_FILE_PERMISSIONS");
   }
 
-  // 3. Accept 0600 --value-file and NEVER emit secret anywhere in stdout/stderr/index.json
+  // 3. Accept valid --value-file (0600 on POSIX, regular non-symlink on Windows) and NEVER emit secret anywhere
   {
     const cap = captureIo();
     const code = await runVaultCli(["set", "my-pass", "--kind", "password", "--value-file", secureFile, "--json"], cap.io, { store, platform: "darwin" });
@@ -428,6 +460,19 @@ test("ppilot vault CLI refuses raw --value/argv secrets and enforces 0600 on --v
     assert.equal(cap.out().includes(rawSecret), false);
     assert.equal(cap.err().includes(rawSecret), false);
     assert.equal(fs.readFileSync(store.indexPath, "utf8").includes(rawSecret), false);
+  }
+
+  // 4. Protect sibling Windows NTFS path: hostPlatform="win32" accepts 0666 regular files while still refusing symlinks
+  {
+    const cap = captureIo();
+    const code = await runVaultCli(["set", "win-pass", "--kind", "password", "--value-file", insecureFile, "--json"], cap.io, {
+      store,
+      platform: "darwin",
+      hostPlatform: "win32",
+      lstatFn: async () => ({ isSymbolicLink: () => false, isFile: () => true, mode: 0o100666, size: rawSecret.length + 1 })
+    });
+    assert.equal(code, 0, cap.err());
+    assert.equal(cap.out().includes(rawSecret), false);
   }
 });
 

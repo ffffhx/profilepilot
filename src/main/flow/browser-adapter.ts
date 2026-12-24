@@ -327,16 +327,24 @@ export function createProfilePilotBrowserExecutor(
             };
           }
 
-          if (req.vaultSecret && (req.opKind === "fill" || req.opKind === "type")) {
+          if ((req.vaultSecret || req.vaultTemplate) && (req.opKind === "fill" || req.opKind === "type")) {
             const targetRef = req.ref ? (req.ref.startsWith("@") ? req.ref : `@${req.ref}`) : "";
-            const fillArgs = [
-              "fill-secret",
-              targetRef,
-              "--secret",
-              req.vaultSecret.alias,
-              ...(req.vaultSecret.totp ? ["--totp"] : []),
-              ...(req.clearFirst ? ["--clear"] : [])
-            ];
+            const fillArgs = req.vaultTemplate
+              ? [
+                  "fill-secret",
+                  targetRef,
+                  "--template",
+                  req.vaultTemplate,
+                  ...(req.clearFirst ? ["--clear"] : [])
+                ]
+              : [
+                  "fill-secret",
+                  targetRef,
+                  "--secret",
+                  req.vaultSecret!.alias,
+                  ...(req.vaultSecret!.totp ? ["--totp"] : []),
+                  ...(req.clearFirst ? ["--clear"] : [])
+                ];
             const res = await callGateway(fillArgs);
             const ok = res.exitCode === 0 && res.payload?.ok !== false && res.payload?.success !== false;
             if (!ok) {
@@ -347,6 +355,16 @@ export function createProfilePilotBrowserExecutor(
             return {
               ok: true,
               actionOutcome: "completed"
+            };
+          }
+
+          // P1-3 fail-closed guard: never serialize plaintext secrets into Gateway child process CLI argv!
+          if (req.containsSecret && req.value !== undefined) {
+            return {
+              ok: false,
+              actionOutcome: "not-executed",
+              code: "FLOW_SECRET_ARGV_FORBIDDEN",
+              message: "Gateway 浏览器路径禁止通过子进程命令行参数传递明文凭据；请改用 {{secret:vault/<alias>}} 或 {{totp:vault/<alias>}}。"
             };
           }
 
@@ -498,7 +516,7 @@ export function createProfilePilotBrowserExecutor(
           };
         }
 
-        if (req.vaultSecret && (req.opKind === "fill" || req.opKind === "type")) {
+        if ((req.vaultSecret || req.vaultTemplate) && (req.opKind === "fill" || req.opKind === "type")) {
           const result = await requestNative(
             {
               requestId: randomUUID(),
@@ -508,8 +526,9 @@ export function createProfilePilotBrowserExecutor(
               params: {
                 ref: req.ref ? req.ref.replace(/^@/, "") : "",
                 ...(req.version ? { version: req.version } : { useLatestVersion: true }),
-                secretAlias: req.vaultSecret.alias,
-                totp: req.vaultSecret.totp,
+                ...(req.vaultTemplate
+                  ? { template: req.vaultTemplate }
+                  : { secretAlias: req.vaultSecret!.alias, totp: req.vaultSecret!.totp }),
                 clear: Boolean(req.clearFirst),
                 submit: false
               }

@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from "node:crypto";
 import type { Page, Frame, Locator } from "playwright-core";
 import { EngineError, has, option } from "./arguments";
+import { collectSensitiveFieldValuesInPage } from "../vault/keystroke";
 
 const INTERACTIVE_ROLE_RE = /^\s*-\s+(?:button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|slider|spinbutton|tab|menuitem|menuitemcheckbox|menuitemradio|option|treeitem|gridcell|summary)\b/;
 const LANDMARK_ANCESTOR_ROLE_RE = /^\s*-\s+(?:dialog|alertdialog|navigation|main|form|table|row|listitem|region|heading)\b/;
@@ -221,10 +222,12 @@ export class EngineReferences {
   private next = randomInt(100000, 900000);
   private refs = new Map<string, { page: Page; locator: Locator }>();
   private refMeta = new Map<string, { role: string; name: string }>();
+  private sensitivePages = new WeakSet<object>();
   private previousSnapshots = new WeakMap<object, Map<string, { url: string; snapshot: string }>>();
   private generationSeq = 0;
   version?: string;
   activeGeneration?: number;
+  markSensitivePage(page: Page | undefined): void { if (page && typeof page === "object") this.sensitivePages.add(page); }
   clear(): void { this.refs.clear(); this.refMeta.clear(); this.version = undefined; this.activeGeneration = undefined; }
   clearHistory(): void { this.previousSnapshots = new WeakMap(); }
   candidates(): Array<{ ref: string; role: string; name: string; label: string }> {
@@ -287,6 +290,43 @@ export class EngineReferences {
     }
     if (compact) {
       snapshot = snapshot.split("\n").filter(line => !/^\s*-\s+(?:generic|group):?\s*$/.test(line)).join("\n");
+    }
+    // Redact live values of <input type="password"> and any element filled via `fill-secret`.
+    const mayContainSensitiveFieldValue =
+      (page && typeof page === "object" && this.sensitivePages.has(page)) ||
+      /(?:textbox|searchbox|spinbutton|combobox)\b[^\n]*\[ref=e\d+\]:/.test(snapshot);
+    if (mayContainSensitiveFieldValue && typeof (frame as { evaluate?: unknown })?.evaluate === "function") {
+      const sensitiveValues = await frame.evaluate(collectSensitiveFieldValuesInPage).catch(() => [] as string[]);
+      if (Array.isArray(sensitiveValues) && sensitiveValues.length > 0) {
+        const sorted = [...new Set(sensitiveValues.filter((v): v is string => typeof v === "string" && v.length > 0))]
+          .sort((a, b) => b.length - a.length);
+        const valueSet = new Set(sorted);
+        snapshot = snapshot
+          .split("\n")
+          .map((line) => {
+            const fieldMatch = /^(\s*-\s+(?:textbox|searchbox|spinbutton|combobox)\b[^\n]*\[ref=e\d+\]:\s*)(.+)$/.exec(line);
+            if (fieldMatch) {
+              const rawVal = fieldMatch[2].trim();
+              const unquoted = rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')
+                ? rawVal.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, "\\")
+                : rawVal;
+              if (valueSet.has(rawVal) || valueSet.has(unquoted)) {
+                return `${fieldMatch[1]}[REDACTED]`;
+              }
+            }
+            return line;
+          })
+          .join("\n");
+        for (const secretVal of sorted) {
+          if (secretVal.length >= 3 && snapshot.includes(secretVal)) {
+            snapshot = snapshot.split(secretVal).join("[REDACTED]");
+          }
+          const quoted = JSON.stringify(secretVal);
+          if (secretVal.length >= 3 && snapshot.includes(quoted)) {
+            snapshot = snapshot.split(quoted).join('"[REDACTED]"');
+          }
+        }
+      }
     }
     for (const line of snapshot.split("\n")) {
       const ref = line.match(/\[ref=(e\d+)\]/)?.[1];

@@ -24,6 +24,8 @@ export interface VaultCliRuntime {
   store?: VaultStore;
   storeOptions?: VaultStoreOptions;
   platform?: NodeJS.Platform;
+  hostPlatform?: NodeJS.Platform;
+  lstatFn?: typeof lstat;
 }
 
 const USAGE_EXIT_CODE = 64;
@@ -90,11 +92,15 @@ async function readSecretFromStdin(stdin: Readable): Promise<Buffer> {
   return trimmed;
 }
 
-async function readSecretFromValueFile(filePath: string, platform: NodeJS.Platform): Promise<Buffer> {
+async function readSecretFromValueFile(
+  filePath: string,
+  hostPlatform: NodeJS.Platform,
+  lstatImpl: typeof lstat = lstat
+): Promise<Buffer> {
   const resolved = path.resolve(filePath);
   let st;
   try {
-    st = await lstat(resolved);
+    st = await lstatImpl(resolved);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     throw new VaultError(
@@ -109,7 +115,7 @@ async function readSecretFromValueFile(filePath: string, platform: NodeJS.Platfo
   if (!st.isFile()) {
     throw new VaultError("VAULT_VALUE_FILE_UNREADABLE", "Refusing --value-file: target must be a regular file.", USAGE_EXIT_CODE);
   }
-  if (platform !== "win32" && (st.mode & 0o077) !== 0) {
+  if (hostPlatform !== "win32" && (st.mode & 0o077) !== 0) {
     const octal = (st.mode & 0o777).toString(8).padStart(4, "0");
     throw new VaultError(
       "VAULT_INSECURE_FILE_PERMISSIONS",
@@ -175,7 +181,8 @@ export async function runVaultCli(
     platform: runtime.platform,
     ...runtime.storeOptions
   });
-  const platform = runtime.platform ?? runtime.storeOptions?.platform ?? process.platform;
+  const hostPlatform = runtime.hostPlatform ?? process.platform;
+  const lstatImpl = runtime.lstatFn ?? lstat;
 
   const writeOk = (payload: Record<string, unknown>, text: string): number => {
     if (json) io.stdout.write(`${JSON.stringify({ ok: true, ...payload })}\n`);
@@ -383,13 +390,19 @@ export async function runVaultCli(
 
       const alias = assertValidVaultAlias(positionals[0]);
       const hasTotpOpts = totpAlgo !== undefined || totpDigits !== undefined || totpPeriod !== undefined;
-      const totp: Partial<TotpConfig> | undefined = kind === "totp" || hasTotpOpts
-        ? parseTotpConfig({ algorithm: totpAlgo, digits: totpDigits, period: totpPeriod })
-        : undefined;
+      let totp: Partial<TotpConfig> | undefined;
+      if (hasTotpOpts) {
+        const validated = parseTotpConfig({ algorithm: totpAlgo, digits: totpDigits, period: totpPeriod });
+        totp = {
+          ...(totpAlgo !== undefined ? { algorithm: validated.algorithm } : {}),
+          ...(totpDigits !== undefined ? { digits: validated.digits } : {}),
+          ...(totpPeriod !== undefined ? { period: validated.period } : {})
+        };
+      }
 
       const secretBuf = useStdin
         ? await readSecretFromStdin(runtime.stdin || process.stdin)
-        : await readSecretFromValueFile(valueFile!, platform);
+        : await readSecretFromValueFile(valueFile!, hostPlatform, lstatImpl);
       try {
         const entry = await store.set(alias, secretBuf, { kind, totp, description });
         return writeOk(

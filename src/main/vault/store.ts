@@ -182,8 +182,8 @@ export class VaultStore {
     const kind: VaultSecretKind = options.kind ?? "password";
     let totp: TotpConfig | undefined;
     if (kind === "totp") {
-      // Validate Base32 / otpauth:// format before persisting, wiping key immediately.
-      const parsed = parseTotpSecretInput(secretBuffer.toString("utf8"), options.totp ?? DEFAULT_TOTP_CONFIG);
+      // Validate Base32 / otpauth:// format before persisting, preserving URI params when CLI overrides were not passed.
+      const parsed = parseTotpSecretInput(secretBuffer.toString("utf8"), options.totp ?? {});
       wipeBuffer(parsed.key);
       totp = parsed.config;
     } else if (options.totp) {

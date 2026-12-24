@@ -33,7 +33,13 @@ export function decodeBase32(input: string): Buffer {
     throw new VaultError("VAULT_INVALID_TOTP_SECRET", "TOTP secret contains only padding characters.", 64);
   }
   const trailingPads = normalized.length - withoutPadding.length;
-  if (trailingPads > 6 || (trailingPads > 0 && normalized.length % 8 !== 0)) {
+  const validPadCounts = new Set([0, 1, 3, 4, 6]);
+  const invalidUnpaddedRemainders = new Set([1, 3, 6]);
+  if (
+    !validPadCounts.has(trailingPads) ||
+    (trailingPads > 0 && normalized.length % 8 !== 0) ||
+    invalidUnpaddedRemainders.has(withoutPadding.length % 8)
+  ) {
     throw new VaultError("VAULT_INVALID_TOTP_SECRET", "TOTP secret has invalid Base32 padding.", 64);
   }
 

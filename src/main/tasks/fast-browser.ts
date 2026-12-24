@@ -52,6 +52,8 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
   const key = "__profilepilot_jev_dom_v1";
   // Generate IDs in the app: fresh blank pages and HTTP origins may not expose crypto.randomUUID.
   const cache = w[key] ||= { document: documentId, ids: new WeakMap(), nodes: new Map(), next: 1 };
+  const secretElements = (globalThis as Record<PropertyKey, unknown>)[Symbol.for("profilepilot.secretElements")] as WeakSet<Element> | undefined;
+  const isSecretElement = (el: Element): boolean => (el as HTMLInputElement).type === "password" || Boolean(secretElements?.has(el));
   cache.contextIds ||= new WeakMap(); cache.nextContext ||= 1;
   const contextIdentity = (node: Element): string => {
     let id = cache.contextIds.get(node);
@@ -196,7 +198,7 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     candidate.offscreen = rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight;
     if (tag === "INPUT") candidate.inputType = String(type || "text");
     if (tag === "A") candidate.href = linkAddress((node as HTMLAnchorElement).href);
-    if (kind !== "click" && type !== "password") candidate.value = String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "").slice(0, 20000);
+    if (kind !== "click" && !isSecretElement(node)) candidate.value = String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "").slice(0, 20000);
     if (["checkbox", "radio"].includes(role)) candidate.checked = tag === "INPUT" ? (node as HTMLInputElement).checked : node.getAttribute("aria-checked") === "true";
     if (tag === "SELECT") {
       const select = node as HTMLSelectElement, options = Array.from(select.options);
@@ -215,10 +217,10 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     if (type === "file") candidate.multiple = (node as HTMLInputElement).multiple;
     const contextId = contextNode && contextIdentity(contextNode);
     const searchBinding = searchBindings.get(node);
-    values.push(JSON.stringify([kind !== "click" && type !== "password" ? String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "") : "", node.getAttribute("href"), node.getAttribute("type"), node.getAttribute("formaction"), node.getAttribute("target"), form?.action, form?.method, form?.target,
+    values.push(JSON.stringify([kind !== "click" && !isSecretElement(node) ? String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "") : "", node.getAttribute("href"), node.getAttribute("type"), node.getAttribute("formaction"), node.getAttribute("target"), form?.action, form?.method, form?.target,
       node.getAttribute("formmethod"), node.getAttribute("role"), node.getAttribute("aria-disabled"), node.getAttribute("aria-pressed"), node.getAttribute("aria-expanded"), node.getAttribute("onclick"), node.getAttribute("onkeydown"),
       tag === "SELECT" ? Array.from((node as HTMLSelectElement).options).map(o => [o.value, o.selected, disabled(o)]) : undefined,
-      form ? Array.from(form.elements || []).map(el => { const input = el as HTMLInputElement; return [input.tagName, input.type, input.name, disabled(input), input.readOnly, ["password", "hidden"].includes(input.type) ? undefined : input.value, input.getAttribute?.("formmethod"), input.getAttribute?.("formaction"), el.tagName === "SELECT" ? [(el as HTMLSelectElement).multiple, Array.from((el as HTMLSelectElement).options).map(o => [o.value, o.selected, disabled(o)])] : undefined]; }) : undefined,
+      form ? Array.from(form.elements || []).map(el => { const input = el as HTMLInputElement; return [input.tagName, input.type, input.name, disabled(input), input.readOnly, ["password", "hidden"].includes(input.type) || isSecretElement(input) ? undefined : input.value, input.getAttribute?.("formmethod"), input.getAttribute?.("formaction"), el.tagName === "SELECT" ? [(el as HTMLSelectElement).multiple, Array.from((el as HTMLSelectElement).options).map(o => [o.value, o.selected, disabled(o)])] : undefined]; }) : undefined,
       contextId, contextNode?.getAttribute?.("role"), contextNode?.getAttribute?.("aria-label"),
       searchBinding && [node.getAttribute("id"), node.getAttribute("name"), node.getAttribute("class"), node.getAttribute("aria-label"), node.getAttribute("aria-labelledby"), contextIdentity(searchBinding.root), contextIdentity(searchBinding.trigger),
         ...[searchBinding.root, searchBinding.trigger].map(el => [el.tagName, ...["id", "class", "role", "type", "aria-label", "aria-labelledby", "data-action", "data-method", "formaction", "formmethod", "onclick", "onkeydown"].map(name => el.getAttribute(name))]),
@@ -248,7 +250,7 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     const el = node.nodeType === 1 ? node as HTMLElement : undefined;
     let display = "", whiteSpace = preserve;
     if (el) {
-      if (/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|HEAD|META|LINK)$/.test(el.tagName) || el.hasAttribute("data-profilepilot-overlay") || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert")) return;
+      if (/^(SCRIPT|STYLE|TEMPLATE|NOSCRIPT|HEAD|META|LINK)$/.test(el.tagName) || el.hasAttribute("data-profilepilot-overlay") || el.getAttribute("aria-hidden") === "true" || el.hasAttribute("inert") || isSecretElement(el)) return;
       const style = getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") return;
       display = style.display;

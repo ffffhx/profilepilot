@@ -58,6 +58,7 @@ export interface FlowAdapterActionRequest {
   maskedValue?: string;
   containsSecret?: boolean;
   vaultSecret?: { alias: string; totp: boolean };
+  vaultTemplate?: string;
   key?: string;
   keys?: string[];
   direction?: string;
@@ -1520,22 +1521,79 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
           let maskedValue: string | undefined;
           let containsSecret = false;
           let vaultSecret: { alias: string; totp: boolean } | undefined;
+          let vaultTemplate: string | undefined;
           const ephemeralVaultKeys: string[] = [];
           if (step.op.kind === "fill" || step.op.kind === "type" || step.op.kind === "select") {
             const pureVault = (step.op.kind === "fill" || step.op.kind === "type")
               ? parsePureVaultTemplate(step.op.value)
               : null;
-            if (pureVault && step.route === "browser" && adapter.supportsVaultFillSecret && !options.vaultStore) {
+            const allRefs = extractTemplateReferences(step.op.value);
+            const vaultRefs = allRefs.filter(
+              r => (r.scope === "vault_secret" || r.scope === "vault_totp") && r.vaultAlias
+            );
+            const canDelegateToBrowserService =
+              (step.op.kind === "fill" || step.op.kind === "type") &&
+              step.route === "browser" &&
+              adapter.supportsVaultFillSecret &&
+              !options.vaultStore;
+            if (pureVault && canDelegateToBrowserService) {
               // Zero-plaintext fast path: let the local Browser Service resolve and type the secret directly.
               vaultSecret = pureVault;
               containsSecret = true;
               maskedValue = pureVault.totp
                 ? `<REDACTED_VAULT_TOTP:${pureVault.alias}>`
                 : `<REDACTED_VAULT_SECRET:${pureVault.alias}>`;
-            } else {
-              const vaultRefs = extractTemplateReferences(step.op.value).filter(
-                r => (r.scope === "vault_secret" || r.scope === "vault_totp") && r.vaultAlias
+            } else if (vaultRefs.length > 0 && canDelegateToBrowserService) {
+              // P1-3: Mixed vault templates (e.g. `prefix-{{secret:vault/sample}}`) MUST NEVER be expanded
+              // into plaintext in the runner and passed via subprocess argv; render only public params/vars
+              // and pass the unexpanded vault template to the local Browser Service for in-service resolution.
+              const hasNonVaultSecret = allRefs.some(
+                r =>
+                  r.scope === "secret" ||
+                  (r.scope === "inputs" && secretSlots.has(r.rootName)) ||
+                  (r.scope === "vars" && secretSlots.has(r.rootName)) ||
+                  (r.scope === "param" && secretSlots.has(r.rootName))
               );
+              if (hasNonVaultSecret) {
+                const durationMs = Math.max(0, nowFn() - stepStartMs);
+                const errMsg = `步骤 "${step.id}" 将本地保险箱引用与内存密钥槽混用，无法通过安全零明文通道注入，已拒绝执行。`;
+                stepReceipts.push({
+                  id: step.id,
+                  route: step.route,
+                  effect: step.effect,
+                  opKind: step.op.kind,
+                  status: "failed",
+                  errorCode: "FLOW_VAULT_UNSAFE_TRANSPORT",
+                  errorMessage: errMsg,
+                  actionOutcome: "not-executed",
+                  usedSecretSlot: true,
+                  durationMs
+                });
+                emitEvent({ type: "step_failed", stepId: step.id, route: step.route, opKind: step.op.kind, status: "failed", durationMs, errorCode: "FLOW_VAULT_UNSAFE_TRANSPORT", errorMessage: errMsg });
+                return buildResult("failed", 1, stepReceipts, {
+                  code: "FLOW_VAULT_UNSAFE_TRANSPORT",
+                  message: errMsg,
+                  extracted,
+                  canaryPatches,
+                  healHistory
+                });
+              }
+              // Replace only non-vault placeholders while preserving {{secret:vault/...}} / {{totp:vault/...}}
+              const emptySecrets = new Map<string, string>();
+              const preservedTemplate = step.op.value.replace(
+                /\{\{\s*(?:(secret|totp):vault\/([a-zA-Z0-9][a-zA-Z0-9._-]{0,63})|(inputs)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63})|(vars)\.([a-zA-Z_][a-zA-Z0-9_-]{0,63}(?:\.[a-zA-Z0-9_-]{1,64})*)|([a-zA-Z_][a-zA-Z0-9_-]{0,63}))\s*\}\}/g,
+                (full, vaultKind) => {
+                  if (vaultKind) return full;
+                  return renderFlowTemplate(full, publicParams, emptySecrets, { vars }).rendered;
+                }
+              );
+              vaultTemplate = preservedTemplate;
+              containsSecret = true;
+              maskedValue = renderFlowTemplate(preservedTemplate, publicParams, emptySecrets, {
+                allowUnresolvedSecrets: true,
+                vars
+              }).masked;
+            } else {
               if (vaultRefs.length > 0) {
                 const vStore = options.vaultStore ?? new VaultStore();
                 for (const ref of vaultRefs) {
@@ -1571,6 +1629,7 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
             maskedValue,
             containsSecret,
             ...(vaultSecret ? { vaultSecret } : {}),
+            ...(vaultTemplate ? { vaultTemplate } : {}),
             ...(step.op.kind === "click" ? { button: step.op.button, double: step.op.double } : {}),
             ...(step.op.kind === "fill" || step.op.kind === "type" ? { clearFirst: step.op.clearFirst } : {}),
             ...(step.op.kind === "press" ? { key: step.op.key, keys: step.op.keys } : {}),
@@ -1828,7 +1887,10 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
           }
           if (step.extract) {
             const val = extractValueFromResult(step.extract, postObs, actionResult, matchedRef);
-            extractedKeys.push(...recordExtractedVar(step.extract, val));
+            // P1-2: Any step that injected a secret/vault value MUST NEVER emit its extracted value
+            // into public `extracted`, stream events, CLI JSON, or disk receipt.
+            const effectiveExtract = containsSecret ? { ...step.extract, secret: true } : step.extract;
+            extractedKeys.push(...recordExtractedVar(effectiveExtract, val));
           }
 
           // If step was healed and succeeded + passed postcondition, persist heal history & Canary Patch or auto write-back

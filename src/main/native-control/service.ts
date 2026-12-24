@@ -35,8 +35,8 @@ import {
   type RedlineRect
 } from '../browser-media/redline';
 import { VaultStore } from '../vault/store';
-import { buildFillSecretReceipt } from '../vault/keystroke';
-import { assertValidVaultAlias, redactSecretText, VaultError, wipeBuffer } from '../vault/types';
+import { validateVaultTemplate } from '../vault/fill-secret';
+import { assertValidVaultAlias, redactSecretText, VaultError } from '../vault/types';
 
 interface Session {
   debug?: BrowserDebugSession;
@@ -913,13 +913,27 @@ export class NativeControlService {
           throw new NativeControlError("NATIVE_INVALID_REQUEST", "fill-secret 需要非空目标元素引用或选择器 ref。");
         }
         if (params.value !== undefined || params.password !== undefined || params.plaintext !== undefined) {
-          throw new NativeControlError("VAULT_PLAINTEXT_ARGV_FORBIDDEN", "fill-secret 禁止传入明文凭据；请仅传递 secretAlias。");
+          throw new NativeControlError("VAULT_PLAINTEXT_ARGV_FORBIDDEN", "fill-secret 禁止传入明文凭据；请仅传递 secretAlias 或 template。");
         }
-        let secretAlias: string;
-        try {
-          secretAlias = assertValidVaultAlias(params.secretAlias ?? params.secret);
-        } catch (error) {
-          throw new NativeControlError("VAULT_INVALID_ALIAS", error instanceof Error ? error.message : "无效的 vault 别名。");
+        const rawTemplate = typeof params.template === "string" ? params.template : undefined;
+        let secretAlias: string | undefined;
+        let template: string | undefined;
+        if (rawTemplate !== undefined) {
+          try {
+            validateVaultTemplate(rawTemplate);
+            template = rawTemplate;
+          } catch (error) {
+            throw new NativeControlError(
+              error instanceof VaultError ? error.code : "VAULT_INVALID_ARGUMENT",
+              error instanceof Error ? error.message : "无效的 vault 模板。"
+            );
+          }
+        } else {
+          try {
+            secretAlias = assertValidVaultAlias(params.secretAlias ?? params.secret);
+          } catch (error) {
+            throw new NativeControlError("VAULT_INVALID_ALIAS", error instanceof Error ? error.message : "无效的 vault 别名。");
+          }
         }
         const isObsRef = /^@?(?:e\d+|f\d+e\d+)$/.test(ref);
         if (isObsRef) {
@@ -939,52 +953,21 @@ export class NativeControlService {
         const totp = params.totp === true;
         const clear = params.clear === true;
         const submit = params.submit === true;
-        let secretLength = 0;
-        let resolvedMode: "raw" | "totp" = totp ? "totp" : "raw";
-        let resolvedBuf: Buffer | undefined;
         try {
-          await this.browser.fillSecret(task, {
+          return await this.browser.fillSecret(task, {
             ref,
-            clear,
-            submit,
-            resolveSecret: async () => {
-              let resolved;
-              try {
-                resolved = await this.vaultStore.resolveSecretForExecution(secretAlias, { totp });
-              } catch (error) {
-                if (error instanceof VaultError) {
-                  throw new NativeControlError(error.code, redactSecretText(error.message));
-                }
-                throw new NativeControlError("VAULT_ERROR", redactSecretText(error instanceof Error ? error.message : String(error)));
-              }
-              resolvedBuf = resolved.valueBuffer;
-              resolvedMode = resolved.mode;
-              const text = resolved.valueBuffer.toString("utf8");
-              secretLength = text.length;
-              return {
-                secretText: text,
-                onFinally: () => {
-                  wipeBuffer(resolvedBuf);
-                  resolvedBuf = undefined;
-                }
-              };
-            }
-          });
-          return buildFillSecretReceipt({
-            ref: isObsRef ? ref.replace(/^@/, "") : ref,
+            vaultStore: this.vaultStore,
             secretAlias,
-            secretLength,
-            mode: resolvedMode,
-            cleared: clear,
-            submitted: submit
+            template,
+            totp,
+            clear,
+            submit
           });
         } catch (error) {
           const msg = redactSecretText(error instanceof Error ? error.message : String(error));
-          const code = (error as { code?: string })?.code || "NATIVE_BROWSER_ERROR";
+          const code = error instanceof VaultError ? error.code : (error as { code?: string })?.code || "NATIVE_BROWSER_ERROR";
           throw new NativeControlError(code, msg);
         } finally {
-          wipeBuffer(resolvedBuf);
-          resolvedBuf = undefined;
           task.observation = undefined;
         }
       }

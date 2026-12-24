@@ -271,7 +271,7 @@ export async function runBrowserCli(
       batch: 1, wait: 1,
       get: tail[0] === "attr" ? 3 : ["title", "url"].includes(tail[0]) ? 1 : 2 };
     if (tail.at(-1) === "--json" && arity[command] !== undefined && tail.length > arity[command] &&
-        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title", "--fps", "--quality", "--quality-preset", "--max-width", "--max-height", "--max-duration", "--steps", "--file", "--text", "--url", "--load", "--fn", "--state", "--commands-json", "--secret", "-s", "-d"]).has(tail.at(-2) || "")) {
+        !new Set([...VALUE_OPTIONS, "--reason", "--selector", "--container", "--context-padding", "--redline", "--redline-spec-file", "--redline-title", "--fps", "--quality", "--quality-preset", "--max-width", "--max-height", "--max-duration", "--steps", "--file", "--text", "--url", "--load", "--fn", "--state", "--commands-json", "--secret", "--template", "-s", "-d"]).has(tail.at(-2) || "")) {
       route.args.pop(); route.args.splice(route.commandIndex, 0, "--json"); route.commandIndex++;
     }
     if (["click", "dblclick", "hover", "focus", "fill", "fill-secret", "type", "check", "uncheck", "select", "upload", "scrollintoview"].includes(command) &&

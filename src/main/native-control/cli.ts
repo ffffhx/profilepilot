@@ -248,7 +248,8 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
       const parsed = parseFillSecretCliArgs(args, params);
       params = {
         ref: parsed.ref,
-        secretAlias: parsed.secretAlias,
+        ...(parsed.secretAlias !== undefined ? { secretAlias: parsed.secretAlias } : {}),
+        ...(parsed.template !== undefined ? { template: parsed.template } : {}),
         totp: parsed.totp,
         clear: parsed.clear,
         submit: parsed.submit,

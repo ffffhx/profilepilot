@@ -10,6 +10,8 @@ import { runGameFollowCli } from "./game-follow-cli";
 import { runIphoneCli } from "./iphone-cli";
 import { runInternetPhoneCli } from "./internet-cli";
 import { runPhoneSmsCli } from "./sms-cli";
+import { runPhoneCloudCli, runPhoneDeviceCli } from "./device-cli";
+import { runPhoneEmulatorCli } from "./emulator-cli";
 import { phoneErrorResult, phoneExitCode, phoneResponseError, phoneFailure } from "./errors";
 import { readPhoneParams } from "./cli-input";
 import { savePhoneFeedbackImage, savePhoneScreenshotFile } from './action-feedback';
@@ -41,12 +43,16 @@ ppilot phone follow start --device <设备ID> --config <校准JSON> [--mode obse
 ppilot phone follow stop --run-id <status返回的任务ID>
 ppilot phone follow analyze --params-file <包含config和frame的JSON>
 ppilot phone follow camera-sample --device <设备ID> --x <原生X> --y <原生Y> --output <新建绝对目录> [--steps-file <6至9步JSON数组>]
+ppilot phone device discover|add-nearby|add-code|forget|recheck [--help]
+ppilot phone cloud pair|forget [--help]
+ppilot phone emulator list|connect|status|catalog|setup-env|download-image|create|cancel [--help]
 ppilot phone emulator-list
 ppilot phone emulator-connect --name <模拟器名称>
 ppilot phone connect --device <设备ID>
 ppilot phone disconnect --device <设备ID>
 ppilot phone update --device <设备ID>
 ppilot phone accessibility-repair --device <设备ID> [--auto-restore on|off]
+ppilot phone settings --device <设备ID> --setting <accessibility|overlay|notifications|developerOptions|usbDebugging|wirelessDebugging>
 ppilot phone inspect --device <设备ID> [--package <包名>]
 ppilot phone packages --device <设备ID> [--scope all|user|system] [--filter <包名片段>]
 ppilot phone diagnose --device <设备ID>
@@ -214,9 +220,10 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
   const formatJson = (value: unknown) => (compactJson ? JSON.stringify(value) : JSON.stringify(value, null, 2)) + "\n";
   try {
     if (args[0] === "schema") {
-      if (args.length > 3) throw phoneFailure("PHONE_INVALID_REQUEST", "用法：ppilot phone schema [命令 [子命令]]");
-      const group = args.length === 2 ? phoneGroupFlags[args[1]] : undefined;
-      io.stdout.write(formatJson(group ? { version: 1, command: `ppilot phone ${args[1]}`, commands: Object.keys(group) } : args[1] ? phoneCommandContract(args.slice(1).join(" ")) : { version: 1, commands: Object.keys(phoneCommandFlags), aliases: { doctor: "readiness" }, groups: Object.keys(phoneGroupFlags) }));
+      const schemaArgs = args.slice(1).filter(token => token !== "--json");
+      if (schemaArgs.length > 2) throw phoneFailure("PHONE_INVALID_REQUEST", "用法：ppilot phone schema [命令 [子命令]]");
+      const group = schemaArgs.length === 1 ? phoneGroupFlags[schemaArgs[0]] : undefined;
+      io.stdout.write(formatJson(group ? { version: 1, command: `ppilot phone ${schemaArgs[0]}`, commands: Object.keys(group) } : schemaArgs[0] ? phoneCommandContract(schemaArgs.join(" ")) : { version: 1, commands: Object.keys(phoneCommandFlags), aliases: { doctor: "readiness" }, groups: Object.keys(phoneGroupFlags) }));
       return 0;
     }
     if (args.includes("--help") || args.includes("-h") || args.length === 1 && phoneGroupFlags[args[0]]) {
@@ -225,6 +232,9 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
       io.stdout.write(group && !op ? `ppilot phone ${args[0]} <命令>\n\n${Object.keys(group).join(" | ")}\n\n使用 ppilot phone ${args[0]} <命令> --help 或 ppilot phone schema ${args[0]} <命令> 查看格式。\n` : phoneCommandHelp(group ? `${args[0]} ${op}` : args[0])); return 0;
     }
     if (args[0] === "sms") return runPhoneSmsCli(args.slice(1), dispatch, io);
+    if (args[0] === "device") return runPhoneDeviceCli(args.slice(1), dispatch, io, input);
+    if (args[0] === "cloud") return runPhoneCloudCli(args.slice(1), dispatch, io);
+    if (args[0] === "emulator") return runPhoneEmulatorCli(args.slice(1), dispatch, io);
     if (args[0] === "iphone") return runIphoneCli(args.slice(1), dispatch, io);
     if (args[0] === "internet") return await runInternetPhoneCli(args.slice(1), dispatch, io, input);
     if (args[0] === "camera") return runScreenCameraCli(args.slice(1), dispatch, io, input);
@@ -309,7 +319,15 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
       params = phoneActionParamsSchema.parse(await readPhoneParams(flags, 32768, input));
     } else if (method !== "list" && method !== "emulator-list" && method !== "wireless-discover") {
       const id = flags.get("--device"); if (!id) throw new Error("请指定 --device，避免操作错误的手机。");
-      params = method === "start" ? { id, mode: flags.get("--mode") || "control", controller: flags.get("--controller") || "本机 CLI", task: flags.get("--task") || "" } : method === "rename" ? { id, name: flags.get("--name") } : method === "inspect" ? { id, packageName: flags.get("--package") } : method === "packages" ? { id, scope: flags.get("--scope"), filter: flags.get("--filter") } : { id };
+      if (method === "settings") {
+        const setting = flags.get("--setting");
+        if (!setting || !["accessibility", "overlay", "notifications", "developerOptions", "usbDebugging", "wirelessDebugging"].includes(setting)) {
+          throw new Error("--setting 必须为 accessibility、overlay、notifications、developerOptions、usbDebugging 或 wirelessDebugging。");
+        }
+        params = { id, setting };
+      } else {
+        params = method === "start" ? { id, mode: flags.get("--mode") || "control", controller: flags.get("--controller") || "本机 CLI", task: flags.get("--task") || "" } : method === "rename" ? { id, name: flags.get("--name") } : method === "inspect" ? { id, packageName: flags.get("--package") } : method === "packages" ? { id, scope: flags.get("--scope"), filter: flags.get("--filter") } : { id };
+      }
     }
     if (method === "connect") params = { ...(params as { id: string }), update: false };
     if (method === "accessibility-repair" && flags.has("--auto-restore")) {
@@ -373,6 +391,9 @@ export async function runPhoneCli(rawArgs: string[], request: (command: ProfileP
     }
     const response = await dispatch({ action: "phone", method: requestMethod === "readiness" ? requestMethod : backend === "basic" ? `basic-${requestMethod}` : requestMethod === "inspect" ? "package-info" : requestMethod, params });
     if (!response.ok) throw phoneResponseError(response);
+    if (method === "settings" && response.data === undefined) {
+      response.data = { opened: true, ...(params as { id: string; setting: string }) };
+    }
     if ((response.data as PhoneActionResult)?.actionOutcome === 'completed') {
       response.data = await savePhoneFeedbackImage(response.data as PhoneActionResult, flags.get('--output'), homeDir);
     } else if (method === "action") {

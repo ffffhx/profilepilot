@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { BrowserAction, BrowserObservation, BrowserTask } from "../../shared/tasks";
 import { FastBrowser, readLinkGuard, type PageReadOptions, type PageSlice, type PagedObservation } from "./fast-browser";
+import { dispatchRealKeystrokes, FOCUS_EDITABLE_ELEMENT_FN } from "../vault/keystroke";
+import { redactSecretText } from "../vault/types";
 
 export type NativeCdp = (task: BrowserTask, method: string, params?: Record<string, unknown>, cdpSessionId?: string) => Promise<any>;
 export interface FrameInfo { id: string; parentId?: string; url: string; name?: string; oopif: boolean; }
@@ -421,6 +423,93 @@ export class NativePage {
       await driver.raw(task, "Input.dispatchKeyEvent", { ...release, type: "keyUp" });
     } catch (error) { failed = true; throw error; }
     finally {
+      try { await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: false }); }
+      catch (error) { if (!failed) throw error; }
+    }
+  }
+  async fillSecret(
+    task: BrowserTask,
+    input: {
+      ref: string;
+      resolveSecret: () => Promise<{ secretText: string; onFinally?: () => void }>;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  ): Promise<void> {
+    const trimmedRef = input.ref.trim();
+    const isObsRef = /^@?(?:e\d+|f\d+e\d+)$/.test(trimmedRef);
+    let frame: Frame;
+    let evalExpression: string;
+    if (isObsRef) {
+      await this.assertFresh(task);
+      const bound = this.binding(task);
+      frame = bound.frame;
+      const local = bound.binding.refs[trimmedRef.replace(/^@/, "")];
+      if (!local) throw new Error("元素引用已失效，请重新观察。");
+      evalExpression = `(${FOCUS_EDITABLE_ELEMENT_FN})(window.__profilepilot_jev_dom_v1?.nodes.get(${JSON.stringify(local)}), ${JSON.stringify({ selectAll: Boolean(input.clear) })})`;
+    } else {
+      const state = await this.discover(task);
+      const selectedFrame = state.selection?.frameId ? state.frames.get(state.selection.frameId) : undefined;
+      const rootFrame = selectedFrame || [...state.frames.values()].find(f => !f.parentId);
+      if (!rootFrame) throw new Error("页面 frame 不可用，请重新观察。");
+      frame = { ...rootFrame, context: await this.context(task, rootFrame) };
+      evalExpression = `(() => {
+        const selector = ${JSON.stringify(trimmedRef)};
+        let target = null;
+        try { target = document.querySelector(selector); } catch { return { ok: false, reason: "invalid-selector" }; }
+        if (!target) {
+          const roots = [document];
+          for (let i = 0; i < roots.length && !target; i++) {
+            for (const el of roots[i].querySelectorAll("*")) {
+              if (el.shadowRoot) {
+                roots.push(el.shadowRoot);
+                try { target = el.shadowRoot.querySelector(selector); } catch {}
+                if (target) break;
+              }
+            }
+          }
+        }
+        return (${FOCUS_EDITABLE_ELEMENT_FN})(target, ${JSON.stringify({ selectAll: Boolean(input.clear) })});
+      })()`;
+    }
+    await this.scrollAncestors(task, frame);
+    let failed = false;
+    let resolvedSecret = "";
+    let cleanupSecret: (() => void) | undefined;
+    try {
+      await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      const checkRes = await this.cdp(
+        task,
+        "Runtime.evaluate",
+        { expression: evalExpression, contextId: frame.context, returnByValue: true },
+        frame.session
+      );
+      const status = checkRes?.result?.value as { ok?: boolean; reason?: string } | undefined;
+      if (checkRes?.exceptionDetails || !status?.ok) {
+        const reason = status?.reason || "not-editable";
+        throw Object.assign(
+          new Error(`目标元素不可编辑或无法聚焦 (${reason})，未注入凭据。`),
+          { code: reason === "detached" || reason === "not-found" ? "NATIVE_ELEMENT_NOT_FOUND" : "NATIVE_INVALID_REQUEST" }
+        );
+      }
+      const secretPayload = await input.resolveSecret();
+      resolvedSecret = secretPayload.secretText;
+      cleanupSecret = secretPayload.onFinally;
+      const driver = this.scoped(task, frame);
+      await dispatchRealKeystrokes(
+        (method, params) => driver.raw(task, method, params),
+        resolvedSecret,
+        { clear: input.clear, submit: input.submit }
+      );
+    } catch (error) {
+      failed = true;
+      if (error instanceof Error) {
+        error.message = redactSecretText(error.message, [resolvedSecret]);
+      }
+      throw error;
+    } finally {
+      resolvedSecret = "";
+      cleanupSecret?.();
       try { await this.cdp(task, "Emulation.setFocusEmulationEnabled", { enabled: false }); }
       catch (error) { if (!failed) throw error; }
     }

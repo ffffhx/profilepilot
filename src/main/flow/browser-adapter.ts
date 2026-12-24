@@ -327,6 +327,29 @@ export function createProfilePilotBrowserExecutor(
             };
           }
 
+          if (req.vaultSecret && (req.opKind === "fill" || req.opKind === "type")) {
+            const targetRef = req.ref ? (req.ref.startsWith("@") ? req.ref : `@${req.ref}`) : "";
+            const fillArgs = [
+              "fill-secret",
+              targetRef,
+              "--secret",
+              req.vaultSecret.alias,
+              ...(req.vaultSecret.totp ? ["--totp"] : []),
+              ...(req.clearFirst ? ["--clear"] : [])
+            ];
+            const res = await callGateway(fillArgs);
+            const ok = res.exitCode === 0 && res.payload?.ok !== false && res.payload?.success !== false;
+            if (!ok) {
+              const code = String(res.payload?.code || "BROWSER_ACTION_FAILED");
+              const msg = String(res.payload?.message || res.payload?.error || res.rawErr || res.rawOut || "Gateway fill-secret 失败。");
+              return failureFromError(Object.assign(new Error(msg), { code, recovery: res.payload?.recovery }), code);
+            }
+            return {
+              ok: true,
+              actionOutcome: "completed"
+            };
+          }
+
           const actionParams = mapFlowOpToCommonBrowserAction(req);
           const res = await callGateway(["action", "--params", JSON.stringify(actionParams)]);
           const ok = res.exitCode === 0 && res.payload?.ok !== false && res.payload?.success !== false;
@@ -472,6 +495,30 @@ export function createProfilePilotBrowserExecutor(
             actionOutcome: (result?.actionOutcome as FlowAdapterActionResult["actionOutcome"]) || "completed",
             observation: obs,
             downloadRegistered: Boolean(result?.isDownload || result?.downloadRegistered)
+          };
+        }
+
+        if (req.vaultSecret && (req.opKind === "fill" || req.opKind === "type")) {
+          const result = await requestNative(
+            {
+              requestId: randomUUID(),
+              method: "fill-secret",
+              profileId,
+              sessionId,
+              params: {
+                ref: req.ref ? req.ref.replace(/^@/, "") : "",
+                ...(req.version ? { version: req.version } : { useLatestVersion: true }),
+                secretAlias: req.vaultSecret.alias,
+                totp: req.vaultSecret.totp,
+                clear: Boolean(req.clearFirst),
+                submit: false
+              }
+            },
+            root
+          );
+          return {
+            ok: true,
+            actionOutcome: (result?.actionOutcome as FlowAdapterActionResult["actionOutcome"]) || "completed"
           };
         }
 

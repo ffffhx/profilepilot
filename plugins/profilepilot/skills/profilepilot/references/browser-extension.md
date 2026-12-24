@@ -165,3 +165,15 @@ ppilot browser live-view <PROFILE|PORT> [--out <FILE>] [--target <TARGET_ID>] [-
 - **Destructive guards**: `browser extension delete` and `browser native disconnect` require explicit `--yes` or `--dry-run` (never both). `browser extension migrate` defaults to syncing changed extensions only (`--all` forces all selected) and supports `--dry-run` preview.
 - **Compact live-view metadata**: `browser native live-view` and `browser live-view` write decoded JPEG/PNG bytes to `--out <FILE>` when requested and always return compact tab/image metadata without dumping base64 to stdout.
 - **Gateway compatibility**: `ppilot browser --cdp PORT --session TASK extension ...` and `ppilot browser --connection gateway --session TASK extension ...` remain routed to the Gateway driver unchanged.
+
+## Zero-plaintext secret injection (`fill-secret`)
+
+Inject credentials or fresh RFC6238 TOTP codes from the local credential vault (`ppilot vault`) without ever passing plaintext values through CLI arguments, stdout, or model context:
+
+```sh
+ppilot browser --session research fill-secret e4 --secret github-pwd --clear
+ppilot browser --session research fill-secret e5 --secret github-2fa --totp --submit
+```
+
+- Resolves the alias (macOS Keychain, Windows DPAPI, or on-demand 1Password `op://` binding) strictly inside the local Browser Service, validates target editability/focusability, dispatches real CDP keyboard events (`Input.dispatchKeyEvent` `keyDown`/`char`/`keyUp`), wipes buffers immediately, and returns a redacted receipt (`{ok: true, ref, secretAlias, redacted: true, lengthClass}`).
+- Refuses raw `--value` / `--password` flags (`VAULT_PLAINTEXT_ARGV_FORBIDDEN`, exit `64`). Password inputs observed in Extension mode expose `inputType="password"` without ever returning their DOM value.

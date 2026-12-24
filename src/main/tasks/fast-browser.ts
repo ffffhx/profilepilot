@@ -167,7 +167,7 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     if (!visible(node) || disabled(node) || node.getAttribute("aria-disabled") === "true") continue;
     if (node.isContentEditable && !editingHost(node)) continue;
     const type = (node as HTMLInputElement).type;
-    if (["hidden", "password"].includes(type) || (!native && (type === "file" || node.isContentEditable))) continue;
+    if (type === "hidden" || (!native && (type === "password" || type === "file" || node.isContentEditable))) continue;
     let ref = cache.ids.get(node);
     if (!ref) { ref = `e${cache.next++}`; cache.ids.set(node, ref); cache.nodes.set(ref, node); }
     cache.nodes.set(ref, node);
@@ -196,7 +196,7 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     candidate.offscreen = rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight;
     if (tag === "INPUT") candidate.inputType = String(type || "text");
     if (tag === "A") candidate.href = linkAddress((node as HTMLAnchorElement).href);
-    if (kind !== "click") candidate.value = String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "").slice(0, 20000);
+    if (kind !== "click" && type !== "password") candidate.value = String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "").slice(0, 20000);
     if (["checkbox", "radio"].includes(role)) candidate.checked = tag === "INPUT" ? (node as HTMLInputElement).checked : node.getAttribute("aria-checked") === "true";
     if (tag === "SELECT") {
       const select = node as HTMLSelectElement, options = Array.from(select.options);
@@ -215,7 +215,7 @@ export function pageSnapshot(documentId: string, native = false, slice: PageSlic
     if (type === "file") candidate.multiple = (node as HTMLInputElement).multiple;
     const contextId = contextNode && contextIdentity(contextNode);
     const searchBinding = searchBindings.get(node);
-    values.push(JSON.stringify([kind !== "click" ? String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "") : "", node.getAttribute("href"), node.getAttribute("type"), node.getAttribute("formaction"), node.getAttribute("target"), form?.action, form?.method, form?.target,
+    values.push(JSON.stringify([kind !== "click" && type !== "password" ? String(node.isContentEditable ? node.innerText : (node as HTMLInputElement).value || "") : "", node.getAttribute("href"), node.getAttribute("type"), node.getAttribute("formaction"), node.getAttribute("target"), form?.action, form?.method, form?.target,
       node.getAttribute("formmethod"), node.getAttribute("role"), node.getAttribute("aria-disabled"), node.getAttribute("aria-pressed"), node.getAttribute("aria-expanded"), node.getAttribute("onclick"), node.getAttribute("onkeydown"),
       tag === "SELECT" ? Array.from((node as HTMLSelectElement).options).map(o => [o.value, o.selected, disabled(o)]) : undefined,
       form ? Array.from(form.elements || []).map(el => { const input = el as HTMLInputElement; return [input.tagName, input.type, input.name, disabled(input), input.readOnly, ["password", "hidden"].includes(input.type) ? undefined : input.value, input.getAttribute?.("formmethod"), input.getAttribute?.("formaction"), el.tagName === "SELECT" ? [(el as HTMLSelectElement).multiple, Array.from((el as HTMLSelectElement).options).map(o => [o.value, o.selected, disabled(o)])] : undefined]; }) : undefined,

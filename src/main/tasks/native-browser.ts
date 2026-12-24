@@ -257,6 +257,18 @@ export class NativeBrowser implements BrowserAdapter {
       throw error;
     }
   }
+  async fillSecret(
+    task: BrowserTask,
+    input: {
+      ref: string;
+      resolveSecret: () => Promise<{ secretText: string; onFinally?: () => void }>;
+      clear?: boolean;
+      submit?: boolean;
+    }
+  ): Promise<void> {
+    await this.claim(task);
+    await this.fast.fillSecret(task, input);
+  }
   async uploadFiles(task: BrowserTask, ref: string, files: string[]): Promise<string> {
     for (const file of files) {
       if (!path.isAbsolute(file) || !(await stat(file).catch(() => undefined))?.isFile()) throw new NativeControlError("NATIVE_INVALID_REQUEST", "upload.files 必须指向已有的绝对文件路径。");

@@ -101,3 +101,15 @@ Commands run serially in a session. A transport timeout never causes action repl
 
 Supported search, detail and comment operations are also available through the
 same Gateway session. See [structured website reads](site-adapters.md).
+
+## Zero-plaintext secret injection (`fill-secret`)
+
+Inject credentials or fresh RFC6238 TOTP codes from `ppilot vault` inside the local Browser Engine service without exposing plaintext values to the CLI or model:
+
+```sh
+ppilot browser --session research --cdp 9223 fill-secret '@e4' --secret github-pwd --clear
+ppilot browser --session research --cdp 9223 fill-secret '@e5' --secret github-2fa --totp --submit
+```
+
+- Validates that the target element is visible, enabled, editable, and focusable before resolving the alias.
+- Dispatches real CDP keyboard events (`Input.dispatchKeyEvent` `keyDown`/`char`/`keyUp`) so React/Vue controlled inputs and keystroke listeners react authentically, then returns `{ok: true, ref, secretAlias, redacted: true, lengthClass}` with zero plaintext or unredacted observation echoes.

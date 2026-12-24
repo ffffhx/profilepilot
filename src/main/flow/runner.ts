@@ -14,7 +14,9 @@ import { attemptBoundedStepHeal, createCanaryPatchFromHeal, type FlowHealMode, t
 import { locateElementInObservation, type FlowObservation, type ObservationElement } from "./locator";
 import { createRouteAdapters, type RouteAdaptersOptions } from "./route-adapters";
 import {
+  extractTemplateReferences,
   isOriginAllowed,
+  parsePureVaultTemplate,
   renderFlowTemplate,
   resolveJsonPath,
   validateFlow,
@@ -26,6 +28,8 @@ import {
   type FlowStep,
   type FlowWhenPresent
 } from "./schema";
+import { VaultStore } from "../vault/store";
+import { wipeBuffer } from "../vault/types";
 import { FlowStore, type CanaryPatch, type FlowRunReceipt, type FlowStepReceipt } from "./store";
 
 export type { DryRunPlannedStep, FlowRunStreamEvent };
@@ -53,6 +57,7 @@ export interface FlowAdapterActionRequest {
   value?: string;
   maskedValue?: string;
   containsSecret?: boolean;
+  vaultSecret?: { alias: string; totp: boolean };
   key?: string;
   keys?: string[];
   direction?: string;
@@ -118,6 +123,7 @@ export interface FlowSiteResult {
 }
 
 export interface FlowExecutionAdapter {
+  supportsVaultFillSecret?: boolean;
   observe(route: FlowRoute, context: FlowObserveContext): Promise<FlowObservation>;
   execute(request: FlowAdapterActionRequest): Promise<FlowAdapterActionResult>;
   waitSmsCode(request: FlowSmsWaitRequest): Promise<FlowSmsWaitResult>;
@@ -141,6 +147,7 @@ export interface RunFlowOptions {
   remoteSession?: string;
   remoteBrowserId?: string;
   store?: FlowStore;
+  vaultStore?: VaultStore;
   adapter?: FlowExecutionAdapter;
   healResolver?: HealResolver;
   saveReceipt?: boolean;
@@ -614,6 +621,7 @@ export function createProfilePilotFlowAdapter(
   const routes = createRouteAdapters(options);
 
   return {
+    supportsVaultFillSecret: true,
     async observe(route, ctx): Promise<FlowObservation> {
       switch (route) {
         case "browser":
@@ -1511,11 +1519,44 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
           let actionValue: string | undefined;
           let maskedValue: string | undefined;
           let containsSecret = false;
+          let vaultSecret: { alias: string; totp: boolean } | undefined;
+          const ephemeralVaultKeys: string[] = [];
           if (step.op.kind === "fill" || step.op.kind === "type" || step.op.kind === "select") {
-            const tmpl = renderFlowTemplate(step.op.value, publicParams, secretSlots, { vars });
-            actionValue = tmpl.rendered;
-            maskedValue = tmpl.masked;
-            containsSecret = tmpl.containsSecret;
+            const pureVault = (step.op.kind === "fill" || step.op.kind === "type")
+              ? parsePureVaultTemplate(step.op.value)
+              : null;
+            if (pureVault && step.route === "browser" && adapter.supportsVaultFillSecret && !options.vaultStore) {
+              // Zero-plaintext fast path: let the local Browser Service resolve and type the secret directly.
+              vaultSecret = pureVault;
+              containsSecret = true;
+              maskedValue = pureVault.totp
+                ? `<REDACTED_VAULT_TOTP:${pureVault.alias}>`
+                : `<REDACTED_VAULT_SECRET:${pureVault.alias}>`;
+            } else {
+              const vaultRefs = extractTemplateReferences(step.op.value).filter(
+                r => (r.scope === "vault_secret" || r.scope === "vault_totp") && r.vaultAlias
+              );
+              if (vaultRefs.length > 0) {
+                const vStore = options.vaultStore ?? new VaultStore();
+                for (const ref of vaultRefs) {
+                  const isTotp = ref.scope === "vault_totp";
+                  const slotKey = isTotp ? `totp:vault/${ref.vaultAlias!}` : `vault/${ref.vaultAlias!}`;
+                  const resolved = await vStore.resolveSecretForExecution(ref.vaultAlias!, { totp: isTotp });
+                  try {
+                    const textVal = resolved.valueBuffer.toString("utf8");
+                    secretSlots.set(slotKey, textVal);
+                    allObservedSecretValues.add(textVal);
+                    ephemeralVaultKeys.push(slotKey);
+                  } finally {
+                    wipeBuffer(resolved.valueBuffer);
+                  }
+                }
+              }
+              const tmpl = renderFlowTemplate(step.op.value, publicParams, secretSlots, { vars });
+              actionValue = tmpl.rendered;
+              maskedValue = tmpl.masked;
+              containsSecret = tmpl.containsSecret;
+            }
           }
 
           const actionRequest: FlowAdapterActionRequest = {
@@ -1529,6 +1570,7 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
             value: actionValue,
             maskedValue,
             containsSecret,
+            ...(vaultSecret ? { vaultSecret } : {}),
             ...(step.op.kind === "click" ? { button: step.op.button, double: step.op.double } : {}),
             ...(step.op.kind === "fill" || step.op.kind === "type" ? { clearFirst: step.op.clearFirst } : {}),
             ...(step.op.kind === "press" ? { key: step.op.key, keys: step.op.keys } : {}),
@@ -1559,6 +1601,10 @@ export async function runFlow(flowInput: FlowIRv1, options: RunFlowOptions = {})
               message: errMessage,
               recovery: rec
             };
+          } finally {
+            for (const key of ephemeralVaultKeys) {
+              secretSlots.delete(key);
+            }
           }
 
           // Enforce ControlRecovery / automaticReplay: false iron law!

@@ -132,6 +132,7 @@ export function topLevelCliHelpText(version: string): string {
   ppilot phone wrap --help                    为脚本或工具建立手机控制会话
   ppilot phone adb --help                     ADB 兼容命令
   ppilot flow --help                          ppilot flow CLI v1.0：跨 6 端 AI 肌肉记忆（录制、编译、校验、回放、导入导出与自愈治理）
+  ppilot vault --help                         本地零明文凭据保险箱（OS Keychain / DPAPI / 1Password 绑定与 RFC6238 TOTP）
   ppilot <run|chat|list|show|watch|reply|resume|pause|cancel|takeover|send> [参数]
   ppilot agent --help                         内置 Agent 完整非交互管理命令（检索/状态/归档/分支/回退/压缩/批次重试/配置/记忆/资料/模板/附件/导出/用量）
   ppilot schedule --help                      定时任务管理（list/get/save/enable/disable/run/delete、时区与补跑策略）

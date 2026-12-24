@@ -27,6 +27,14 @@ import {
   type RedlineInjectResult,
   type RedlineRect
 } from '../browser-media/redline';
+import { VaultStore } from '../vault/store';
+import {
+  focusEditableElementInPage,
+  type CdpKeyEventDispatcher,
+  type FillSecretReceipt
+} from '../vault/keystroke';
+import { parseFillSecretCliArgs, resolveAndDispatchFillSecret } from '../vault/fill-secret';
+import { redactSecretText, VaultError } from '../vault/types';
 
 const OBSERVE_AFTER_COMMAND = new Set(['action', 'act', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
@@ -259,6 +267,12 @@ export class BrowserEngine {
   private recordTarget?: string;
   private viewportSessions = new Map<Page, string>();
   private controlEpoch = 0;
+  private readonly vaultStore: VaultStore;
+  private readonly cdpKeyDispatcherOverride?: CdpKeyEventDispatcher;
+  constructor(options: { vaultStore?: VaultStore; cdpKeyDispatcher?: CdpKeyEventDispatcher } = {}) {
+    this.vaultStore = options.vaultStore ?? new VaultStore();
+    this.cdpKeyDispatcherOverride = options.cdpKeyDispatcher;
+  }
   invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed');void this.clickFeedback?.cleanup(); }
 
   async disconnect(): Promise<void> {
@@ -556,6 +570,8 @@ export class BrowserEngine {
       case "click": case "dblclick": case "hover": case "focus": case "fill": case "type":
       case "check": case "uncheck": case "select": case "scrollintoview": case "scrollinto": case "upload":
         return this.interact(this.locator(arg(0, "selector")), verb, args.slice(1));
+      case "fill-secret":
+        return this.fillSecret(args);
       case "press": case "key": await page.keyboard.press(arg(0, "key")); return { pressed: args[0] };
       case "keydown": await page.keyboard.down(arg(0, "key")); return {};
       case "keyup": await page.keyboard.up(arg(0, "key")); return {};
@@ -685,6 +701,59 @@ export class BrowserEngine {
         if (["copy", "paste"].includes(args[0])) { await page.keyboard.press(`${process.platform === "darwin" ? "Meta" : "Control"}+${args[0] === "copy" ? "c" : "v"}`); return {}; }
         throw new EngineError("Invalid clipboard command", "BROWSER_INVALID_ARGUMENTS");
       default: throw new EngineError(`Unknown browser command: ${verb}`, "BROWSER_INVALID_ARGUMENTS");
+    }
+  }
+  private async fillSecret(args: string[]): Promise<FillSecretReceipt> {
+    let parsed;
+    try {
+      parsed = parseFillSecretCliArgs(args);
+    } catch (error) {
+      if (error instanceof VaultError) throw new EngineError(error.message, error.code);
+      throw error;
+    }
+    const locator = this.locator(parsed.ref);
+    await locator.waitFor({ state: "attached", timeout: Math.min(this.timeout, 5000) }).catch(() => {
+      throw new EngineError("Target element for fill-secret was not found.", "BROWSER_ELEMENT_NOT_FOUND");
+    });
+    const focusStatus = await locator.evaluate(focusEditableElementInPage, { selectAll: parsed.clear });
+    if (!focusStatus?.ok) {
+      throw new EngineError(
+        `Target element is not editable or focusable (${focusStatus?.reason || "not-editable"}); secret was not typed.`,
+        focusStatus?.reason === "detached" ? "BROWSER_ELEMENT_NOT_FOUND" : "BROWSER_ELEMENT_NOT_EDITABLE"
+      );
+    }
+
+    let cdpSessionId: string | undefined;
+    try {
+      let dispatch: CdpKeyEventDispatcher;
+      if (this.cdpKeyDispatcherOverride) {
+        dispatch = this.cdpKeyDispatcherOverride;
+      } else {
+        if (!this.transport || !this.selectedTargetId) {
+          throw new EngineError("CDP transport is unavailable for real keystroke injection.", "BROWSER_DISCONNECTED");
+        }
+        cdpSessionId = await this.transport.attachDebug(this.selectedTargetId);
+        dispatch = (method, params) => this.transport!.request(method, params, cdpSessionId);
+      }
+      const receipt = await resolveAndDispatchFillSecret({
+        vaultStore: this.vaultStore,
+        ref: parsed.ref,
+        secretAlias: parsed.secretAlias,
+        totp: parsed.totp,
+        clear: parsed.clear,
+        submit: parsed.submit,
+        dispatch
+      });
+      this.references.clear();
+      return receipt;
+    } catch (error) {
+      const msg = redactSecretText(error instanceof Error ? error.message : String(error));
+      const code = error instanceof VaultError ? error.code : (error as { code?: string })?.code || "BROWSER_ENGINE_ERROR";
+      throw new EngineError(msg, code);
+    } finally {
+      if (cdpSessionId && this.transport) {
+        await this.transport.request("Target.detachFromTarget", { sessionId: cdpSessionId }).catch(() => {});
+      }
     }
   }
   private async observeCommon(args: string[]) {

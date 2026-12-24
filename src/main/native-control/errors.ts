@@ -87,7 +87,7 @@ export function nativeControlError(error: unknown): {
   }
   const message = error instanceof Error ? error.message : String(error);
   const explicit = (error as { code?: unknown })?.code;
-  const code = typeof explicit === "string" && explicit.startsWith("NATIVE_") ? explicit
+  const code = typeof explicit === "string" && (explicit.startsWith("NATIVE_") || explicit.startsWith("VAULT_")) ? explicit
     // These bounded visual reads do not revoke ownership in the extension.
     // Match the complete legacy messages so real stop/takeover errors still win.
     : explicit === "BROWSER_INVALID_ARGUMENTS" || (error as Error)?.name === "ZodError" ? "NATIVE_INVALID_REQUEST"
@@ -111,7 +111,7 @@ export function nativeControlError(error: unknown): {
   return { code, message, recovery,
     ...(detail?.partialResult !== undefined ? { partialResult: detail.partialResult } : {}),
     ...(detail?.requestId ? { requestId: detail.requestId } : {}), ...(detail?.sessionId ? { sessionId: detail.sessionId } : {}),
-    exitCode: ["NATIVE_USER_IN_CONTROL", "NATIVE_SESSION_CONFLICT", "NATIVE_FOCUS_LOCK_TIMEOUT", "NATIVE_OBSERVATION_STALE", "NATIVE_FRAME_SESSION_STALE", "NATIVE_TIMEOUT_UNCERTAIN", "NATIVE_COMMAND_TIMEOUT"].includes(code) ? 75 : code === "NATIVE_DISCONNECTED" ? 69 : code === "NATIVE_INVALID_REQUEST" ? 64 : 1 };
+    exitCode: ["NATIVE_USER_IN_CONTROL", "NATIVE_SESSION_CONFLICT", "NATIVE_FOCUS_LOCK_TIMEOUT", "NATIVE_OBSERVATION_STALE", "NATIVE_FRAME_SESSION_STALE", "NATIVE_TIMEOUT_UNCERTAIN", "NATIVE_COMMAND_TIMEOUT"].includes(code) ? 75 : code === "NATIVE_DISCONNECTED" ? 69 : (code === "NATIVE_INVALID_REQUEST" || code === "VAULT_INVALID_ALIAS" || code === "VAULT_INVALID_ARGUMENT" || code === "VAULT_PLAINTEXT_ARGV_FORBIDDEN") ? 64 : 1 };
 }
 
 export function nativeFailurePayload(error: unknown) {

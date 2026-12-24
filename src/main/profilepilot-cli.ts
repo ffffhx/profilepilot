@@ -14,6 +14,7 @@ import { runSkydiveCli } from "./skydive/cli";
 import { runMobileCli } from "./mobile/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
+import { runVaultCli } from "./vault/cli";
 import { parseScheduleCliArgs, runScheduleCli } from "./schedule-cli";
 import { parseReviewCliArgs, runReviewCli } from "./review-cli";
 import { parseSettingsCliArgs, runSettingsCli } from "./settings-cli";
@@ -123,6 +124,13 @@ async function runProfilePilotCommand(
   const effectiveEnv = runtime.env || process.env;
   const effectiveHomeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, effectiveEnv);
   if (args[0] === "gateway") return runGatewayCli(args.slice(1), io, effectiveHomeDir, effectiveEnv);
+  if (args[0] === "vault") {
+    return runVaultCli(args.slice(1), io, {
+      homeDir: effectiveHomeDir,
+      env: effectiveEnv,
+      stdin: runtime.stdin
+    });
+  }
   if (args[0] === "flow") {
     return runFlowCli(args.slice(1), io, {
       homeDir: effectiveHomeDir,

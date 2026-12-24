@@ -46,7 +46,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   }
   const response = await sendEngineCommand(command);
   traceReceipt(response, command.args);
-  if (["observe", "action", "act"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
+  if (command.args[0] === "fill-secret") {
+    process.stdout.write(JSON.stringify(response.success
+      ? { ...(response.data as Record<string, unknown>), ok: true, requestId: response.requestId }
+      : { ok: false, code: response.code, error: response.error, recovery: response.recovery, requestId: response.requestId }) + "\n");
+  } else if (["observe", "action", "act"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
     ? { ok: true, result: response.data, requestId: response.requestId }
     : { ok: false, code: response.code, message: response.error, recovery: response.recovery, requestId: response.requestId, partialResult: response.partialResult }) + "\n");
   else if (command.json || !response.success) process.stdout.write(JSON.stringify(response) + "\n");
@@ -60,7 +64,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
   if (command.args[0] === "record" && command.args[1] === "run" && data && data.ok === false) {
     return data.status === "cancelled" ? 130 : 1;
   }
-  return response.success ? data?.failed ? 1 : 0 : response.code === "BROWSER_INVALID_ARGUMENTS" ? 64 : 1;
+  return response.success ? data?.failed ? 1 : 0 : ["BROWSER_INVALID_ARGUMENTS", "VAULT_INVALID_ALIAS", "VAULT_INVALID_ARGUMENT", "VAULT_PLAINTEXT_ARGV_FORBIDDEN"].includes(response.code || "") ? 64 : 1;
 }
 if (require.main === module) {
   void main().then(code => { process.exitCode = code; }).catch(error => {

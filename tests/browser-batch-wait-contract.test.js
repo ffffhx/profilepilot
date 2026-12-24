@@ -354,7 +354,7 @@ test("Gateway batch & wait --help and schema work locally while protecting Exten
     assert.deepEqual(f3.calls[0].args, ["--session", "task", "--cdp", "9223", "wait", "--text", "--json"]);
   }
 
-  // Protect B: Extension batch --help remains Extension-specific and wait does not leak into Extension schema
+  // Protect B: Extension batch --help remains Extension-specific and Extension wait --help / schema expose Extension wait contract
   {
     const extBatch = browserFixture();
     assert.equal(await runBrowserCli(["batch", "--help"], extBatch.io, {}, extBatch.runtime), 0);
@@ -363,12 +363,19 @@ test("Gateway batch & wait --help and schema work locally while protecting Exten
     assert.match(extBatch.output().stdout, /连接：extension/);
 
     const extWaitSchema = browserFixture();
-    assert.equal(await runBrowserCli(["schema", "wait"], extWaitSchema.io, {}, extWaitSchema.runtime), 64);
+    assert.equal(await runBrowserCli(["schema", "wait"], extWaitSchema.io, {}, extWaitSchema.runtime), 0);
     assert.equal(extWaitSchema.calls.length, 0);
+    const extWaitPayload = JSON.parse(extWaitSchema.output().stdout);
+    assert.equal(extWaitPayload.ok, true);
+    assert.equal(extWaitPayload.result.connection, "extension");
+    assert.equal(extWaitPayload.result.command, "wait");
+    assert.match(extWaitPayload.result.operation.usage, /--settled/);
 
     const extWaitHelp = browserFixture();
-    assert.equal(await runBrowserCli(["wait", "--help"], extWaitHelp.io, {}, extWaitHelp.runtime), 64);
+    assert.equal(await runBrowserCli(["wait", "--help"], extWaitHelp.io, {}, extWaitHelp.runtime), 0);
     assert.equal(extWaitHelp.calls.length, 0);
+    assert.match(extWaitHelp.output().stdout, /--settled/);
+    assert.match(extWaitHelp.output().stdout, /连接：extension/);
   }
 });
 

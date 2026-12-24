@@ -545,19 +545,53 @@ function prepareAction(expected: { document: string; guard: string }, action: Br
       before, after, moved: { x: after.x - before.x, y: after.y - before.y }, atBoundary: Math.abs(coordinate - boundary) <= 1 } };
   }
   if (!node?.isConnected || !candidate) throw new Error("目标元素已失效，动作未执行。");
+  const blocked = (code: string, message: string, details?: Record<string, unknown>): { blocked: true; code: string; message: string; details?: Record<string, unknown> } => ({ blocked: true, code, message, ...(details ? { details } : {}) });
   // Inputs and comboboxes can be clicked to focus/open their picker as well as
   // filled. File inputs still require the explicit upload/attachment path.
-  if ((action.kind === "fill" && candidate.kind !== "fill") || (action.kind === "select" && candidate.kind !== "select") || (action.kind === "click" && (candidate.role === "fileupload" || !["click", "fill", "select"].includes(candidate.kind)))) throw new Error("目标类型不匹配。");
+  if (action.kind === "fill" && candidate.kind !== "fill") {
+    return blocked("BROWSER_FORM_NOT_EDITABLE", "目标不可编辑，动作未执行。", { validationCode: "not_editable" });
+  }
+  if ((action.kind === "select" && candidate.kind !== "select") || (action.kind === "click" && (candidate.role === "fileupload" || !["click", "fill", "select"].includes(candidate.kind)))) {
+    throw new Error("目标类型不匹配。");
+  }
   let value = action.value || "";
   const fillInputType = action.kind === "fill" && node.tagName === "INPUT" ? (node as HTMLInputElement).type : undefined;
-  const assertWritable = () => {
+  const checkWritable = (): { blocked: true; code: string; message: string; details?: Record<string, unknown> } | undefined => {
     if (!node.isConnected) throw new Error("目标元素已失效，动作未执行。");
     if (fillInputType !== undefined && (node as HTMLInputElement).type !== fillInputType) throw new Error("输入框类型已经变化，原值未更改，请重新观察。");
-    if ((node as HTMLInputElement).disabled || node.matches?.(":disabled") || node.getAttribute("aria-disabled") === "true") throw new Error("目标已禁用，动作未执行。");
-    if (action.kind === "fill" && (node as HTMLInputElement).readOnly) throw new Error("目标为只读，原值未更改。");
-    if (action.kind === "select" && !Array.from((node as HTMLSelectElement).options).some(o => !o.disabled && !o.matches?.(":disabled") && o.value === value)) throw new Error("下拉选项不存在或已禁用。");
+    if ((node as HTMLInputElement).disabled || node.matches?.(":disabled") || node.getAttribute("aria-disabled") === "true") {
+      return blocked("BROWSER_FORM_DISABLED", "目标已禁用，动作未执行。", { validationCode: "disabled" });
+    }
+    if (action.kind === "fill" && ((node as HTMLInputElement).readOnly || node.getAttribute("aria-readonly") === "true")) {
+      return blocked("BROWSER_FORM_READ_ONLY", "目标为只读，原值未更改。", { validationCode: "read_only" });
+    }
+    if (action.kind === "select") {
+      const enabledOptions = Array.from((node as HTMLSelectElement).options).filter(o => !o.disabled && !o.matches?.(":disabled"));
+      const availableOptions = enabledOptions.slice(0, 20).map(o => ({
+        value: o.value,
+        label: String(o.label || o.textContent || "").replace(/\s+/g, " ").trim()
+      }));
+      const exactValueMatches = enabledOptions.filter(o => o.value === value);
+      if (exactValueMatches.length > 1) {
+        return blocked("BROWSER_FORM_AMBIGUOUS", "下拉选项存在歧义，原值未更改。", { validationCode: "ambiguous", matchCount: exactValueMatches.length, availableOptions });
+      }
+      if (exactValueMatches.length === 0) {
+        const normVal = value.replace(/\s+/g, " ").trim();
+        const exactLabelMatches = enabledOptions.filter(o => String(o.label || o.textContent || "").replace(/\s+/g, " ").trim() === normVal);
+        if (exactLabelMatches.length > 1) {
+          return blocked("BROWSER_FORM_AMBIGUOUS", "下拉选项标签存在歧义，原值未更改。", { validationCode: "ambiguous", matchCount: exactLabelMatches.length, availableOptions });
+        }
+        if (exactLabelMatches.length === 1) {
+          value = exactLabelMatches[0].value;
+        } else {
+          return blocked("BROWSER_FORM_OPTION_NOT_FOUND", "下拉选项不存在或已禁用。", { validationCode: "option_not_found", availableOptions });
+        }
+      }
+    }
+    return undefined;
   };
-  assertWritable();
+  const preBlocked = checkWritable();
+  if (preBlocked) return preBlocked;
   if (action.kind === "fill" && node.tagName === "INPUT" && /^(number|date|datetime-local|month|time|week)$/.test((node as HTMLInputElement).type)) {
     // Let this Chrome version validate and canonicalize its own value syntax
     // on a detached control. Do not apply live constraints such as min/step:
@@ -570,19 +604,58 @@ function prepareAction(expected: { document: string; guard: string }, action: Br
   }
   if (pointerPhase !== "validate") node.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
   if (pointerPhase === "scroll") return { prepared: true };
-  const r = node.getBoundingClientRect(); const x = r.x + r.width / 2, y = r.y + r.height / 2;
-  let hit = document.elementFromPoint(x, y);
-  while (hit?.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
+  const describeHit = (el: Element | null, pt: { x: number; y: number }) => {
+    if (!el || typeof el.tagName !== "string") return undefined;
+    const tag = el.tagName.toLowerCase();
+    const id = typeof (el as HTMLElement).id === "string" && (el as HTMLElement).id.trim() ? (el as HTMLElement).id.trim().slice(0, 120) : undefined;
+    const cls = el.getAttribute?.("class") || "";
+    const className = cls.trim() ? cls.trim().replace(/\s+/g, " ").slice(0, 160) : undefined;
+    const role = el.getAttribute?.("role")?.trim().slice(0, 64) || undefined;
+    const ariaLabel = el.getAttribute?.("aria-label")?.trim().replace(/\s+/g, " ").slice(0, 120) || undefined;
+    const isPw = tag === "input" && String((el as HTMLInputElement).type || "").toLowerCase() === "password";
+    const rawText = isPw ? "" : String((el as HTMLElement).innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    const text = rawText ? rawText.slice(0, 120) : undefined;
+    const rect = el.getBoundingClientRect();
+    const box = Number.isFinite(rect.x) && Number.isFinite(rect.y)
+      ? { x: Math.round(rect.x * 100) / 100, y: Math.round(rect.y * 100) / 100, width: Math.round(rect.width * 100) / 100, height: Math.round(rect.height * 100) / 100 }
+      : undefined;
+    return {
+      tag,
+      ...(id ? { id } : {}),
+      ...(className ? { className } : {}),
+      ...(role ? { role } : {}),
+      ...(ariaLabel ? { ariaLabel } : {}),
+      ...(text ? { text } : {}),
+      ...(box ? { box } : {}),
+      point: { x: Math.round(pt.x * 100) / 100, y: Math.round(pt.y * 100) / 100 }
+    };
+  };
+  const probeHit = () => {
+    const r = node.getBoundingClientRect();
+    const px = r.x + r.width / 2, py = r.y + r.height / 2;
+    let h = document.elementFromPoint(px, py);
+    while (h?.shadowRoot) {
+      const inner = h.shadowRoot.elementFromPoint(px, py);
+      if (!inner || inner === h) break;
+      h = inner;
+    }
+    return { x: px, y: py, hit: h, ok: Boolean(h && (node === h || node.contains(h))) };
+  };
+  const checked = probeHit();
+  if (!checked.ok) {
+    const interceptingElement = describeHit(checked.hit, { x: checked.x, y: checked.y });
+    return blocked("BROWSER_CLICK_INTERCEPTED", "目标被其他元素遮挡，动作未执行。", {
+      ...(interceptingElement ? { interceptingElement } : {}),
+      scrolledToCenter: true
+    });
   }
-  if (!hit || !(node === hit || node.contains(hit))) throw new Error("目标被其他元素遮挡，动作未执行。");
+  const { x, y } = checked;
   if (action.kind === "click" || action.kind === "hover") return { x, y };
   node.focus();
   // A synchronous focus handler can lock, detach or change the field. Recheck
   // before writing, without retrying or undoing the page's own state change.
-  assertWritable();
+  const postFocusBlocked = checkWritable();
+  if (postFocusBlocked) return postFocusBlocked;
   const prototype = node.tagName === "SELECT" ? HTMLSelectElement.prototype : node.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
   if (node.isContentEditable) node.textContent = value;
   else Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(node, value);
@@ -692,13 +765,22 @@ export class FastBrowser {
       ? async () => { await this.raw(task, "Page.captureScreenshot", { format: "png", captureBeyondViewport: false }); } : undefined) : undefined;
     const slice = { ...(expected as typeof expected & { slice?: PageSlice }).slice, refs: expected.candidates.map(candidate => candidate.ref) };
     const prepare = (phase?: "scroll" | "validate") => this.evaluate(task, `(${prepareAction.toString()})(${JSON.stringify({ document: expected.document, guard: expected.guard })},${JSON.stringify(action)},() => (${pageSnapshot.toString()})(${JSON.stringify(randomUUID())},${Boolean(this.transport)},${JSON.stringify(slice)},${domControlEffect.toString()}),${readLinkGuard.toString()},${JSON.stringify(phase)})`, "execute");
+    const checkBlocked = (res: any) => {
+      if (res && typeof res === "object" && res.blocked === true && typeof res.code === "string") {
+        throw Object.assign(new Error(res.message || "操作未执行。"), {
+          code: res.code,
+          ...(res.details ? { details: res.details } : {})
+        });
+      }
+    };
     if (synchronize) {
-      await prepare("scroll");
+      checkBlocked(await prepare("scroll"));
       await synchronize();
     }
     // Recheck identity/semantics and compute a fresh hit point after the frame
     // barrier, without another scroll that would invalidate that painted frame.
     const result = await prepare(synchronize ? "validate" : undefined);
+    checkBlocked(result);
     if (!result) throw new Error("无法验证操作结果。");
     if (action.kind === "scroll") return `滚动结果：${JSON.stringify(result.scroll)}；请根据页面观察确认内容。`;
     if (action.kind === "hover") {

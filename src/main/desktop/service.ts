@@ -8,6 +8,16 @@ import { desktopCommandSchema, desktopWindowIdSchema as windowId, type DesktopCo
 import { waitForDesktopCondition } from './wait';
 import { observeAfterAction } from '../action-feedback';
 import { desktopPauseMessage } from './errors';
+import {
+  evaluateDesktopEchoReadback,
+  findMatchingDesktopElement,
+  isReadableDesktopElement,
+  isSensitiveDesktopElement,
+  splitEchoPacedChunks,
+  verifyDesktopWindowIdentity,
+  type DesktopEchoVerificationResult,
+  type DesktopWindowVerificationResult
+} from './input-verification';
 import type { DesktopAdmissionDecision } from './admission';
 import { describeInputObserverStartupFailure, inputObserverStartupErrorFailure, inputObserverStartupFailureSchema,
   isInputObserverStartupErrorCode, type DesktopObserverSubscription, type InputObserverPause } from './input-observer';
@@ -54,7 +64,7 @@ type InputBinding = {
   noticePreparation?: AbortController;
 };
 type Session = NonNullable<DesktopStatus['session']> & {
-  driver: DesktopDriver; revision: number; coordinateVersion?: string; coordinateGeometry?: DesktopCoordinateGeometry; input?: InputBinding; freshReadRequired?: boolean;
+  driver: DesktopDriver; revision: number; coordinateVersion?: string; coordinateGeometry?: DesktopCoordinateGeometry; input?: InputBinding; freshReadRequired?: boolean; lastObservation?: DesktopObservation;
 };
 export interface DesktopServiceInputObserver {
   arm(generation: string, marker: string, backgroundTarget?: BackgroundTarget): Promise<DesktopObserverSubscription>;
@@ -196,7 +206,7 @@ export class DesktopService {
   private pauseOwner(owner: Session, reason: string, certainty: 'observed' | 'unknown', notify = true) {
     if (this.owner !== owner) return;
     // Invalidate synchronously before cancellation or callbacks can re-enter.
-    this.generation++; owner.revision++; owner.state = 'paused'; owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true;
+    this.generation++; owner.revision++; owner.state = 'paused'; owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true; owner.lastObservation = undefined;
     if (owner.input) { owner.input.phase = 'paused'; owner.input.reason = reason; owner.input.certainty = certainty; }
     this.waiting?.abort(); this.closeDriver(owner.driver); this.disarm(owner.input);
     if (notify) this.changed();
@@ -355,7 +365,7 @@ export class DesktopService {
   }
   private replaceReadDriver(owner: Session): boolean {
     const revision = ++owner.revision;
-    owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true;
+    owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true; owner.lastObservation = undefined;
     this.closeDriver(owner.driver);
     if (this.owner !== owner || owner.revision !== revision || owner.state !== 'active') return false;
     owner.driver = this.createDriver();
@@ -427,7 +437,7 @@ export class DesktopService {
       if (this.owner !== owner || this.generation !== generation || owner.revision !== revision || owner.window.id !== target || owner.driver !== previousDriver) throw desktopError('DESKTOP_USER_IN_CONTROL');
       if (owner.state === 'paused') {
         const nextRevision = ++owner.revision;
-        owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true;
+        owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.freshReadRequired = true; owner.lastObservation = undefined;
         this.closeDriver(owner.driver);
         if (this.owner !== owner || owner.revision !== nextRevision || this.generation !== generation) throw desktopError('DESKTOP_USER_IN_CONTROL');
         owner.driver = this.createDriver();
@@ -603,6 +613,7 @@ export class DesktopService {
       }
     }
     owner.freshReadRequired = false;
+    owner.lastObservation = observed;
     return observed;
   }
   private async perform(command: DesktopCommand): Promise<unknown> {
@@ -680,22 +691,197 @@ export class DesktopService {
           this.assertOwner(owner, revision, driver, targetId);
           if (owner.freshReadRequired) throw desktopError('DESKTOP_FRESH_OBSERVATION_REQUIRED');
           if (pointerKinds.includes(params.kind) && (!params.ref || params.kind === 'drag') && owner.coordinateVersion !== params.version) throw desktopError('DESKTOP_SCREENSHOT_REQUIRED', '这次观察没有可用于坐标输入的窗口画面，请使用控件引用或重新截图。');
-          const resolvedParams = pointerKinds.includes(params.kind) ? mapDesktopActionCoordinates(params, owner.coordinateGeometry) : params;
+
+          const {
+            verifyWindow,
+            expectedWindow,
+            verifyEcho,
+            echoPaceMs,
+            ...cleanActionParams
+          } = params;
+
+          let windowVerification: DesktopWindowVerificationResult | undefined;
+          const isInteractivePhysical = pointerKinds.includes(params.kind) || params.kind === 'type_text' || params.kind === 'press_key';
+          if (verifyWindow === true || expectedWindow !== undefined) {
+            const listed = await driver.request('windows', {});
+            this.assertOwner(owner, revision, driver, targetId);
+            const liveWindows = Array.isArray(listed?.windows) ? (listed.windows as DesktopWindow[]) : [];
+            const check = verifyDesktopWindowIdentity(owner.window, liveWindows, {
+              expected: expectedWindow,
+              requireInteractive: isInteractivePhysical
+            });
+            if (!check.ok) {
+              throw Object.assign(desktopError('DESKTOP_WINDOW_MISMATCH', check.message), {
+                details: {
+                  mismatchFields: check.mismatchFields,
+                  expected: check.expected,
+                  ...(check.actual ? { actual: check.actual } : {})
+                }
+              });
+            }
+            windowVerification = check.verification;
+          }
+
+          const resolvedParams = pointerKinds.includes(params.kind)
+            ? mapDesktopActionCoordinates(cleanActionParams, owner.coordinateGeometry)
+            : cleanActionParams;
           if (pointerKinds.includes(params.kind) && this.options.onPointerActivity) {
             try {
               const p = resolvedParams as { kind: string; x?: number; y?: number; toX?: number; toY?: number };
               this.options.onPointerActivity({ kind: p.kind, x: p.x, y: p.y, toX: p.toX, toY: p.toY, windowBounds: owner.window.bounds });
             } catch { /* Visual cursor hooks must never interrupt desktop input. */ }
           }
+
+          const priorObservation = owner.lastObservation;
+          const priorElement = params.ref
+            ? findMatchingDesktopElement(priorObservation, params.ref)
+            : undefined;
           owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined;
-          result = await driver.request('window.action', resolvedParams);
+
+          let echoVerification: DesktopEchoVerificationResult | undefined;
+          let echoReadbackObservation: DesktopObservation | undefined;
+          const paceMs = echoPaceMs ?? 40;
+
+          if (verifyEcho === true && (params.kind === 'type_text' || params.kind === 'set_value')) {
+            const fullExpected = params.value ?? '';
+            if (isSensitiveDesktopElement(priorElement)) {
+              result = await driver.request('window.action', resolvedParams);
+              echoVerification = {
+                status: 'skipped_sensitive',
+                verified: false,
+                mode: 'single_readback',
+                reason: 'password_or_redacted_field',
+                secretRedacted: true
+              };
+            } else if (!params.ref || (priorElement && !isReadableDesktopElement(priorElement))) {
+              result = await driver.request('window.action', resolvedParams);
+              echoVerification = {
+                status: 'unverifiable',
+                verified: false,
+                mode: 'single_readback',
+                reason: 'ax_value_unavailable'
+              };
+            } else if (params.kind === 'type_text') {
+              const chunks = splitEchoPacedChunks(fullExpected, 32);
+              let currentVersion = resolvedParams.version;
+              let currentRef = resolvedParams.ref;
+              let trackedPrior = priorElement;
+              let chunksSent = 0;
+              let lastEval: DesktopEchoVerificationResult | undefined;
+
+              for (let idx = 0; idx < chunks.length; idx++) {
+                this.assertOwner(owner, revision, driver, targetId);
+                const chunk = chunks[idx];
+                const beforeText = trackedPrior?.text;
+                result = await driver.request('window.action', {
+                  ...resolvedParams,
+                  version: currentVersion,
+                  ...(currentRef ? { ref: currentRef } : {}),
+                  value: chunk
+                });
+                chunksSent++;
+                if (paceMs > 0) {
+                  await new Promise((resolve) => setTimeout(resolve, paceMs));
+                }
+                this.assertOwner(owner, revision, driver, targetId);
+                const freshObs = await this.observe(owner, revision, driver, false);
+                echoReadbackObservation = freshObs;
+                const matchedEl = findMatchingDesktopElement(freshObs, currentRef, trackedPrior);
+                const expectedSoFar = chunks.slice(0, idx + 1).join('');
+                lastEval = evaluateDesktopEchoReadback({
+                  kind: 'type_text',
+                  expectedChunk: chunk,
+                  fullExpected: expectedSoFar,
+                  beforeText,
+                  afterElement: matchedEl,
+                  mode: chunks.length > 1 ? 'echo_paced' : 'single_readback',
+                  chunksSent,
+                  totalChunks: chunks.length
+                });
+                if (lastEval.status === 'skipped_sensitive' || lastEval.status === 'unverifiable') {
+                  // Element turned out to be sensitive or unreadable; dispatch remaining text once if needed without breaking.
+                  if (idx + 1 < chunks.length) {
+                    const remaining = chunks.slice(idx + 1).join('');
+                    this.assertOwner(owner, revision, driver, targetId);
+                    result = await driver.request('window.action', {
+                      ...resolvedParams,
+                      version: freshObs.version,
+                      ...(matchedEl?.reference ? { ref: matchedEl.reference } : currentRef ? { ref: currentRef } : {}),
+                      value: remaining
+                    });
+                    echoReadbackObservation = undefined;
+                    chunksSent = chunks.length;
+                  }
+                  break;
+                }
+                if (!lastEval.verified) {
+                  // Closed-loop guard: stop immediately without replaying failed chunk.
+                  break;
+                }
+                currentVersion = freshObs.version;
+                if (matchedEl) {
+                  currentRef = matchedEl.reference;
+                  trackedPrior = matchedEl;
+                }
+              }
+              echoVerification = lastEval
+                ? { ...lastEval, chunksSent, totalChunks: chunks.length, expectedLength: fullExpected.length }
+                : { status: 'unverifiable', verified: false, reason: 'ax_value_unavailable' };
+            } else {
+              // set_value with single closed-loop readback
+              const beforeText = priorElement?.text;
+              result = await driver.request('window.action', resolvedParams);
+              if (paceMs > 0) {
+                await new Promise((resolve) => setTimeout(resolve, paceMs));
+              }
+              this.assertOwner(owner, revision, driver, targetId);
+              const freshObs = await this.observe(owner, revision, driver, false);
+              echoReadbackObservation = freshObs;
+              const matchedEl = findMatchingDesktopElement(freshObs, params.ref, priorElement);
+              echoVerification = evaluateDesktopEchoReadback({
+                kind: 'set_value',
+                expectedChunk: fullExpected,
+                fullExpected,
+                beforeText,
+                afterElement: matchedEl,
+                mode: 'single_readback'
+              });
+            }
+          } else {
+            result = await driver.request('window.action', resolvedParams);
+          }
+
+          const verificationFields = {
+            ...(windowVerification ? { windowVerification } : {}),
+            ...(echoVerification ? { echoVerification } : {})
+          };
+
           if (command.observeAfter !== false) {
+            if (echoReadbackObservation) {
+              let feedback: Record<string, unknown> = {
+                actionOutcome: 'completed',
+                observationStatus: 'available',
+                observation: echoReadbackObservation,
+                nextStep: 'use-observation'
+              };
+              this.changed();
+              try { this.assertOwner(owner, revision, driver, targetId); }
+              catch {
+                feedback = {
+                  actionOutcome: 'completed',
+                  observationStatus: 'unavailable',
+                  nextStep: 'observe-or-check-control',
+                  observationError: { code: 'DESKTOP_USER_IN_CONTROL', message: '输入已完成，但控制权已变化；返回的观察不能用于继续操作。' }
+                };
+              }
+              return { ...result as object, ...verificationFields, ...feedback, requiresObservation: feedback.observationStatus !== 'available' };
+            }
             let feedback = await observeAfterAction({
               check: () => this.assertOwner(owner, revision, driver, targetId),
               observe: () => this.observe(owner, revision, driver, false),
               errorCode: 'DESKTOP_OBSERVATION_FAILED',
               invalidate: error => {
-                owner.freshReadRequired = true; owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined;
+                owner.freshReadRequired = true; owner.coordinateVersion = undefined; owner.coordinateGeometry = undefined; owner.lastObservation = undefined;
                 this.recoverReadDriver(owner, revision, error);
                 this.pauseForOperationFailure(owner, revision, error);
               }
@@ -710,7 +896,10 @@ export class DesktopService {
                   observationError: { code: 'DESKTOP_USER_IN_CONTROL', message: '输入已完成，但控制权已变化；返回的观察不能用于继续操作。' } };
               }
             }
-            return { ...result as object, ...feedback, requiresObservation: feedback.observationStatus !== 'available' };
+            return { ...result as object, ...verificationFields, ...feedback, requiresObservation: feedback.observationStatus !== 'available' };
+          }
+          if (Object.keys(verificationFields).length > 0 && result && typeof result === 'object') {
+            result = { ...result as object, ...verificationFields };
           }
         }
       } catch (error) {

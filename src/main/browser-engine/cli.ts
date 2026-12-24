@@ -52,7 +52,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       : { ok: false, code: response.code, error: response.error, recovery: response.recovery, requestId: response.requestId }) + "\n");
   } else if (["observe", "action", "act"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
     ? { ok: true, result: response.data, requestId: response.requestId }
-    : { ok: false, code: response.code, message: response.error, recovery: response.recovery, requestId: response.requestId, partialResult: response.partialResult }) + "\n");
+    : { ok: false, code: response.code, message: response.error, ...(response.details ? { details: response.details } : {}), recovery: response.recovery, requestId: response.requestId, partialResult: response.partialResult }) + "\n");
   else if (command.json || !response.success) process.stdout.write(JSON.stringify(response) + "\n");
   else {
     const data = response.data as any;

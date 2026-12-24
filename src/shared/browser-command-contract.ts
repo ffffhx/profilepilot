@@ -43,7 +43,24 @@ const extension: Record<string, CommandContract> = {
   screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--allow-activate] [--selector CSS] [--container CSS] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前标签页安全截图（支持元素裁剪、上下文留白与 Figma Dev Mode 风格 DOM 红线标注）；独立截图不授权坐标操作。", note: "内置并发抓图互斥、后台冷却保护与休眠/零尺寸/后台长图防崩校验；--redline 基于真实 getBoundingClientRect/getComputedStyle 绘制 CSP 安全 Shadow DOM 标注并在截图后自动清理；--allow-activate 仅在明确授权时经焦点互斥锁短暂切焦并立即恢复。" },
   network: { usage: "network [requests] [--filter URL] [--match GLOB] [--type fetch,xhr] [--method POST] [--status 4xx] [--failed] [--include-headers] [--include-body] [--full] [--capture-bodies] | network request ID | network clear | network har start|stop [PATH]", description: "按 URL/glob 过滤抓取当前标签页网络请求，--include-headers/--include-body/--full 输出状态码、请求/响应体与 x-tt-logid 等响应头。" },
   route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
-  batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），返回每步结果与 console/network 摘要。" },
+  wait: {
+    usage: "wait --settled [--quiet-ms MS] [--max-ms MS] | wait SELECTOR [--visible|--state attached|detached|visible|hidden] [--timeout MS] | wait MS | wait --text TEXT | wait --url PATTERN | wait --fn JS",
+    description: "执行事件驱动有界 settled 等待（监听 DOM 变更、动作触发的 fetch/XHR 与滚动稳定，自动忽略长定时心跳/SSE/WebSocket），或等待元素可见/存在、文本、URL、JS 条件满足。",
+    input: {
+      settled: "布尔值，启用事件驱动有界等待（默认 quietMs=120ms，maxWaitMs=2000ms）",
+      quietMs: "静默窗口毫秒数（20–5000，默认 120）",
+      maxWaitMs: "最大等待上限毫秒数（50–30000，默认 2000）",
+      selector: "CSS 选择器（独立 wait 默认 --state visible；batch 中支持 visible: true 或 state）",
+      visible: "布尔值，等价于 state: 'visible'",
+      state: "attached | detached | visible | hidden",
+      ms: "等待毫秒数（0–30000）",
+      text: "等待页面可见文本包含指定字符串",
+      url: "等待 URL 匹配模式",
+      fn: "等待自定义 JS 表达式返回真值"
+    },
+    example: "wait --settled --quiet-ms 120 --max-ms 2000"
+  },
+  batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），其中 wait 支持 settled:true 与 selector + visible:true / state；返回每步结果与 console/network 摘要。" },
   assert: { usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--overflow-tolerance PX] [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]", description: "一键执行 E2E 页面与调试硬断言；任一断言失败返回非零退出码与结构化失败原因。" },
   record: { usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持一键编排录制 record run（start->steps->encode->cleanup 全链路结构化回执）、HD 高清预设（--quality hd）、高对比点击视觉反馈（--click-feedback）、平滑鼠标轨迹（--cursor）、点击波纹（--ripple）与伴随紧凑 GIF（--gif）。" },
   pointer: { usage: "pointer --params-file POINTER.json", description: "使用带稳定截图的最近 observe version 执行坐标操作。", input: { kind: "click | hover", version: "FROM_OBSERVE", x: "number", y: "number" } },
@@ -89,9 +106,12 @@ const gateway: Record<string, CommandContract> = {
     description: "在当前授权目标执行一键 E2E 断言；失败时返回非零退出码与结构化原因。"
   },
   wait: {
-    usage: "wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | wait --url PATTERN | wait --load load|domcontentloaded|networkidle | wait --fn JS",
-    description: "等待元素状态、毫秒数、可见文本、URL 模式、页面加载状态或自定义 JS 条件满足，返回 {waited: true}。",
+    usage: "wait --settled [--quiet-ms MS] [--max-ms MS] | wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | wait --url PATTERN | wait --load load|domcontentloaded|networkidle | wait --fn JS",
+    description: "执行事件驱动有界 settled 等待（监听 DOM 变更、动作触发的 fetch/XHR 与滚动稳定，忽略长定时心跳/SSE/WebSocket），或等待元素状态、毫秒数、可见文本、URL 模式、页面加载状态或自定义 JS 条件满足。",
     input: {
+      settled: "布尔开关，启用事件驱动有界 settled 等待（默认 quietMs=120ms，maxWaitMs=2000ms）",
+      quietMs: "静默窗口毫秒数（20–5000，默认 120）",
+      maxWaitMs: "最大等待上限毫秒数（50–30000，默认 2000）",
       selector: "CSS 选择器或 @ref（默认 --state visible）",
       state: "attached | detached | visible | hidden",
       ms: "等待毫秒数（上限 300000）",
@@ -100,8 +120,8 @@ const gateway: Record<string, CommandContract> = {
       load: "load | domcontentloaded | networkidle",
       fn: "等待自定义 JS 表达式返回真值"
     },
-    example: "wait '[data-testid=report]' --state visible",
-    note: "超时时间由命令前全局参数 --timeout MS 控制（默认 15000ms）；Extension 路径无独立 wait 命令，请使用 batch 内的 wait 步骤。"
+    example: "wait --settled --quiet-ms 120 --max-ms 2000",
+    note: "超时时间由命令前全局参数 --timeout MS 控制（默认 15000ms）；Extension 与 Gateway 双通道均支持独立 wait --settled。"
   },
   batch: {
     usage: "batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] \"COMMAND\"...",

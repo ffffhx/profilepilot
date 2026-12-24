@@ -12,7 +12,7 @@ import { controlRecovery, type ControlRecovery } from "../../shared/control-reco
 import { writeControlTrace } from "../control-trace";
 
 interface ServiceRecord { version: string; pid: number; port: number; token: string; session: string; root: string }
-export interface EngineResponse { success: boolean; data?: unknown; error?: string; code?: string; recovery?: ControlRecovery; requestId?: string; partialResult?: unknown }
+export interface EngineResponse { success: boolean; data?: unknown; error?: string; code?: string; details?: Record<string, unknown>; recovery?: ControlRecovery; requestId?: string; partialResult?: unknown }
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
@@ -169,6 +169,7 @@ export async function serveEngine(root: string, session: string): Promise<void> 
             const code = (error as EngineError).code || "BROWSER_ENGINE_ERROR";
             failureCode = code;
             return { success: false, error: error instanceof Error ? error.message : String(error), code,
+              ...((error as EngineError)?.details ? { details: (error as EngineError).details } : {}),
               requestId: input.id, recovery: controlRecovery(code, ["observe", "snapshot", "screenshot", "get", "read"].includes(input.command.args[0]) ? { actionOutcome: "not-applicable" } : {}),
               ...((error as any)?.partialResult ? { partialResult: (error as any).partialResult } : {}) };
           } finally {

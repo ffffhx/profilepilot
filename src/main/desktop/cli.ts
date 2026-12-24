@@ -19,9 +19,9 @@ export const desktopCommands: ControlCliCommands = {
   observe: { summary: '读取控件与新的观察版本', options: ['--json', '--session'], required: ['--session'], example: ['observe', '--session', 'TASK'] },
   screenshot: { summary: '保存截图和新观察版本', options: ['--json', '--session', '--output', '--image-only'], required: ['--session'], example: ['screenshot', '--session', 'TASK', '--output', './screen.png'] },
   wait: { summary: '只读等待精确匹配的控件', options: ['--json', '--session', '--name', '--role', '--automation-id', '--text', '--has-action', '--timeout-ms', '--interval-ms'], required: ['--session'], example: ['wait', '--session', 'TASK', '--name', '保存'], notes: ['至少一个匹配条件；timeout-ms 100–20000，interval-ms 100–2000；超时后重新观察。'] },
-  action: { summary: '执行一次动作，等待并返回新观察', options: ['--json', '--session', '--params', '--params-file', '--params-stdin', '--request-id', '--observe', '--no-observe'], required: ['--session'], example: ['action', '--session', 'TASK', '--params-file', './action.json'],
+  action: { summary: '执行一次动作，等待并返回新观察', options: ['--json', '--session', '--params', '--params-file', '--params-stdin', '--request-id', '--observe', '--no-observe', '--verify-window', '--verify-echo', '--expected-app', '--expected-window-title'], required: ['--session'], example: ['action', '--session', 'TASK', '--params-file', './action.json'],
     input: desktopActionJsonSchema(),
-    notes: ['params / params-file / params-stdin 三选一；JSON 例：{"kind":"invoke","ref":"e1","version":"FROM_OBSERVE"}。', '每种 kind 仅接受相关字段；坐标须来自本次截图，ref 与 x/y 不能并用；指针动作可选 coordSpace（"physical" 默认 | "image" | "normalized" 0..1000）。', 'set_value 需 value（允许空串）；type_text 非空最多 512 UTF-16 单元；press_key 需 keys；drag 需 toX/toY；wheel 需非零 delta；scroll 需非 NoAmount(2) 方向。', '动作成功后默认等待 500ms 并获取新版本；--no-observe 跳过。观察失败不表示动作未执行，不能重放动作。'] },
+    notes: ['params / params-file / params-stdin 三选一；JSON 例：{"kind":"invoke","ref":"e1","version":"FROM_OBSERVE"}。', '每种 kind 仅接受相关字段；坐标须来自本次截图，ref 与 x/y 不能并用；指针动作可选 coordSpace（"physical" 默认 | "image" | "normalized" 0..1000）。', 'set_value 需 value（允许空串）；type_text 非空最多 512 UTF-16 单元；press_key 需 keys；drag 需 toX/toY；wheel 需非零 delta；scroll 需非 NoAmount(2) 方向。', '可选闭环校验：--verify-window / expectedWindow 在发送输入前精确核验窗口 ID/PID/进程/标题（不匹配以 DESKTOP_WINDOW_MISMATCH 阻断）；--verify-echo 对 type_text/set_value 启用回显节奏校验（密码/脱敏/不可读 AXValue 自动安全降级，绝不回显明文敏感值）。', '动作成功后默认等待 500ms 并获取新版本；--no-observe 跳过。观察失败不表示动作未执行，不能重放动作。'] },
   receipt: { summary: '只读查询动作回执，不重放', options: ['--json', '--session', '--request-id'], required: ['--session', '--request-id'], example: ['receipt', '--session', 'TASK', '--request-id', 'UUID_FROM_ACTION'] },
   handoff: { summary: '交给用户', options: ['--json', '--session'], required: ['--session'], example: ['handoff', '--session', 'TASK'] },
   resume: { summary: '仅在用户明确交还后恢复原会话', options: ['--json', '--session'], required: ['--session'], example: ['resume', '--session', 'TASK'] },
@@ -43,6 +43,8 @@ export const desktopHelp = `ppilot desktop · 本机桌面控制（Windows / mac
              [--image-only]                      跳过 UIA 控件遍历，只取画面
   action --session TASK --params-file FILE        执行操作（也支持 --params-stdin）
          [--no-observe]                          默认等待 500ms 并回传新的 UIA observation
+         [--verify-window] [--expected-app NAME] [--expected-window-title TITLE]
+         [--verify-echo]                         窗口精确身份闭环校验 / 输入回显校验（密码与不可读控件自动降级，绝不回显敏感值）
   receipt --session TASK --request-id UUID        只读查询已保留回执（会话结束后也可查）
   handoff | resume --session TASK                 交给用户 / 用户明确交还后恢复
   complete | release --session TASK               完成 / 取消控制
@@ -107,8 +109,8 @@ export async function runDesktopCli(rawArgs: string[], request: Request, io: Pic
     const options = new Map<string, string | true>();
     for (let i = 1; i < args.length; i++) {
       const equals = args[i].indexOf('='), key = equals < 0 ? args[i] : args[i].slice(0, equals);
-      if (!['--session', '--window', '--mode', '--output', '--params', '--params-file', '--params-stdin', '--request-id', '--json', '--image-only', '--observe', '--no-observe', '--require-active', '--name', '--role', '--automation-id', '--text', '--has-action', '--timeout-ms', '--interval-ms'].includes(key) || options.has(key)) throw new Error('未知或重复参数：' + key);
-      if (['--json', '--params-stdin', '--image-only', '--observe', '--no-observe', '--require-active'].includes(key)) {
+      if (!['--session', '--window', '--mode', '--output', '--params', '--params-file', '--params-stdin', '--request-id', '--json', '--image-only', '--observe', '--no-observe', '--require-active', '--name', '--role', '--automation-id', '--text', '--has-action', '--timeout-ms', '--interval-ms', '--verify-window', '--verify-echo', '--expected-app', '--expected-window-title'].includes(key) || options.has(key)) throw new Error('未知或重复参数：' + key);
+      if (['--json', '--params-stdin', '--image-only', '--observe', '--no-observe', '--require-active', '--verify-window', '--verify-echo'].includes(key)) {
         if (equals >= 0) throw new Error(key + ' 是布尔开关，不接受值。');
         options.set(key, true);
       } else {
@@ -139,6 +141,25 @@ export async function runDesktopCli(rawArgs: string[], request: Request, io: Pic
         text = Buffer.concat(chunks).toString('utf8');
       }
       params = JSON.parse(text.replace(/^\uFEFF/, ''));
+      if (params && typeof params === 'object' && !Array.isArray(params)) {
+        const merged = { ...(params as Record<string, unknown>) };
+        if (options.has('--verify-window') && merged.verifyWindow === undefined) merged.verifyWindow = true;
+        if (options.has('--verify-echo') && merged.verifyEcho === undefined) merged.verifyEcho = true;
+        if (options.has('--expected-app') || options.has('--expected-window-title')) {
+          const existingExpected =
+            merged.expectedWindow && typeof merged.expectedWindow === 'object' && !Array.isArray(merged.expectedWindow)
+              ? { ...(merged.expectedWindow as Record<string, unknown>) }
+              : {};
+          if (options.has('--expected-app') && existingExpected.process === undefined) {
+            existingExpected.process = String(options.get('--expected-app'));
+          }
+          if (options.has('--expected-window-title') && existingExpected.title === undefined) {
+            existingExpected.title = String(options.get('--expected-window-title'));
+          }
+          merged.expectedWindow = existingExpected;
+        }
+        params = merged;
+      }
     }
     const integerOption = (name: string) => {
       if (!options.has(name)) return undefined;
@@ -169,7 +190,7 @@ export async function runDesktopCli(rawArgs: string[], request: Request, io: Pic
     if (!response.ok) {
       const { code, message, details } = response.error;
       write({ ok: false, code, message, details, requestId: command.requestId, recovery: controlRecovery(code) });
-      return /BAD_REQUEST|INVALID_ARGUMENTS/.test(code) ? 2 : /PLATFORM_UNAVAILABLE|HELPER_MISSING|SERVICE_UNAVAILABLE/.test(code) ? 69 : /BUSY|STALE|CHANGED|ENDED|CONTROL|CONFLICT|UNKNOWN|UNCONFIRMED|LOCKED|UNAVAILABLE|INTERRUPTED|RESPONSE_TOO_LARGE|SCREENSHOT_REQUIRED|FRESH_OBSERVATION_REQUIRED|INPUT_OBSERVER_PENDING|FOCUS_REQUIRED|OCCLUDED|USER_STOPPED|BACKGROUND_TARGET_ACTIVE/.test(code) ? 75 : 1;
+      return /BAD_REQUEST|INVALID_ARGUMENTS/.test(code) ? 2 : /PLATFORM_UNAVAILABLE|HELPER_MISSING|SERVICE_UNAVAILABLE/.test(code) ? 69 : /BUSY|STALE|CHANGED|MISMATCH|ENDED|CONTROL|CONFLICT|UNKNOWN|UNCONFIRMED|LOCKED|UNAVAILABLE|INTERRUPTED|RESPONSE_TOO_LARGE|SCREENSHOT_REQUIRED|FRESH_OBSERVATION_REQUIRED|INPUT_OBSERVER_PENDING|FOCUS_REQUIRED|OCCLUDED|USER_STOPPED|BACKGROUND_TARGET_ACTIVE/.test(code) ? 75 : 1;
     }
     const result = response.data as any;
     if (result?.image?.data) {

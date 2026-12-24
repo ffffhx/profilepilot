@@ -220,10 +220,16 @@ export function computeSnapshotDelta(
 export class EngineReferences {
   private next = randomInt(100000, 900000);
   private refs = new Map<string, { page: Page; locator: Locator }>();
+  private refMeta = new Map<string, { role: string; name: string }>();
   private previousSnapshots = new WeakMap<object, Map<string, { url: string; snapshot: string }>>();
+  private generationSeq = 0;
   version?: string;
-  clear(): void { this.refs.clear(); this.version = undefined; }
+  activeGeneration?: number;
+  clear(): void { this.refs.clear(); this.refMeta.clear(); this.version = undefined; this.activeGeneration = undefined; }
   clearHistory(): void { this.previousSnapshots = new WeakMap(); }
+  candidates(): Array<{ ref: string; role: string; name: string; label: string }> {
+    return [...this.refMeta.entries()].map(([ref, info]) => ({ ref, role: info.role, name: info.name, label: info.name }));
+  }
   async boxes(page: Page): Promise<Array<{ ref: string; x: number; y: number; width: number; height: number }>> {
     const boxes = [];
     for (const [ref, entry] of this.refs) {
@@ -248,6 +254,7 @@ export class EngineReferences {
   ): Promise<{
     snapshot: string;
     version: string;
+    snapshotGeneration: number;
     refs: Record<string, { role: string; name: string }>;
     delta?: boolean;
     changed?: boolean;
@@ -285,10 +292,13 @@ export class EngineReferences {
       const ref = line.match(/\[ref=(e\d+)\]/)?.[1];
       if (ref) {
         const match = line.match(/^\s*-\s+(\S+)(?:\s+"((?:[^"\\]|\\.)*)")?/);
-        metadata[ref] = { role: match?.[1] || "element", name: match?.[2] || "" };
+        const info = { role: match?.[1] || "element", name: match?.[2] || "" };
+        metadata[ref] = info;
+        this.refMeta.set(ref, info);
       }
     }
     this.version = randomUUID();
+    this.activeGeneration = ++this.generationSeq;
     const frameKeyObj = (frame && typeof frame === "object") ? frame : page;
     let byMode = this.previousSnapshots.get(frameKeyObj);
     if (!byMode) {
@@ -309,6 +319,7 @@ export class EngineReferences {
       return {
         snapshot: diff.delta,
         version: this.version,
+        snapshotGeneration: this.activeGeneration,
         refs: metadata,
         delta: true,
         changed: diff.changed,
@@ -316,6 +327,6 @@ export class EngineReferences {
         removed: diff.removed
       };
     }
-    return { snapshot, version: this.version, refs: metadata };
+    return { snapshot, version: this.version, snapshotGeneration: this.activeGeneration, refs: metadata };
   }
 }

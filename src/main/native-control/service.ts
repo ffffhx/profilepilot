@@ -20,7 +20,11 @@ import { observeAfterBrowserAction } from '../browser-action-feedback';
 import { writeScreenshotOutput } from '../screenshot-output';
 import { runBrowserAssertions } from './assert';
 import { normalizeBatchPlan, type BatchStep } from './batch';
+import { executeNativeBrowserAct } from './act';
 import { BrowserTabRecorder, type RecordFormat } from './recorder';
+import { runOrchestratedRecording } from './record-run-orchestrator';
+import { ClickFeedbackController } from '../browser-media/click-feedback';
+import { parseRecordQualityOption, resolveRecordQualityConfig, type RecordQualityPreset } from '../browser-media/record-quality';
 import {
   buildElementCropRectScript,
   buildRedlineCleanupScript,
@@ -38,8 +42,10 @@ interface Session {
   debugFrames?: Map<string,DebugEvent>;
   frameTab?: number;
   recorder?: BrowserTabRecorder;
+  clickFeedback?: ClickFeedbackController;
   recorderTab?: number;
   task: BrowserTask;
+  observationGeneration: number;
   queue: Promise<unknown>;
   epoch: number;
   ending: boolean;
@@ -102,10 +108,11 @@ function resolveServiceTtlMs(params: Record<string, unknown>): number | undefine
 
 /** Keep the complete observation server-side for freshness and effect checks.
  * External callers need refs and values, not duplicated DOM guard internals. */
-export function publicNativeObservation(observation: BrowserObservation): unknown {
+export function publicNativeObservation(observation: BrowserObservation, snapshotGeneration?: number): unknown {
   const { fast, ...result } = observation;
-  if (!fast) return result;
-  return { ...result, fast: { candidates: fast.candidates.map(candidate => {
+  const gen = Number.isSafeInteger(snapshotGeneration) && Number(snapshotGeneration) > 0 ? { snapshotGeneration } : {};
+  if (!fast) return { ...result, ...gen };
+  return { ...result, ...gen, fast: { candidates: fast.candidates.map(candidate => {
     const { ref, role, label, kind, value, checked, multiple, selectedValues, inputType, options, submit, href, offscreen } = candidate;
     const dom = (candidate as DomCandidate).dom;
     const semantics = dom ? { effect: dom.effect, enterEffect: dom.enterEffect, search: dom.search, popup: dom.popup,
@@ -238,6 +245,7 @@ export class NativeControlService {
       this.clearSessionTtl(session);
       session.debug?.suspend('service-closed');
       session.recorder?.suspend('service-closed');
+      void session.clickFeedback?.cleanup();
     }
     this.unsubscribe(); this.extensionUi.close(); this.browserCdp.close(); this.browser.dispose?.();
   }
@@ -332,6 +340,7 @@ export class NativeControlService {
     this.clearSessionTtl(session);
     session.debug?.suspend('ttl-expired');
     session.recorder?.suspend('ttl-expired');
+    void session.clickFeedback?.cleanup();
     this.extensionUi.cancel(sessionId);
     void this.browserCdp.detach(sessionId);
     const cleanup = (async () => {
@@ -469,6 +478,7 @@ export class NativeControlService {
     if (session.debug && (session.debugEpoch !== session.epoch || session.debugTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {session.debug.suspend('control-or-tab-changed');session.debugFrames?.clear();}
     if (session.recorder?.isActive() && (session.recorderTab !== state?.tabId || !next.connected || !next.owned || !next.agent || next.paused)) {
       session.recorder.suspend('control-or-tab-changed');
+      void session.clickFeedback?.cleanup();
     }
     if(!next.connected||!next.owned||!next.agent||next.paused)session.debugFrames?.clear();
     if (previous.generation !== undefined && previous.generation !== next.generation) {
@@ -691,7 +701,7 @@ export class NativeControlService {
       if (params.tabId !== undefined && Number.isSafeInteger(Number(params.tabId))) {
         claimedTabIds.add(Number(params.tabId));
       }
-      const session: Session = { task, queue: Promise.resolve(), epoch: 0, ending: false,
+      const session: Session = { task, observationGeneration: 0, queue: Promise.resolve(), epoch: 0, ending: false,
         controller: params.controller?.trim() || "CLI", source: params.source?.trim() || undefined,
         startedAt: nowIso, lastActivityAt: nowIso, lastActivityMs: now, ttlMs, claimedTabIds, pendingRequests: 0,
         lastMethod: "claim", lastRequestId: command.requestId,
@@ -757,7 +767,7 @@ export class NativeControlService {
         // Invalidate queued resume/actions before awaiting the extension. Keep
         // the reservation until termination succeeds, and allow explicit retry
         // after failure without ever reopening this generation for new work.
-        session.ending = true; session.epoch++; task.observation = undefined; this.clearSessionTtl(session); session.debug?.suspend('session-ended'); session.recorder?.suspend('session-ended');
+        session.ending = true; session.epoch++; task.observation = undefined; this.clearSessionTtl(session); session.debug?.suspend('session-ended'); session.recorder?.suspend('session-ended'); void session.clickFeedback?.cleanup();
         this.extensionUi.cancel(task.sessionId);
         void this.browserCdp.detach(task.sessionId);
         const result = this.activeSessionStorage.run(task.sessionId, async () => {
@@ -776,7 +786,7 @@ export class NativeControlService {
         try { return await result; }
         finally { if (session.termination === result) session.termination = undefined; }
       }
-      if (params.action === "handoff") { session.epoch++; session.control.agent = false; session.debug?.suspend('user-control'); session.recorder?.suspend('user-control'); this.extensionUi.cancel(task.sessionId); void this.browserCdp.detach(task.sessionId); }
+      if (params.action === "handoff") { session.epoch++; session.control.agent = false; session.debug?.suspend('user-control'); session.recorder?.suspend('user-control'); void session.clickFeedback?.cleanup(); this.extensionUi.cancel(task.sessionId); void this.browserCdp.detach(task.sessionId); }
     }
     // Bind permission before joining the service queue. The extension also
     // checks this original token, including if its newer state arrives late.
@@ -830,7 +840,8 @@ export class NativeControlService {
           ? await this.withFocusLock(task.profileId, task.sessionId, runObserve)
           : await runObserve();
         task.observation = observation;
-        return publicNativeObservation(observation);
+        session.observationGeneration++;
+        return publicNativeObservation(observation, session.observationGeneration);
       }
       if (method === "site") return this.browser.siteAdapter(task, params, () => {
         if (session.ending || session.epoch !== epoch || this.sessions.get(task.sessionId) !== session) throw new NativeControlError("NATIVE_USER_IN_CONTROL", "会话已改变，网站适配读取停止。");
@@ -848,8 +859,11 @@ export class NativeControlService {
           observe: () => this.browser.observe(task, false, false),
           invalidate: () => this.browser.resetObservation(task)
         });
-        if (feedback.observation) task.observation = feedback.observation;
-        return { result, ...feedback, observation: feedback.observation ? publicNativeObservation(feedback.observation) : undefined };
+        if (feedback.observation) {
+          task.observation = feedback.observation;
+          session.observationGeneration++;
+        }
+        return { result, ...feedback, observation: feedback.observation ? publicNativeObservation(feedback.observation, session.observationGeneration) : undefined };
       };
       if (method === "dialog") {
         const accept = typeof params.accept === "boolean"
@@ -869,6 +883,24 @@ export class NativeControlService {
               ...(typeof params.promptText === "string" ? { promptText: params.promptText } : {})
             });
         return finishAction(dialogResult);
+      }
+      if (method === "act") {
+        const { result, metadata } = await executeNativeBrowserAct({
+          params,
+          task,
+          getGeneration: () => session.observationGeneration,
+          observeFresh: async () => {
+            const fresh = await this.browser.observe(task, false, false);
+            task.observation = fresh;
+            session.observationGeneration++;
+            return fresh;
+          },
+          checkLiveVisibility: (ref) => this.browser.checkRefVisibility(task, ref),
+          executeAction: (actionPayload) => this.browser.execute(task, actionPayload as any),
+          uploadFiles: (ref, files) => this.browser.uploadFiles(task, ref, files),
+          consumeObservation: () => { task.observation = undefined; }
+        });
+        return { ...metadata, ...await finishAction(result) };
       }
       if (method === "action" || method === "pointer") {
         const resolvedVersion =
@@ -1048,85 +1080,7 @@ export class NativeControlService {
           getDebugSummary: (sinceCursor) => session.debug?.summary({ sinceCursor })
         });
       }
-      if (method === "record") {
-        const recAction = typeof params.action === "string" ? params.action : "status";
-        if (!["start", "stop", "status"].includes(recAction)) {
-          throw new NativeControlError("NATIVE_INVALID_REQUEST", "record 支持 start、stop 或 status。");
-        }
-        const checkRecorder = () => {
-          const now = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId);
-          if (session.ending || this.sessions.get(task.sessionId) !== session || !now?.connected || now.ownerSessionId !== task.sessionId || now.ownership !== "agent" || now.pausedByBrowser) {
-            throw new NativeControlError("NATIVE_USER_IN_CONTROL", "录制已停止；请检查控制状态。");
-          }
-        };
-        if (!session.recorder) {
-          session.recorder = new BrowserTabRecorder({
-            check: checkRecorder,
-            send: (cdpMethod, cdpParams = {}) => {
-              checkRecorder();
-              if (this.browserCdp.has(task.sessionId)) {
-                return this.browserCdp.sendCdp(task.sessionId, cdpMethod, cdpParams);
-              }
-              return this.bridge.request(task.profileId, "cdp", {
-                sessionId: task.sessionId,
-                method: cdpMethod,
-                params: cdpParams,
-                debugCapture: true
-              });
-            }
-          }, path.join(this.root, "native-control-artifacts", task.sessionId));
-        }
-        if (recAction === "status") return session.recorder.status();
-        if (recAction === "start") {
-          session.recorderTab = state.tabId;
-          return session.recorder.start({
-            format: params.format as RecordFormat | undefined,
-            outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
-            fps: params.fps !== undefined ? Number(params.fps) : undefined,
-            quality: params.quality !== undefined ? Number(params.quality) : undefined,
-            maxWidth: params.maxWidth !== undefined ? Number(params.maxWidth) : undefined,
-            maxHeight: params.maxHeight !== undefined ? Number(params.maxHeight) : undefined,
-            maxDurationSec: params.maxDurationSec !== undefined ? Number(params.maxDurationSec) : undefined,
-            cursor: typeof params.cursor === "boolean" ? params.cursor : undefined,
-            ripple: typeof params.ripple === "boolean" ? params.ripple : undefined,
-            gif: typeof params.gif === "boolean" ? params.gif : undefined,
-            gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
-            crisp: typeof params.crisp === "boolean" ? params.crisp : undefined,
-            tabId: state.tabId
-          });
-        }
-        return session.recorder.stop({
-          outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
-          format: params.format as RecordFormat | undefined,
-          gif: typeof params.gif === "boolean" ? params.gif : undefined,
-          gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
-          fallbackFrame: async () => {
-            try {
-              const cap = await this.browser.screenshot(task, { format: "jpeg", quality: 90 });
-              return typeof cap?.data === "string" ? cap.data : undefined;
-            } catch {
-              return undefined;
-            }
-          }
-        });
-      }
-      if (method === "batch") {
-        const plan = normalizeBatchPlan(params, typeof params.bail === "boolean" ? params.bail : undefined);
-        const batchStarted = Date.now();
-        let debugSession: BrowserDebugSession | undefined;
-        let startCursor = 0;
-        if (state.capabilities?.includes("debugCapture")) {
-          try {
-            debugSession = ensureDebugSession();
-            if (!debugSession.status().active) {
-              await debugSession.start(["Network", "Runtime", "Log"]);
-            }
-            startCursor = debugSession.currentSequence();
-          } catch {
-            // Best-effort debug capture; batch steps still run even if debug start is unavailable.
-          }
-        }
-        const stepResults: Array<{ index: number; op: string; ok: boolean; durationMs: number; result?: unknown; error?: string; code?: string }> = [];
+      if (method === "record" || method === "batch") {
         const artifactsDir = path.join(this.root, "artifacts");
         const normalizeRef = (value: unknown) => {
           if (typeof value !== "string" || !value.trim()) {
@@ -1134,7 +1088,11 @@ export class NativeControlService {
           }
           return value.trim().replace(/^@/, "");
         };
-        const runStep = async (step: BatchStep): Promise<{ ok: boolean; result: unknown; error?: string; code?: string }> => {
+        const runBatchStep = async (
+          step: BatchStep,
+          debugSession?: BrowserDebugSession,
+          startCursor = 0
+        ): Promise<{ ok: boolean; result: unknown; error?: string; code?: string }> => {
           if (step.op === "open") {
             const parsedUrl = parseAllowedBrowserUrl(step.url, "open");
             let navResult: any;
@@ -1185,7 +1143,8 @@ export class NativeControlService {
             const wantShot = step.screenshot === true || typeof step.output === "string" || typeof step.path === "string" || typeof step.out === "string";
             const obs = await this.browser.observe(task, wantShot, false, { allowActivate: step.allowActivate === true });
             task.observation = obs;
-            const pub: any = publicNativeObservation(obs);
+            session.observationGeneration++;
+            const pub: any = publicNativeObservation(obs, session.observationGeneration);
             const targetOut = (step.output ?? step.out ?? step.path) as string | undefined;
             if (wantShot && typeof pub?.screenshotDataUrl === "string" && pub.screenshotDataUrl.startsWith("data:image/png;base64,")) {
               const written = await writeScreenshotOutput({
@@ -1280,11 +1239,154 @@ export class NativeControlService {
           throw new NativeControlError("NATIVE_INVALID_REQUEST", `不支持的 batch 步骤：${step.op}`);
         };
 
+        if (method === "record") {
+          const recAction = typeof params.action === "string" ? params.action : "status";
+          if (!["start", "stop", "status", "run"].includes(recAction)) {
+            throw new NativeControlError("NATIVE_INVALID_REQUEST", "record 支持 start、stop、status 或 run。");
+          }
+          const checkRecorder = () => {
+            const now = this.viewStateForSession(this.bridge.states().find(s => s.profileId === task.profileId), task.sessionId);
+            if (session.ending || this.sessions.get(task.sessionId) !== session || !now?.connected || now.ownerSessionId !== task.sessionId || now.ownership !== "agent" || now.pausedByBrowser) {
+              throw new NativeControlError("NATIVE_USER_IN_CONTROL", "录制已停止；请检查控制状态。");
+            }
+          };
+          const recordTransport = {
+            check: checkRecorder,
+            send: (cdpMethod: string, cdpParams: Record<string, unknown> = {}) => {
+              checkRecorder();
+              if (this.browserCdp.has(task.sessionId)) {
+                return this.browserCdp.sendCdp(task.sessionId, cdpMethod, cdpParams);
+              }
+              return this.bridge.request(task.profileId, "cdp", {
+                sessionId: task.sessionId,
+                method: cdpMethod,
+                params: cdpParams,
+                debugCapture: true
+              });
+            }
+          };
+          if (!session.recorder) {
+            session.recorder = new BrowserTabRecorder(recordTransport, path.join(this.root, "native-control-artifacts", task.sessionId));
+          }
+          const fallbackFrame = async () => {
+            try {
+              const cap = await this.browser.screenshot(task, { format: "jpeg", quality: 90 });
+              return typeof cap?.data === "string" ? cap.data : undefined;
+            } catch {
+              return undefined;
+            }
+          };
+          if (recAction === "status") {
+            return { ...session.recorder.status(), clickFeedback: Boolean(session.clickFeedback?.isInstalled()) };
+          }
+          const invalidRec = (msg: string): never => { throw new NativeControlError("NATIVE_INVALID_REQUEST", msg); };
+          const parsedQuality = parseRecordQualityOption(params.quality, invalidRec);
+          const qualityPreset: RecordQualityPreset | undefined =
+            params.qualityPreset === "hd" || params.qualityPreset === "standard"
+              ? params.qualityPreset
+              : parsedQuality.qualityPreset;
+          if (recAction === "run") {
+            const plan = normalizeBatchPlan(params, typeof params.bail === "boolean" ? params.bail : undefined);
+            session.recorderTab = state.tabId;
+            return runOrchestratedRecording({
+              recorder: session.recorder,
+              clickFeedbackTransport: recordTransport,
+              outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
+              format: params.format as RecordFormat | undefined,
+              qualityPreset,
+              quality: parsedQuality.quality,
+              crisp: typeof params.crisp === "boolean" ? params.crisp : undefined,
+              fps: params.fps !== undefined ? Number(params.fps) : undefined,
+              maxWidth: params.maxWidth !== undefined ? Number(params.maxWidth) : undefined,
+              maxHeight: params.maxHeight !== undefined ? Number(params.maxHeight) : undefined,
+              maxDurationSec: params.maxDurationSec !== undefined ? Number(params.maxDurationSec) : undefined,
+              tabId: state.tabId,
+              cursor: typeof params.cursor === "boolean" ? params.cursor : undefined,
+              ripple: typeof params.ripple === "boolean" ? params.ripple : undefined,
+              clickFeedback: typeof params.clickFeedback === "boolean" ? params.clickFeedback : undefined,
+              gif: typeof params.gif === "boolean" ? params.gif : undefined,
+              gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
+              bail: plan.bail,
+              keepTempOnError: params.keepTempOnError === true,
+              fallbackFrame,
+              steps: plan.steps.map((step) => ({
+                label: step.op,
+                execute: () => runBatchStep(step)
+              }))
+            });
+          }
+          if (recAction === "start") {
+            const resolvedQuality = resolveRecordQualityConfig({
+              qualityPreset,
+              crisp: typeof params.crisp === "boolean" ? params.crisp : undefined,
+              fps: params.fps !== undefined ? Number(params.fps) : undefined,
+              quality: parsedQuality.quality,
+              maxWidth: params.maxWidth !== undefined ? Number(params.maxWidth) : undefined,
+              maxHeight: params.maxHeight !== undefined ? Number(params.maxHeight) : undefined
+            });
+            session.recorderTab = state.tabId;
+            const started = await session.recorder.start({
+              format: params.format as RecordFormat | undefined,
+              outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
+              fps: resolvedQuality.fps,
+              quality: resolvedQuality.quality,
+              maxWidth: resolvedQuality.maxWidth,
+              maxHeight: resolvedQuality.maxHeight,
+              maxDurationSec: params.maxDurationSec !== undefined ? Number(params.maxDurationSec) : undefined,
+              cursor: typeof params.cursor === "boolean" ? params.cursor : undefined,
+              ripple: typeof params.ripple === "boolean" ? params.ripple : undefined,
+              gif: typeof params.gif === "boolean" ? params.gif : undefined,
+              gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
+              crisp: resolvedQuality.crisp,
+              tabId: state.tabId
+            });
+            let clickFeedbackInstalled = false;
+            if (params.clickFeedback === true) {
+              session.clickFeedback = new ClickFeedbackController(recordTransport);
+              clickFeedbackInstalled = await session.clickFeedback.install();
+            }
+            return {
+              ...started,
+              qualityPreset: resolvedQuality.qualityPreset,
+              ...(typeof params.clickFeedback === "boolean" ? { clickFeedback: clickFeedbackInstalled } : {})
+            };
+          }
+          try {
+            return await session.recorder.stop({
+              outputPath: typeof params.outputPath === "string" ? params.outputPath : typeof params.path === "string" ? params.path : undefined,
+              format: params.format as RecordFormat | undefined,
+              gif: typeof params.gif === "boolean" ? params.gif : undefined,
+              gifPath: typeof params.gifPath === "string" ? params.gifPath : undefined,
+              fallbackFrame
+            });
+          } finally {
+            const cf = session.clickFeedback;
+            session.clickFeedback = undefined;
+            if (cf) await cf.cleanup().catch(() => {});
+          }
+        }
+
+        const plan = normalizeBatchPlan(params, typeof params.bail === "boolean" ? params.bail : undefined);
+        const batchStarted = Date.now();
+        let debugSession: BrowserDebugSession | undefined;
+        let startCursor = 0;
+        if (state.capabilities?.includes("debugCapture")) {
+          try {
+            debugSession = ensureDebugSession();
+            if (!debugSession.status().active) {
+              await debugSession.start(["Network", "Runtime", "Log"]);
+            }
+            startCursor = debugSession.currentSequence();
+          } catch {
+            // Best-effort debug capture; batch steps still run even if debug start is unavailable.
+          }
+        }
+        const stepResults: Array<{ index: number; op: string; ok: boolean; durationMs: number; result?: unknown; error?: string; code?: string }> = [];
         for (let i = 0; i < plan.steps.length; i++) {
           const step = plan.steps[i];
           const t0 = Date.now();
           try {
-            const outcome = await runStep(step);
+            const outcome = await runBatchStep(step, debugSession, startCursor);
             stepResults.push({
               index: i,
               op: step.op,
@@ -1405,6 +1507,7 @@ export class NativeControlService {
         this.clearSessionTtl(session);
         session.debug?.suspend("extension-reload");
         session.recorder?.suspend("extension-reload");
+        void session.clickFeedback?.cleanup();
         this.extensionUi.cancel(task.sessionId);
         void this.browserCdp.detach(task.sessionId);
         await this.browser.controlWithResult(task, "release", undefined, {

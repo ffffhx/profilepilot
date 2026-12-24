@@ -96,12 +96,41 @@ Additional shared control rules:
 - Complete operations within the current task authorization without repeatedly asking for the same permission. A saved target or mode never grants new permissions or resumes a paused session.
 - Check the actual OS and installed tools. Use discovered IDs/ports and portable `--params-file` JSON input; do not copy fixed macOS paths, shell syntax or personal port tables to Windows.
 
+## Batch & Wait Templates (Extension vs Gateway — incompatible formats)
+
+Do **not** write ad-hoc sleep/`eval` polling loops when waiting for UI readiness or chaining steps. Use native `batch` + `wait`, and match the exact wire format of the active connection — Extension and Gateway use **incompatible** input and result schemas:
+
+- **Extension (`ppilot browser --session TASK batch --file plan.json`)**:
+  - Input: JSON or YAML (`--file`, `--steps`, `--stdin`; `bail` defaults to `true`, pass `--continue-on-error` to keep running after a step failure). Empty `steps` and nested `batch` ops are rejected (`NATIVE_INVALID_REQUEST`, exit `64`). There is **no** standalone Extension `wait` command — use `op: "wait"` inside `batch`.
+  - Verified template (`plan.json`):
+    ```json
+    {"bail":true,"steps":[{"op":"wait","selector":"[data-testid=report]","timeoutMs":8000},{"op":"wait","text":"打分详情","timeoutMs":8000},{"op":"observe"}]}
+    ```
+  - Semantics & error propagation: `wait.selector` checks **DOM existence** (`document.querySelector`), **not** visibility — pair with `wait.text` or `assert --selector ... --visible` when visibility matters. Check top-level `ok`, **numeric** `result.failed` (`> 0` exits `1`), and per-step `result.steps[].ok` (plus `code`/`error`).
+- **Gateway (`ppilot browser --session TASK --cdp PORT` / `ppilot electron --session TASK --cdp PORT`)**:
+  - Input: JSON array of string command arrays via `--json batch --stdin --bail` (or quoted command strings). Passing Extension-style object rows (`{"op":...}`) or nested `batch` is rejected (`BROWSER_INVALID_ARGUMENTS`, exit `64`). `--bail` is opt-in; without it, remaining rows run and any failure still exits `1`.
+  - Verified template:
+    ```sh
+    ppilot browser --session TASK --cdp PORT --json batch --stdin --bail <<'EOF'
+    [["wait","[data-testid=report]","--state","visible"],["wait","--text","打分详情"],["observe"]]
+    EOF
+    ```
+  - Standalone `wait`: `ppilot browser --session TASK --cdp PORT --timeout 8000 wait "[data-testid=report]" --state visible` (supports `--state attached|detached|visible|hidden`, `MS`, `--text`, `--url`, `--load`, `--fn`). Check `ppilot browser --connection gateway batch --help` and `ppilot browser --connection gateway wait --help` anytime.
+  - Semantics & error propagation: check **boolean** `data.failed` (`true` exits `1`) and per-step `data.results[].success` (plus `error` and optional failure `observation`).
+
+| Dimension | Extension (`ppilot browser`) | Gateway (`--cdp PORT` / `ppilot electron`) |
+| --- | --- | --- |
+| Input format | JSON/YAML `{bail, steps:[{op,...}]}` via `batch --file plan.json` | JSON `string[][]` via `--json batch --stdin --bail` |
+| Selector wait | Existence only (`document.querySelector`) | Visibility/state (`--state visible\|attached\|detached\|hidden`, default `visible`) |
+| Standalone `wait` | No (use `batch` step `op: "wait"`) | Yes (`wait SELECTOR\|MS\|--text\|--url\|--load\|--fn`) |
+| Failure check | Numeric `result.failed` (`> 0`) & `steps[].ok` | Boolean `data.failed` & `results[].success` |
+
 ## Verification media (Redline screenshots & annotated recordings)
 
 Both browser routes (`ppilot browser` extension and `ppilot browser --cdp PORT` / `ppilot electron --cdp PORT` Gateway) support built-in UI verification media without touching the OS screen or leaving stray DOM behind:
 
 - **Redline DOM measurement & wide-context screenshots**: Pass `--redline "<CSS selectors or JSON spec>"` (or `--redline-spec-file spec.json`, optional `--redline-title`) with `--container <CSS|@ref>` / `--selector <CSS|@ref>` and `--context-padding <PX>` on `screenshot`. ProfilePilot reads live `getBoundingClientRect()` & `getComputedStyle()` (dimensions, typography, colors, radius, borders, padding, pairwise gaps), renders a CSP-safe Figma Dev Mode style Shadow DOM + SVG redline overlay with non-overlapping callout pills, captures a crisp PNG, removes the overlay in `finally`, and returns structured `redline.measurements` and `redline.gaps`.
-- **Annotated unredacted video & compact GIF recording**: Use `record start --cursor --ripple --gif --fps 12 --out demo.mp4` (add `--crisp` for high-resolution lossless PNG capture) followed by ordinary actions (`click`/`fill`/`pointer`) and `record stop`. Captures strictly from the owned tab via CDP `Page.startScreencast` (never other desktop windows), injects a smooth animated cursor trajectory + high-contrast click ripple that persists across navigations, encodes crisp unredacted H.264 `yuv420p` MP4 plus an optional compact Feishu/Meego-friendly GIF (`--gif [GIF_PATH]`), and cleans up the cursor overlay automatically on stop, suspend, or error. See [ProfilePilot Browser CLI](references/browser-extension.md) and [Gateway connection and Electron apps](references/agent-browser.md) for exact recipes.
+- **Annotated unredacted video, one-shot `record run`, HD preset & compact GIF recording**: Use `record run --out demo.mp4 --quality hd --file flow.yaml` (or `--steps JSON`) for one-shot orchestrated recording (`start -> steps -> encode -> guaranteed cleanup`) with perceptible visual click-feedback enabled by default (`--click-feedback` / `--no-click-feedback`) and structured receipts (`sourceFrameCount`, `outputDurationMs`, `outputPath`, `cleanup`) across success, step failure, cancellation, and encoding failure. Or use `record start --cursor --ripple --quality standard|hd --gif --fps 12 --out demo.mp4` followed by actions and `record stop`. Captures strictly from the owned tab via CDP `Page.startScreencast` (never other desktop windows), encodes crisp unredacted H.264 `yuv420p` MP4 plus optional compact Feishu/Meego-friendly GIF (`--gif [GIF_PATH]`), and cleans up overlays automatically on stop, suspend, cancel, or error. See [ProfilePilot Browser CLI](references/browser-extension.md) and [Gateway connection and Electron apps](references/agent-browser.md) for exact recipes.
 
 ## Installation and saved settings
 

@@ -1,4 +1,5 @@
 import { browserContract } from "./browser-contract";
+import { browserActOperationContract } from "./browser-act-contract";
 
 export type BrowserConnection = "extension" | "gateway";
 interface CommandContract { usage: string; description: string; input?: unknown; example?: string; note?: string; }
@@ -12,6 +13,7 @@ const common: Record<string, CommandContract> = {
   capabilities: { usage: "capabilities [COMMAND]", description: "本地输出当前连接的能力契约；实际准备状态请运行 doctor。" },
   observe: { usage: "observe [--output|--out PNG_PATH] [--allow-activate]", description: "读取当前页面及 version/ref。", input: browserContract.operations.observe, note: "可选截图默认后台安全抓图不抢焦点；失败时检查 partialResult / availability，不得使用旧图片。" },
   action: { usage: "action --params-file ACTION.json | action --params-stdin", description: "使用最近观察的 version/ref 操作；不会自动重放。", input: browserContract.operations.action, example: '{"kind":"click","version":"FROM_OBSERVE","ref":"e1"}' },
+  act: { usage: "act --params-file ACT.json | act --params-stdin", description: "带 observationVersion / snapshotGeneration 与可见性门控的操作；仅在确认未执行的前置失败时最多执行一次有界重定位，未知结果绝不重放。", input: browserActOperationContract, example: '{"kind":"click","observationVersion":"FROM_OBSERVE","ref":"e1"}' },
   open: { usage: "open URL", description: "在当前任务页打开 HTTP/HTTPS、chrome-extension:// 或 chrome:// 地址。" },
   doctor: { usage: "doctor", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展连接返回 connectionDiagnostics 历史证据和日志路径。离线时从扩展弹窗导出连接诊断；无法读取版本不表示需要更新，缺少日志不表示崩溃。" },
   readiness: { usage: "readiness", description: "只读检查当前路由的连接与控制准备状态。", note: "扩展离线或尚未上报时，版本与能力尚无法确认；不据此判定需要更新。" },
@@ -36,7 +38,7 @@ const extension: Record<string, CommandContract> = {
   route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
   batch: { usage: "batch [--file PATH|--steps JSON|--stdin|PATH_OR_JSON] [--bail|--continue-on-error]", description: "单次进程调用按序执行 JSON/YAML 动作序列（open/wait/observe/click/fill/press/scroll/screenshot/assert/route/network/eval），返回每步结果与 console/network 摘要。" },
   assert: { usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--overflow-tolerance PX] [--text STR] [--not-text STR] [--selector CSS] [--visible] [--url PAT] [--title STR]", description: "一键执行 E2E 页面与调试硬断言；任一断言失败返回非零退出码与结构化失败原因。" },
-  record: { usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与伴随紧凑 GIF（--gif）。" },
+  record: { usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]", description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏（绝不录到用户其他桌面窗口）；支持一键编排录制 record run（start->steps->encode->cleanup 全链路结构化回执）、HD 高清预设（--quality hd）、高对比点击视觉反馈（--click-feedback）、平滑鼠标轨迹（--cursor）、点击波纹（--ripple）与伴随紧凑 GIF（--gif）。" },
   pointer: { usage: "pointer --params-file POINTER.json", description: "使用带稳定截图的最近 observe version 执行坐标操作。", input: { kind: "click | hover", version: "FROM_OBSERVE", x: "number", y: "number" } },
   "wait-control": { usage: "wait-control [--timeout MILLISECONDS]", description: "等待原任务的控制状态变化；不会自动 resume。" }
 };
@@ -46,9 +48,9 @@ const gateway: Record<string, CommandContract> = {
   snapshot: { usage: "snapshot [-i] [-c] [--delta] [-d DEPTH] [-s SELECTOR]", description: "读取当前目标的结构化元素引用；-i 保留含可交互后代的地标/容器结构，--delta 返回与上一次快照的紧凑差异。" },
   screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前页面截图；支持 --annotate 引用标注、元素裁剪+留白（--selector/--container/--context-padding）与基于真实 DOM 的 Figma 风格红线测量标注（--redline），截图后自动清理覆盖层。" },
   record: {
-    usage: "record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]",
-    description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏；支持平滑鼠标轨迹（--cursor）、高对比点击波纹（--ripple）、H.264 yuv420p MP4 与可选紧凑 GIF（--gif），停止或异常时自动清理覆盖层。",
-    input: { action: "start | stop | status", format: "mp4 | webm | gif | frames", fps: "1–30", cursor: "boolean", ripple: "boolean", gif: "boolean | path", crisp: "boolean" }
+    usage: "record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]",
+    description: "基于目标标签页 CDP Screencast 的高清无打码隔离录屏；支持一键编排录制 record run（自动 start->steps->encode->cleanup 并输出含 sourceFrameCount/outputDurationMs/outputPath/cleanup 的结构化回执）、HD 高清预设（--quality hd）、高对比点击视觉反馈（--click-feedback）、平滑鼠标轨迹（--cursor）与可选紧凑 GIF（--gif）。",
+    input: { action: "start | stop | status | run", format: "mp4 | webm | gif | frames", quality: "standard | hd | 10..100", fps: "1–30", clickFeedback: "boolean", cursor: "boolean", ripple: "boolean", gif: "boolean | path", crisp: "boolean" }
   },
   read: {
     usage: "read [--query TEXT] [--cursor N] [--limit N] [--text-limit N] | read --params-file READ.json",
@@ -78,6 +80,33 @@ const gateway: Record<string, CommandContract> = {
   assert: {
     usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--not-text STR] [--selector CSS] [--url PAT] [--title STR]",
     description: "在当前授权目标执行一键 E2E 断言；失败时返回非零退出码与结构化原因。"
+  },
+  wait: {
+    usage: "wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | wait --url PATTERN | wait --load load|domcontentloaded|networkidle | wait --fn JS",
+    description: "等待元素状态、毫秒数、可见文本、URL 模式、页面加载状态或自定义 JS 条件满足，返回 {waited: true}。",
+    input: {
+      selector: "CSS 选择器或 @ref（默认 --state visible）",
+      state: "attached | detached | visible | hidden",
+      ms: "等待毫秒数（上限 300000）",
+      text: "等待匹配文本可见",
+      url: "等待 URL 匹配模式",
+      load: "load | domcontentloaded | networkidle",
+      fn: "等待自定义 JS 表达式返回真值"
+    },
+    example: "wait '[data-testid=report]' --state visible",
+    note: "超时时间由命令前全局参数 --timeout MS 控制（默认 15000ms）；Extension 路径无独立 wait 命令，请使用 batch 内的 wait 步骤。"
+  },
+  batch: {
+    usage: "batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] \"COMMAND\"...",
+    description: "单次进程调用按序执行命令数组（如 [[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]），返回 {results, failed}；任一步失败时整体退出码非零。",
+    input: {
+      stdin: "JSON 二维字符串数组（1–100 条命令）；不接受 Extension 的对象数组格式",
+      commands: "可选位置命令字符串列表",
+      bail: "可选布尔开关，遇首错立即中止",
+      observeEach: "可选布尔开关，每步后均返回观察"
+    },
+    example: "--json batch --stdin --bail <<< '[[\"wait\",\"[data-testid=report]\",\"--state\",\"visible\"],[\"wait\",\"--text\",\"打分详情\"],[\"observe\"]]'",
+    note: "Gateway batch 返回 {success, data:{results:[{command,success,data|error}], failed:boolean}}（与 Extension 的 steps[].ok 和数值 result.failed 不同）；不得切换连接/会话或嵌套 batch。"
   },
   debug: {
     usage: "debug [start|status|stop] [--domains Network,Runtime,Log,Performance]",

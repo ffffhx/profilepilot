@@ -11,7 +11,7 @@ import { COMMON_BROWSER_ACTIONS } from "../../shared/browser-contract";
 function traceReceipt(response: { success?: boolean; requestId?: string; code?: string; recovery?: unknown }, args: string[] = []): void {
   if (process.env.PROFILEPILOT_CONTROL_TRACE_FD !== "3") return;
   try {
-    const kind = args[0] === "action" ? JSON.parse(args[2]).kind : args[0];
+    const kind = args[0] === "action" || args[0] === "act" ? JSON.parse(args[2]).kind : args[0];
     const actionKind = (COMMON_BROWSER_ACTIONS as readonly string[]).includes(kind) ? kind : undefined;
     writeSync(3, JSON.stringify({ ok: response.success, requestId: response.requestId,
       code: response.code, recovery: response.recovery, actionKind }) + "\n");
@@ -37,9 +37,16 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       ...(command.args.includes("--observe-each") ? ["--observe-each"] : [])
     ];
   }
+  if (command.args[0] === "record" && command.args[1] === "run" && command.args.includes("--stdin")) {
+    command.args = [
+      ...command.args.filter(arg => arg !== "--stdin"),
+      "--steps",
+      readFileSync(0, "utf8")
+    ];
+  }
   const response = await sendEngineCommand(command);
   traceReceipt(response, command.args);
-  if (["observe", "action"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
+  if (["observe", "action", "act"].includes(command.args[0])) process.stdout.write(JSON.stringify(response.success
     ? { ok: true, result: response.data, requestId: response.requestId }
     : { ok: false, code: response.code, message: response.error, recovery: response.recovery, requestId: response.requestId, partialResult: response.partialResult }) + "\n");
   else if (command.json || !response.success) process.stdout.write(JSON.stringify(response) + "\n");
@@ -49,7 +56,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     const value = data?.actionOutcome ? data : data?.snapshot ?? data?.text ?? data?.title ?? data?.url ?? data?.path ?? data?.result ?? data;
     process.stdout.write((typeof value === "string" ? value : JSON.stringify(value)) + "\n");
   }
-  return response.success ? (response.data as any)?.failed ? 1 : 0 : response.code === "BROWSER_INVALID_ARGUMENTS" ? 64 : 1;
+  const data = response.data as any;
+  if (command.args[0] === "record" && command.args[1] === "run" && data && data.ok === false) {
+    return data.status === "cancelled" ? 130 : 1;
+  }
+  return response.success ? data?.failed ? 1 : 0 : response.code === "BROWSER_INVALID_ARGUMENTS" ? 64 : 1;
 }
 if (require.main === module) {
   void main().then(code => { process.exitCode = code; }).catch(error => {

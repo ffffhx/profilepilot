@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { EngineError, type EngineCommand, required, option, has, positiveNumber, splitCommand, parseEngineCommand } from "./arguments";
 import { EngineReferences } from "./snapshot";
+import { executeEngineBrowserAct } from "./act";
 import { EngineTransport } from "./transport";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
 import { BrowserDebugSession } from '../browser-debug/session';
@@ -12,6 +13,10 @@ import { parseDebugArgs } from '../browser-debug/arguments';
 import { observeAfterBrowserAction } from '../browser-action-feedback';
 import { runBrowserAssertions } from '../native-control/assert';
 import { BrowserTabRecorder, isFfmpegAvailable, type RecordFormat } from '../native-control/recorder';
+import { runOrchestratedRecording } from '../native-control/record-run-orchestrator';
+import { ClickFeedbackController } from '../browser-media/click-feedback';
+import { parseGatewayRecordSteps, parseRecordCliArgs } from '../browser-media/record-cli-args';
+import { resolveRecordQualityConfig } from '../browser-media/record-quality';
 import { splitLongFlag } from '../cli-flag-parser';
 import {
   buildElementCropRectScript,
@@ -23,7 +28,7 @@ import {
   type RedlineRect
 } from '../browser-media/redline';
 
-const OBSERVE_AFTER_COMMAND = new Set(['action', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
+const OBSERVE_AFTER_COMMAND = new Set(['action', 'act', 'open', 'goto', 'navigate', 'back', 'forward', 'reload',
   'click', 'dblclick', 'hover', 'focus', 'fill', 'type', 'check', 'uncheck', 'select', 'scrollintoview',
   'scrollinto', 'upload', 'press', 'key', 'keyboard', 'scroll', 'drag']);
 
@@ -42,6 +47,120 @@ export interface EngineDialogRecord {
   seq: number;
 }
 
+/**
+ * A page in a background, occluded or minimized window is hidden and never runs
+ * requestAnimationFrame. Playwright's "stable" actionability check waits on animation
+ * frames, so click/hover/check time out there even though input still reaches the page
+ * (the engine connects with noDefaults, which leaves focus emulation off on purpose).
+ * For a hidden page, confirm the element is visible and enabled without animation frames
+ * and skip the remaining actionability checks. Visible pages keep Playwright's behaviour.
+ */
+export async function hiddenPagePointerOptions(
+  page: Pick<Page, "evaluate">,
+  locator: Pick<Locator, "isVisible" | "isEnabled">
+): Promise<{ force?: true }> {
+  try {
+    const hidden = await page.evaluate(() => document.visibilityState !== "visible");
+    if (!hidden) return {};
+    if (!(await locator.isVisible()) || !(await locator.isEnabled())) return {};
+    return { force: true };
+  } catch {
+    return {};
+  }
+}
+const HIDDEN_INPUT_PROBE_TIMEOUT_MS = 1000;
+/**
+ * Skipping actionability checks removes the timeout that used to reveal a page that cannot be
+ * clicked: when the whole browser application is hidden (macOS Hide, `open -j`), Chromium still
+ * delivers injected mouse moves but drops button presses, so a forced click would return success
+ * while the page saw nothing. Count trusted pointer events in the element's window around the
+ * action and fail with BROWSER_PAGE_INPUT_UNAVAILABLE when the expected kind never arrived.
+ *
+ * - `expect: "press"` (click, dblclick, check, uncheck) needs a pointerdown or mousedown.
+ * - `expect: "move"` (hover) needs any pointer event.
+ * - `judgeSuccess: false` only explains a failed action. check/uncheck verify the resulting state
+ *   themselves and send no input at all when the element is already in the requested state.
+ * If the element or its document is gone afterwards the page reacted (navigation, re-render) and
+ * the action result stands.
+ */
+export async function verifyHiddenPageInput<T>(
+  locator: Pick<Locator, "evaluate">,
+  action: () => Promise<T>,
+  options: { expect?: "press" | "move"; judgeSuccess?: boolean } = {}
+): Promise<T> {
+  const expect = options.expect ?? "press";
+  const armed = await locator.evaluate((element: Element) => {
+    const view = element.ownerDocument.defaultView as any;
+    if (!view) return false;
+    view.__ppilotInputProbe?.off();
+    const press = ["pointerdown", "mousedown"];
+    const types = [...press, "pointermove", "mousemove", "mouseover"];
+    const probe = {
+      press: 0,
+      move: 0,
+      on(event: Event) { if (!event.isTrusted) return; if (press.includes(event.type)) probe.press += 1; else probe.move += 1; },
+      off() { for (const type of types) view.removeEventListener(type, probe.on, true); delete view.__ppilotInputProbe; }
+    };
+    for (const type of types) view.addEventListener(type, probe.on, true);
+    view.__ppilotInputProbe = probe;
+    return true;
+  }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => false);
+  let result: T | undefined;
+  let failure: { error: unknown } | undefined;
+  try { result = await action(); } catch (error) { failure = { error }; }
+  if (armed) {
+    const seen = await locator.evaluate((element: Element) => {
+      const probe = (element.ownerDocument.defaultView as any)?.__ppilotInputProbe;
+      if (!probe) return null;
+      probe.off();
+      return { press: probe.press as number, move: probe.move as number };
+    }, undefined, { timeout: HIDDEN_INPUT_PROBE_TIMEOUT_MS }).catch(() => null);
+    const received = !seen || (expect === "press" ? seen.press > 0 : seen.press + seen.move > 0);
+    if (!received && (failure || options.judgeSuccess !== false)) {
+      throw new EngineError(
+        "The page did not receive the pointer input: its browser window is hidden (application hidden or minimized), so the action had no effect. Show the browser window, or act through eval (element.click()) or focus plus press, then read the page to confirm.",
+        "BROWSER_PAGE_INPUT_UNAVAILABLE"
+      );
+    }
+  }
+  if (failure) throw failure.error;
+  return result as T;
+}
+/**
+ * Add a saved storage state to a context without clearing what is already there: cookies are
+ * upserted by name/domain/path and localStorage keys are set per origin. Other cookies, other
+ * keys and IndexedDB stay untouched.
+ */
+export async function mergeStorageState(
+  context: Pick<BrowserContext, "addCookies" | "newPage">,
+  state: { cookies: any[]; origins: Array<{ origin?: unknown; localStorage?: unknown }> }
+): Promise<{ cookies: number; origins: number; originsSkipped: string[] }> {
+  if (state.cookies.length) await context.addCookies(state.cookies);
+  let origins = 0;
+  const originsSkipped: string[] = [];
+  for (const entry of state.origins) {
+    const origin = typeof entry.origin === "string" ? entry.origin : "";
+    const items = Array.isArray(entry.localStorage)
+      ? entry.localStorage.filter((item: any) => item && typeof item.name === "string" && typeof item.value === "string")
+      : [];
+    if (!items.length) continue;
+    if (!/^https?:\/\//.test(origin)) { originsSkipped.push(origin); continue; }
+    let page: Page | undefined;
+    try {
+      page = await context.newPage();
+      // Serve an empty document for the origin so its localStorage is reachable without loading the site.
+      await page.route("**/*", route => route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title></title>" }));
+      await page.goto(origin, { waitUntil: "commit" });
+      await page.evaluate((pairs: Array<{ name: string; value: string }>) => { for (const pair of pairs) localStorage.setItem(pair.name, pair.value); }, items);
+      origins += 1;
+    } catch {
+      originsSkipped.push(origin);
+    } finally {
+      await page?.close().catch(() => undefined);
+    }
+  }
+  return { cookies: state.cookies.length, origins, originsSkipped };
+}
 export function commandNeedsObservation(args: string[]): boolean {
   if (OBSERVE_AFTER_COMMAND.has(args[0])) return true;
   if (args[0] === 'dialog') return ['accept', 'dismiss'].includes(args[1]);
@@ -89,17 +208,18 @@ export class BrowserEngine {
   private debugTarget?: string;
   private debugAllowed = true;
   private recorder?: BrowserTabRecorder;
+  private clickFeedback?: ClickFeedbackController;
   private recordSessionId?: string;
   private recordTarget?: string;
   private viewportSessions = new Map<Page, string>();
   private controlEpoch = 0;
-  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed'); }
+  invalidateReferences(): void { this.controlEpoch++; this.references.clear(); this.debugAllowed=false;this.debug?.suspend('control-changed');this.recorder?.suspend('control-changed');void this.clickFeedback?.cleanup(); }
 
   async disconnect(): Promise<void> {
     this.controlEpoch++;
     this.connectionStage = "disconnected";
     this.debug?.suspend('disconnected');this.debug=undefined;this.debugSessionId=undefined;this.debugTarget=undefined;this.debugAllowed=false;
-    this.recorder?.suspend('disconnected');this.recorder=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
+    this.recorder?.suspend('disconnected');this.recorder=undefined;void this.clickFeedback?.cleanup();this.clickFeedback=undefined;this.recordSessionId=undefined;this.recordTarget=undefined;
     this.viewportSessions.clear();
     const browser = this.browser;
     this.browser = undefined; this.context = undefined; this.page = undefined; this.frame = undefined;
@@ -211,6 +331,9 @@ export class BrowserEngine {
   }
   private async detachRecorder(reason?: string): Promise<void> {
     if (reason) this.recorder?.suspend(reason);
+    const cf = this.clickFeedback;
+    this.clickFeedback = undefined;
+    if (cf) await cf.cleanup().catch(() => {});
     const id = this.recordSessionId;
     this.recordSessionId = undefined;
     this.recordTarget = undefined;
@@ -372,6 +495,7 @@ export class BrowserEngine {
     switch (verb) {
       case "observe": return this.observeCommon(args);
       case "action": return this.actionCommon(args);
+      case "act": return this.actCommon(args);
       case "open": case "goto": case "navigate": {
         const url = arg(0, "URL");
         await frame.goto(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : `https://${url}`, { waitUntil: "domcontentloaded" });
@@ -425,7 +549,7 @@ export class BrowserEngine {
           this.frame = selected; this.references.clear(); return { frame: selected.name(), url: selected.url() };
         }
       case "screenshot": return this.screenshot(args);
-      case "record": return this.record(args);
+      case "record": return this.record(args, command);
       case "pdf": {
         const destination = path.resolve(arg(0, "PDF path")); await mkdir(path.dirname(destination), { recursive: true });
         await page.pdf({ path: destination, printBackground: true }); return { path: destination };
@@ -535,7 +659,7 @@ export class BrowserEngine {
     if (output && image) await writeFile(output, image, { mode: 0o600 });
     const pendingDialog = this.pendingDialogInfo(page);
     const lastDialog = this.lastDialogInfo(page);
-    const observation = { version: observed.version, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
+    const observation = { version: observed.version, snapshotGeneration: observed.snapshotGeneration, at, url: frame.url(), title: await page.title(), snapshot: observed.snapshot,
       fast: { candidates: Object.entries(observed.refs).map(([ref, item]) => ({ ref, role: item.role, label: item.name,
         kind: ["textbox", "searchbox", "spinbutton"].includes(item.role) ? "fill" : item.role === "combobox" ? "select" : "click" })) },
       availability: { dom: { status: "available", observedAt: at },
@@ -730,6 +854,14 @@ export class BrowserEngine {
         throw new EngineError("pointer expects click, dblclick, move, down, up, wheel or drag", "BROWSER_INVALID_ARGUMENTS");
     }
   }
+  private async actCommon(args: string[]) {
+    return executeEngineBrowserAct({
+      args,
+      references: this.references,
+      current: () => this.current(),
+      interact: (locator, verb, verbArgs) => this.interact(locator, verb, verbArgs)
+    });
+  }
   private async actionCommon(args: string[]) {
     const action = parseCommonBrowserAction(JSON.parse(required(option(args, "--params"), "--params")));
     if (!this.references.version || action.version !== this.references.version) throw new EngineError("动作未执行：version 已失效，请重新 observe。", "BROWSER_STALE_REF");
@@ -763,24 +895,31 @@ export class BrowserEngine {
   }
   private async interact(locator: Locator, verb: string, args: string[]): Promise<any> {
     const recActive = Boolean(this.recorder?.hasPointerOverlay());
+    const pointer = ["click", "dblclick", "hover", "check", "uncheck"].includes(verb)
+      ? await hiddenPagePointerOptions(this.current().page, locator)
+      : {};
+    // On a hidden page the forced action is verified: no trusted pointer event means it never arrived.
+    const act = <T>(run: () => Promise<T>): Promise<T> => pointer.force
+      ? verifyHiddenPageInput(locator, run, { expect: verb === "hover" ? "move" : "press", judgeSuccess: verb !== "check" && verb !== "uncheck" })
+      : run();
     switch (verb) {
       case "click":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
         if (has(args, "--new-tab")) {
-          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), locator.click({ modifiers: [process.platform === "darwin" ? "Meta" : "Control"] })]);
+          const [popup] = await Promise.all([this.current().context.waitForEvent("page"), act(() => locator.click({ ...pointer, modifiers: [process.platform === "darwin" ? "Meta" : "Control"] }))]);
           await this.select(popup); return { url: popup.url() };
         }
-        await locator.click();
+        await act(() => locator.click(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "dblclick":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.dblclick();
+        await act(() => locator.dblclick(pointer));
         if (recActive) await this.current().page.waitForTimeout(140);
         break;
       case "hover":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
-        await locator.hover();
+        await act(() => locator.hover(pointer));
         break;
       case "focus":
         if (recActive) await this.animateLocatorForRecording(locator, "move");
@@ -796,12 +935,12 @@ export class BrowserEngine {
         break;
       case "check":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.check();
+        await act(() => locator.check(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "uncheck":
         if (recActive) await this.animateLocatorForRecording(locator, "click");
-        await locator.uncheck();
+        await act(() => locator.uncheck(pointer));
         if (recActive) await this.current().page.waitForTimeout(120);
         break;
       case "select": {
@@ -1224,120 +1363,32 @@ export class BrowserEngine {
         : {})
     };
   }
-  private async record(args: string[]): Promise<any> {
+  private async record(args: string[], parentCommand?: EngineCommand): Promise<any> {
     const { page } = this.current();
     const invalid: (message: string) => never = (message: string) => { throw new EngineError(message, "BROWSER_INVALID_ARGUMENTS"); };
-    const rest = [...args];
-    const sub = rest.length && !rest[0].startsWith("-") ? rest.shift()! : "status";
-    if (!["start", "stop", "status"].includes(sub)) {
-      invalid("record expects start, stop or status");
-    }
-
-    let outputArg: string | undefined;
-    let positionalPath: string | undefined;
-    let format: RecordFormat | undefined;
-    let fps: number | undefined;
-    let quality: number | undefined;
-    let maxWidth: number | undefined;
-    let maxHeight: number | undefined;
-    let maxDurationSec: number | undefined;
-    let cursor: boolean | undefined;
-    let ripple: boolean | undefined;
-    let gif: boolean | undefined;
-    let gifPath: string | undefined;
-    let crisp: boolean | undefined;
-
-    while (rest.length) {
-      const arg = rest.shift()!;
-      const parsed = splitLongFlag(arg);
-      if (!parsed) {
-        if (arg.startsWith("-")) invalid(`Unsupported record option: ${arg}`);
-        if (positionalPath !== undefined) invalid(`Unexpected extra record argument: ${arg}`);
-        positionalPath = arg;
-        continue;
-      }
-      const key = parsed.flag;
-      const takeVal = (label = key): string => {
-        const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
-        if (val === undefined || !val.length) invalid(`${label} requires a value`);
-        return val;
-      };
-      const requireBool = () => {
-        if (parsed.hasInlineValue) invalid(`${key} does not take a value`);
-      };
-      if (key === "--output" || key === "--out") {
-        if (outputArg !== undefined) invalid("Do not specify both --output and --out");
-        outputArg = takeVal();
-      } else if (key === "--format") {
-        format = takeVal() as RecordFormat;
-      } else if (key === "--fps") {
-        fps = Number(takeVal());
-      } else if (key === "--quality") {
-        quality = Number(takeVal());
-      } else if (key === "--max-width") {
-        maxWidth = Number(takeVal());
-      } else if (key === "--max-height") {
-        maxHeight = Number(takeVal());
-      } else if (key === "--max-duration") {
-        maxDurationSec = Number(takeVal());
-      } else if (key === "--cursor") {
-        requireBool(); cursor = true;
-      } else if (key === "--no-cursor") {
-        requireBool(); cursor = false;
-      } else if (key === "--ripple") {
-        requireBool(); ripple = true;
-      } else if (key === "--no-ripple") {
-        requireBool(); ripple = false;
-      } else if (key === "--crisp") {
-        requireBool(); crisp = true;
-      } else if (key === "--gif") {
-        gif = true;
-        if (parsed.hasInlineValue) {
-          if (!parsed.inlineValue) invalid("--gif path cannot be empty");
-          gifPath = parsed.inlineValue;
-        } else if (rest.length && !rest[0].startsWith("-")) {
-          gifPath = rest.shift()!;
-        }
-      } else {
-        invalid(`Unsupported record option: ${arg}`);
-      }
-    }
-
-    if (outputArg !== undefined && positionalPath !== undefined) {
-      invalid("Do not specify both positional record output path and --output/--out");
-    }
-    const outputPath = outputArg || positionalPath;
+    const parsed = parseRecordCliArgs(args, { defaultAction: "status", onError: invalid });
+    const sub = parsed.action;
 
     if (sub === "status") {
       if (!this.recorder) {
         const ffmpeg = isFfmpegAvailable();
         return {
-          active: false,
-          tabIsolated: true,
-          unredacted: true,
-          cursor: false,
-          ripple: false,
-          gif: false,
-          frameCount: 0,
-          droppedFrames: 0,
-          bytes: 0,
-          durationMs: 0,
-          ffmpegAvailable: ffmpeg.available
+          active: false, tabIsolated: true, unredacted: true,
+          cursor: false, ripple: false, clickFeedback: false, gif: false,
+          frameCount: 0, droppedFrames: 0, bytes: 0, durationMs: 0, ffmpegAvailable: ffmpeg.available
         };
       }
-      return this.recorder.status();
+      return { ...this.recorder.status(), clickFeedback: Boolean(this.clickFeedback?.isInstalled()) };
     }
 
-    if (sub === "start") {
+    const createRecorderSession = async () => {
       if (this.recorder?.isActive()) {
         invalid("Recording is already active for this session; run record stop first.");
       }
       if (!this.selectedTargetId) {
         throw new EngineError("No active page target available for recording.", "BROWSER_TARGET_UNAVAILABLE");
       }
-      if (this.recordSessionId) {
-        await this.detachRecorder();
-      }
+      if (this.recordSessionId) await this.detachRecorder();
       const sessionId = await this.transport!.attachDebug(this.selectedTargetId);
       this.recordSessionId = sessionId;
       this.recordTarget = this.selectedTargetId;
@@ -1347,31 +1398,109 @@ export class BrowserEngine {
           throw new EngineError("Recording session detached", "BROWSER_DISCONNECTED");
         }
       };
+      const transport = {
+        check: transportCheck,
+        send: (cdpMethod: string, cdpParams: Record<string, unknown> = {}) => {
+          transportCheck();
+          return this.transport!.request(cdpMethod, cdpParams, sessionId);
+        }
+      };
       this.recorder = new BrowserTabRecorder(
-        {
-          check: transportCheck,
-          send: (cdpMethod, cdpParams = {}) => {
-            transportCheck();
-            return this.transport!.request(cdpMethod, cdpParams, sessionId);
-          }
-        },
+        transport,
         this.artifactsDir || path.join(os.tmpdir(), "profilepilot-recordings")
       );
+      return { recorder: this.recorder, transport };
+    };
+
+    const fallbackFrame = async () => {
       try {
-        return await this.recorder.start({
-          format,
-          outputPath,
-          fps,
-          quality,
-          maxWidth,
-          maxHeight,
-          maxDurationSec,
-          cursor,
-          ripple,
-          gif,
-          gifPath,
-          crisp
+        const buf = await page.screenshot({ type: "jpeg", quality: 90 });
+        return buf.toString("base64");
+      } catch {
+        return undefined;
+      }
+    };
+
+    if (sub === "run") {
+      const { commands: rawRows, bail } = parseGatewayRecordSteps(parsed, invalid);
+      const sessionName = parentCommand?.session || "default";
+      const timeoutVal = String(parentCommand?.timeout || this.timeout);
+      const commands = rawRows.map((row) => parseEngineCommand(["--session", sessionName, "--timeout", timeoutVal, ...row]));
+      if (commands.some((item) => item.session !== sessionName || item.endpoint || ["connect", "close", "quit", "exit", "batch", "record"].includes(item.args[0]))) {
+        invalid("record run steps cannot switch connections, sessions, lifecycle, or nest batch/record.");
+      }
+      const { recorder, transport } = await createRecorderSession();
+      this.batchDepth += 1;
+      try {
+        return await runOrchestratedRecording({
+          recorder,
+          clickFeedbackTransport: transport,
+          outputPath: parsed.outputPath,
+          format: parsed.format,
+          qualityPreset: parsed.qualityPreset,
+          quality: parsed.quality,
+          crisp: parsed.crisp,
+          fps: parsed.fps,
+          maxWidth: parsed.maxWidth,
+          maxHeight: parsed.maxHeight,
+          maxDurationSec: parsed.maxDurationSec,
+          cursor: parsed.cursor,
+          ripple: parsed.ripple,
+          clickFeedback: parsed.clickFeedback,
+          gif: parsed.gif,
+          gifPath: parsed.gifPath,
+          bail,
+          keepTempOnError: parsed.keepTempOnError,
+          fallbackFrame,
+          onSessionClose: () => this.detachRecorder(),
+          steps: commands.map((item) => ({
+            label: item.args.join(" "),
+            execute: async () => {
+              const data = await this.execute(item);
+              return { ok: true, result: data };
+            }
+          }))
         });
+      } finally {
+        this.batchDepth = Math.max(0, this.batchDepth - 1);
+      }
+    }
+
+    if (sub === "start") {
+      const resolvedQuality = resolveRecordQualityConfig({
+        qualityPreset: parsed.qualityPreset,
+        crisp: parsed.crisp,
+        fps: parsed.fps,
+        quality: parsed.quality,
+        maxWidth: parsed.maxWidth,
+        maxHeight: parsed.maxHeight
+      });
+      const { recorder, transport } = await createRecorderSession();
+      try {
+        const started = await recorder.start({
+          format: parsed.format,
+          outputPath: parsed.outputPath,
+          fps: resolvedQuality.fps,
+          quality: resolvedQuality.quality,
+          maxWidth: resolvedQuality.maxWidth,
+          maxHeight: resolvedQuality.maxHeight,
+          maxDurationSec: parsed.maxDurationSec,
+          cursor: parsed.cursor,
+          ripple: parsed.ripple,
+          gif: parsed.gif,
+          gifPath: parsed.gifPath,
+          crisp: resolvedQuality.crisp
+        });
+        let clickFeedbackInstalled = false;
+        if (parsed.clickFeedback === true) {
+          this.clickFeedback = new ClickFeedbackController(transport);
+          clickFeedbackInstalled = await this.clickFeedback.install();
+        }
+        return {
+          ...started,
+          qualityPreset: resolvedQuality.qualityPreset,
+          ...(parsed.clickFeedback !== undefined ? { clickFeedback: clickFeedbackInstalled } : {})
+        };
       } catch (error) {
         await this.detachRecorder();
         throw error;
@@ -1384,18 +1513,11 @@ export class BrowserEngine {
     }
     try {
       return await recorder.stop({
-        outputPath,
-        format,
-        gif,
-        gifPath,
-        fallbackFrame: async () => {
-          try {
-            const buf = await page.screenshot({ type: "jpeg", quality: 90 });
-            return buf.toString("base64");
-          } catch {
-            return undefined;
-          }
-        }
+        outputPath: parsed.outputPath,
+        format: parsed.format,
+        gif: parsed.gif,
+        gifPath: parsed.gifPath,
+        fallbackFrame
       });
     } finally {
       await this.detachRecorder();
@@ -1526,8 +1648,14 @@ export class BrowserEngine {
     if (args[0] === "load") {
       const state = JSON.parse(await readFile(destination, "utf8"));
       if (!Array.isArray(state.cookies) || !Array.isArray(state.origins)) throw new EngineError("Invalid browser state");
-      await context.setStorageState(state);
-      return { loaded: true };
+      // context.setStorageState() first deletes every cookie and cached entry in the Profile, which
+      // silently signs a managed Profile out of all other sites. Merge by default; --replace keeps
+      // the wipe-then-load behaviour for callers that want exactly the saved state.
+      if (has(args, "--replace")) {
+        await context.setStorageState(state);
+        return { loaded: true, mode: "replace" };
+      }
+      return { loaded: true, mode: "merge", ...(await mergeStorageState(context, state)) };
     }
     throw new EngineError("state expects save or load", "BROWSER_INVALID_ARGUMENTS");
   }

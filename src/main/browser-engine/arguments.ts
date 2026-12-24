@@ -110,10 +110,10 @@ get text|html|value|attr|count|box|styles SELECTOR [ATTRIBUTE]
 get title|url | is visible|enabled|checked SELECTOR
 find role|text|label|placeholder|alt|title|testid QUERY ACTION [VALUE]
 find first|last SELECTOR ACTION | find nth INDEX SELECTOR ACTION
-wait SELECTOR|MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
+wait SELECTOR [--state attached|detached|visible|hidden] | wait MS | wait --text TEXT | --url PATTERN | --load STATE | --fn JS
 tab [list|new [URL]|close [ID]|ID] | window new [URL] | frame SELECTOR|main
 screenshot [PATH] [--output|--out PATH] [--full] [--annotate] [--selector CSS|@ref] [--container CSS|@ref] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT] | pdf PATH
-record start|stop|status [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality N] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp]
+record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif|frames] [--fps N] [--quality standard|hd|N] [--click-feedback|--no-click-feedback] [--max-width W] [--max-height H] [--max-duration SEC] [--cursor] [--ripple] [--gif [GIF_PATH]] [--crisp] [--file PATH|--steps JSON|--stdin] [--bail|--continue-on-error]
 eval JS | eval --stdin | eval -b BASE64
 download SELECTOR PATH | cookies [set NAME VALUE|clear]
 storage local|session [KEY|set KEY VALUE|clear]
@@ -129,8 +129,9 @@ console | errors [--filter TEXT --level error --since N --limit N --clear]
 dialog accept [TEXT] | dialog dismiss
 set viewport W H | set geo LAT LON | set offline on|off
 set headers JSON | set credentials USER PASSWORD | set media dark|light
-state save|load PATH | console | errors | trace start|stop [PATH]
-batch --stdin | batch "COMMAND"...
+state save PATH | state load PATH [--replace] (merges by default; --replace clears existing cookies first)
+console | errors | trace start|stop [PATH]
+batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] "COMMAND"...
 All refs belong to the latest snapshot and are invalidated by navigation.
 Control: ppilot browser ... status|handoff|resume|complete|release
 `;

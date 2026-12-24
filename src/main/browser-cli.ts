@@ -15,6 +15,8 @@ import { listSiteAdapters } from "./site-adapters/catalog";
 import { runGatewaySiteCli } from "./site-adapters/gateway-cli";
 import { installDefaultExtension } from "./native-control/install";
 import { runXianyuCli } from "./site-adapters/xianyu-cli";
+import { runBrowserExtensionsCli, type BrowserManagementRequester } from "./browser-extensions-cli";
+import { runBrowserLiveViewCli, runBrowserNativeCli } from "./browser-native-cli";
 
 export const browserCliHelp = `ppilot browser CLI (model invocation only for captcha recognize)
 One CLI, two connections. Connection options go BEFORE the command.
@@ -35,6 +37,9 @@ Profile management (desktop app on macOS/Windows; standalone Node gateway on hea
   ppilot browser profile delete <NAME|ID> --yes [--json]
   ppilot browser bifrost <status|disable-rule NAME> [--dry-run] [--json]      Inspect Bifrost or disable a rule
   ppilot browser profile --help                                               Detailed create/clone/import/sync, proxy, readiness, takeover & fleet usage
+  ppilot browser extension <scan|list|diff|migrate|delete> --help             Profile Chrome extensions management
+  ppilot browser native <status|snapshot|pair|authorize|disconnect|live-view> Native Chrome extension bridge
+  ppilot browser live-view <PROFILE|PORT> [--out FILE] [--json]               CDP / browser live view snapshot
   ppilot gateway <start|status|ping|stop> [--json]
   Legacy ppilot profile commands (and account-sync alias) remain supported.
 
@@ -174,12 +179,35 @@ export function browserCliRuntime(bundleDir = __dirname): string {
 export async function runBrowserCli(
   input: string[], io: Pick<NodeJS.Process, "stdout" | "stderr"> = process,
   env: NodeJS.ProcessEnv = process.env,
-  runtime: { extension?: typeof runExtensionCli; gateway?: typeof runAgentBrowserWrapper; executable?: () => string; captcha?: typeof runCaptchaCli } = {}
+  runtime: {
+    extension?: typeof runExtensionCli;
+    gateway?: typeof runAgentBrowserWrapper;
+    executable?: () => string;
+    captcha?: typeof runCaptchaCli;
+    request?: BrowserManagementRequester;
+    homeDir?: string;
+  } = {}
 ): Promise<number> {
   try {
     const route = parseBrowserCliRoute(input);
     let command = route.args[route.commandIndex];
+    const leadingFlags = route.args.slice(0, route.commandIndex);
     const tail = route.args.slice(route.commandIndex + 1);
+    if (!route.explicit && (command === "extension" || command === "extensions")) {
+      return await runBrowserExtensionsCli([...leadingFlags, ...tail], io, runtime.request);
+    }
+    if (!route.explicit && command === "native") {
+      return await runBrowserNativeCli([...leadingFlags, ...tail], io, {
+        request: runtime.request,
+        homeDir: runtime.homeDir,
+        env
+      });
+    }
+    if (!route.explicit && command === "live-view") {
+      return await runBrowserLiveViewCli([...leadingFlags, ...tail], io, {
+        request: runtime.request
+      });
+    }
     const narrowHelp = command === "help" && tail.length === 1 ? tail[0]
       : tail.length === 1 && ["--help", "-h"].includes(tail[0]) ? command : undefined;
     if (narrowHelp && !["xianyu", "captcha", "site", "sites"].includes(command)) {

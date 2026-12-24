@@ -136,3 +136,32 @@ ppilot browser --session research complete
 ```
 
 These illustrate separate stages: stop and wait after handoff; resume only after explicit return. Use `release` for cancellation. Exit 69 means disconnected; exit 75 means takeover, conflict, stale observation or an uncertain timeout. Reconcile the returned `NATIVE_*` code. `NATIVE_COMMAND_TIMEOUT` retains the original task's ownership, cancels old queued operations and detaches the stalled debugger. Inspect status, then make a fresh observation if the same task still owns control; no `resume` is needed. The timed-out command may have taken effect, including navigation or JavaScript evaluation, so never replay it automatically. An actual user takeover still requires explicit return. A repeated `--request-id` retrieves the same request only; never reuse it for different parameters. App restart preserves external CLI sessions. Browser service restart loses direct sessions, so inspect state before a new claim.
+
+## Profile extensions, native bridge management, and live view
+
+Desktop-backed management parity for Profile Chrome extensions, the native Chrome extension bridge (`BROWSER_CONNECTION_CHANNEL`), and CDP/native live-view snapshots (all support `--json`; destructive operations require `--yes` or `--dry-run`):
+
+```sh
+# Profile Chrome extensions (scan, diff, migrate, delete)
+ppilot browser extension scan <PROFILE> [--json]
+ppilot browser extension list <PROFILE> [--json]
+ppilot browser extension diff <SRC> <DST> [--id <EXT_ID>...] [--include-data] [--open-install-pages] [--json]
+ppilot browser extension migrate <SRC> <DST> [--id <EXT_ID>...] [--include-data] [--open-install-pages] [--all] [--dry-run] [--json]
+ppilot browser extension delete <PROFILE> <EXT_ID> (--yes | --dry-run) [--json]
+
+# Native Chrome extension bridge management
+ppilot browser native status [--json]
+ppilot browser native snapshot [--json]
+ppilot browser native pair <ID> [--output <NEW_FILE>] [--json]
+ppilot browser native authorize <ID> [--no-launch] [--json]
+ppilot browser native disconnect <ID> (--yes | --dry-run) [--json]
+ppilot browser native live-view <ID> [--out <FILE>] [--json]
+
+# CDP / browser live view snapshot
+ppilot browser live-view <PROFILE|PORT> [--out <FILE>] [--target <TARGET_ID>] [--no-screenshot] [--json]
+```
+
+- **Secret-safe pairing (`browser native pair`)**: Never prints raw `PP1.*` pairing codes to stdout, stderr, or diagnostic logs. Writes `{profileId, profileName, code, expiresAt}` atomically (`wx`, mode `0600`) to `--output <NEW_FILE>` (refusing to overwrite existing files) or auto-saves under `~/.profilepilot/native-pairing/`, returning redacted metadata (`outputPath`, `expiresAt`, `redacted: true`).
+- **Destructive guards**: `browser extension delete` and `browser native disconnect` require explicit `--yes` or `--dry-run` (never both). `browser extension migrate` defaults to syncing changed extensions only (`--all` forces all selected) and supports `--dry-run` preview.
+- **Compact live-view metadata**: `browser native live-view` and `browser live-view` write decoded JPEG/PNG bytes to `--out <FILE>` when requested and always return compact tab/image metadata without dumping base64 to stdout.
+- **Gateway compatibility**: `ppilot browser --cdp PORT --session TASK extension ...` and `ppilot browser --connection gateway --session TASK extension ...` remain routed to the Gateway driver unchanged.

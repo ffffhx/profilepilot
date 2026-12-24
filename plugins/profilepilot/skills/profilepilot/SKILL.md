@@ -39,7 +39,7 @@ Load only the reference for the selected route:
 
 | Task | Reference |
 | --- | --- |
-| Work with existing Chrome tabs through the connected ProfilePilot extension | [Browser extension](references/browser-extension.md) |
+| Work with existing Chrome tabs through the connected ProfilePilot extension, manage Profile extensions (`ppilot browser extension`), native bridge (`ppilot browser native`), or live views (`ppilot browser live-view`) | [Browser extension](references/browser-extension.md) |
 | Work with a managed browser or manage & control registered Electron apps/services (`register`, `update`, `start`/`stop`/`restart`, `remove`, `connect`, `logs`, `preview`, `show`, `--cdp`) via ProfilePilot | [Gateway](references/agent-browser.md) |
 | List, create, clone, import, sync (`account-sync` / `sync-diff`), configure proxy/Bifrost, readiness, takeover, tags/order/shortcuts, external instances, or manage clone fleets (`clones refresh|reset|recycle|launch`) | [Profiles](references/profiles.md) |
 | Manage built-in Agent tasks, memory, materials, templates, attachments, settings & usage (`ppilot agent`) | [Built-in Agent](references/agent.md) |

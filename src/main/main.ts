@@ -1,4 +1,5 @@
 import { registerBrowserConnection } from "./browser-service/desktop";
+import { createBrowserConnectionManagementService } from "./browser-extensions-management";
 import type { BrowserServiceClient } from "./browser-service/client";
 import { TASK_CHANNEL } from "../shared/tasks";
 import { normalizeQuickLaunchShortcut } from "../shared/quick-launch-shortcut";
@@ -2327,6 +2328,13 @@ if (!app.requestSingleInstanceLock()) {
         getNativeBrowserStates: () => browserConnection?.states() ?? [],
         getBifrostSnapshot: bifrostSnapshotForRenderer,
         setQuickLaunchShortcut: async (id, shortcut) => { await saveQuickLaunchShortcut(id, shortcut); },
+        getBrowserConnectionService: () => browserConnection
+          ? createBrowserConnectionManagementService(
+              browserConnection,
+              id => !taskService?.store.data.tasks.some(task => task.profileId === id && task.status === "running"),
+              () => scheduleAppStateBroadcast(0)
+            )
+          : undefined,
         getPhoneService: () => phonesService,
         getDesktopService: () => desktopService,
         getSkydiveService: () => skydiveService,
@@ -2467,6 +2475,13 @@ if (!app.requestSingleInstanceLock()) {
             profileManager,
             getTaskService: () => taskService,
             getNativeBrowserStates: () => browserConnection?.states() ?? [],
+            getBrowserConnectionService: () => browserConnection
+              ? createBrowserConnectionManagementService(
+                  browserConnection,
+                  id => !taskService?.store.data.tasks.some(task => task.profileId === id && task.status === "running"),
+                  () => scheduleAppStateBroadcast(0)
+                )
+              : undefined,
             getPhoneService: () => phonesService,
             getDesktopService: () => desktopService,
             getSkydiveService: () => skydiveService,

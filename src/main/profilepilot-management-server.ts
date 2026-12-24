@@ -32,8 +32,16 @@ import {
   type ProfileAdvancedManagementCommand
 } from "./profile-advanced-protocol";
 import {
+  executeBrowserExtensionOrNativeCommand,
+  isBrowserExtensionOrNativeAction,
+  type BrowserConnectionManagementService,
+  type BrowserExtensionManagementCommand
+} from "./browser-extensions-management";
+import type { CdpLiveView, CdpLiveViewOptions } from "../shared/types";
+import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
+  PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES,
   PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES,
@@ -57,6 +65,8 @@ export interface ProfilePilotManagementServerOptions {
   getNativeBrowserStates?: () => NativeBrowserState[];
   getBifrostSnapshot?: () => Promise<import("../shared/types").BifrostSnapshot>;
   setQuickLaunchShortcut?: (id: string, shortcut: string | null) => Promise<void>;
+  getBrowserConnectionService?: () => BrowserConnectionManagementService | undefined;
+  captureCdpLiveView?: (port: number, options?: CdpLiveViewOptions) => Promise<CdpLiveView>;
   getPhoneService?: () => PhonesService | undefined;
   getDesktopService?: () => DesktopService | undefined;
   getGpuiService?: () => GpuiService | undefined;
@@ -132,6 +142,9 @@ export async function startProfilePilotManagementServer(
         if (command?.action === "phone" && (command.method === "basic-action" || command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) maxResponseBytes = PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES;
         if (command?.action === "desktop") maxResponseBytes = 4 * 1024 * 1024;
         if (command?.action === "gpui") maxResponseBytes = 33 * 1024 * 1024;
+        if (command?.action === "browser.live_view" || command?.action === "browser.native.live_view") {
+          maxResponseBytes = PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES;
+        }
       } catch { /* handleRequestLine returns the normal invalid-request error */ }
       void handleRequestLine(line, token, options)
         .then((response) => writeResponse(socket, response, maxResponseBytes))
@@ -185,7 +198,7 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getBrowserConnectionService" | "captureCdpLiveView" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
@@ -243,6 +256,9 @@ export async function executeProfilePilotManagementCommand(
       pid: process.pid
     };
   }
+  if (isBrowserExtensionOrNativeAction(command.action)) {
+    return executeBrowserExtensionOrNativeCommand(command as BrowserExtensionManagementCommand, options);
+  }
   if (isProfileManagementAction(command.action)) {
     return executeProfileManagementCommand(command as ProfileManagementCommand, options);
   }
@@ -291,9 +307,9 @@ async function handleRequestLine(
       duration_ms: Date.now() - startedAt,
       error_code: typeof candidate?.code === "string" ? candidate.code : null,
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
-      // Task errors can contain model text or user answers. Diagnostic logs
-      // only record the error code for these commands.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
+      // Task, phone, and native bridge errors can contain model text, user answers,
+      // or pairing credentials. Diagnostic logs only record the error code for these commands.
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action.startsWith("browser.native.") ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
     });
     return responseFromError(id, error);
   } finally {
@@ -320,6 +336,26 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
     };
   }
   if (command.action === "phone" || command.action === "skydive") return { action: command.action, method: command.method };
+  if (command.action.startsWith("browser.native.")) {
+    return {
+      action: command.action,
+      ...("selector" in command ? { profile_selector: command.selector } : {}),
+      ...("dryRun" in command && command.dryRun === true ? { dry_run: true } : {})
+    };
+  }
+  if (command.action.startsWith("browser.extension.")) {
+    return {
+      action: command.action,
+      ...("selector" in command ? { profile_selector: command.selector } : {}),
+      ...("source" in command ? { source_profile: command.source } : {}),
+      ...("target" in command ? { target_profile: command.target } : {}),
+      ...("extensionId" in command ? { extension_id: command.extensionId } : {}),
+      ...("dryRun" in command && command.dryRun === true ? { dry_run: true } : {})
+    };
+  }
+  if (command.action === "browser.live_view") {
+    return { action: command.action, target: command.target };
+  }
   if (command.action.startsWith("task.") || command.action.startsWith("schedule.") || command.action.startsWith("review.") || command.action.startsWith("material.") || command.action.startsWith("template.")) return { action: command.action };
   if (command.action === "ping" || command.action === "profile.list") return { action: command.action };
   if (command.action === "profile.create") return { action: command.action, profile_name: command.name };

@@ -29,6 +29,7 @@ import { parseAgentCliArgs, runAgentCli, type AgentCliRuntime, type AgentCliTran
 import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_CLIENT_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
+  PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES,
   PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES,
   PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION,
@@ -163,7 +164,15 @@ async function runProfilePilotCommand(
     });
   }
   if (args[0] === "browser" && !["profile", "profiles", "bifrost"].includes(args[1])) {
-    return runBrowserCli(args.slice(1), io, effectiveEnv);
+    return runBrowserCli(args.slice(1), io, effectiveEnv, {
+      homeDir: effectiveHomeDir,
+      request: runtime.request || ((command) => requestProfilePilotManagement(
+        command,
+        effectiveHomeDir,
+        effectiveEnv,
+        profilePilotManagementCommandTimeoutMs(command, REQUEST_TIMEOUT_MS)
+      ))
+    });
   }
   args = normalizeCliArgs(args);
   if (isProfileHelpInvocation(args)) {
@@ -367,6 +376,7 @@ export async function requestProfilePilotManagement(
   signal?.throwIfAborted();
   const maxResponseBytes = command.action === "gpui" ? 33 * 1024 * 1024
     : command.action === "desktop" ? 4 * 1024 * 1024
+    : command.action === "browser.live_view" || command.action === "browser.native.live_view" ? PROFILEPILOT_LIVE_VIEW_MAX_RESPONSE_BYTES
     : command.action === "phone" && (command.method === "basic-action" || (command.method === "action" && String((command.params as { id?: string })?.id || "").startsWith("iphone-"))) ? PROFILEPILOT_PHONE_BASIC_MAX_RESPONSE_BYTES
     : command.action === "phone" && ["action", "wrapper-action", "camera-command", "camera-sources", "package-info", "packages", "diagnose", "follow-command"].includes(command.method) ? PROFILEPILOT_PHONE_MAX_RESPONSE_BYTES
     : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;

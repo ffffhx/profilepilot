@@ -193,6 +193,9 @@ jobs:
         run: node scripts/diagnose-windows-terminal.cjs
 
       - name: Run test suite
+        # A full run takes about five minutes. Without a limit, a hung test
+        # holds the release queue for the six-hour job maximum.
+        timeout-minutes: 30
         run: node scripts/run-tests.mjs --test-concurrency=4
 
       - name: Upload package artifacts

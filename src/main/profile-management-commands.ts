@@ -1,4 +1,4 @@
-import type { AppState, PublicProfile, StoredProfile } from "../shared/types";
+import type { AppState, BifrostSnapshot, PublicProfile, StoredProfile } from "../shared/types";
 import type { NativeBrowserState } from "../shared/browser-connection";
 import { extensionOnlyNativeProfiles } from "../shared/native-extension-only";
 import type { ProfileManager } from "./profile-manager";
@@ -11,13 +11,43 @@ import {
   executeProfileImport,
   executeProfileSync
 } from "./profile-clone-sync-commands";
+import { executeProfileAdvancedCommand } from "./profile-advanced-commands";
+import { isProfileAdvancedAction, isProfileAdvancedCommand } from "./profile-advanced-protocol";
 
 export type ManagementProfileManager = Pick<
   ProfileManager,
   "getState" | "setDefaultProfile" | "createProfile" | "renameProfile" | "configureProfileBrowser" | "launchProfile" | "launchProfileWithCdp" | "closeProfile" | "deleteProfile"
 > & Partial<Pick<
   ProfileManager,
-  "cloneProfiles" | "inspectAccountSyncDiff" | "syncAccount" | "scanProfileExtensions" | "inspectExtensionMigrationDiff" | "migrateExtensions"
+  | "cloneProfiles"
+  | "inspectAccountSyncDiff"
+  | "syncAccount"
+  | "scanProfileExtensions"
+  | "inspectExtensionMigrationDiff"
+  | "migrateExtensions"
+  | "setProfileProxy"
+  | "getBifrostSnapshot"
+  | "disableBifrostRule"
+  | "setProfileAgentSettings"
+  | "setProfileTag"
+  | "setMiniProfilePinned"
+  | "setMainProfileOrder"
+  | "setMiniProfileOrder"
+  | "setQuickLaunchShortcut"
+  | "suggestCdpPort"
+  | "focusProfile"
+  | "isProfileFrontmost"
+  | "connectRunningSystemChrome"
+  | "focusExternalInstance"
+  | "closeExternalInstance"
+  | "disconnectCdpClient"
+  | "takeoverAgentConnections"
+  | "resumeAgentConnections"
+  | "getTakeoverHistory"
+  | "refreshClones"
+  | "resetClone"
+  | "recycleIdleClones"
+  | "launchClones"
 >>;
 
 export type ProfileManagementCommand = Extract<
@@ -29,6 +59,8 @@ export interface ProfileManagementContext {
   profileManager: ManagementProfileManager;
   getTaskService?: () => TaskService | undefined;
   getNativeBrowserStates?: () => NativeBrowserState[];
+  getBifrostSnapshot?: () => Promise<BifrostSnapshot>;
+  setQuickLaunchShortcut?: (id: string, shortcut: string | null) => Promise<void>;
   onMutation?: () => void;
   platform?: NodeJS.Platform;
 }
@@ -49,13 +81,16 @@ const PROFILE_MANAGEMENT_ACTIONS = new Set<string>([
 ]);
 
 export function isProfileManagementAction(action: string): boolean {
-  return PROFILE_MANAGEMENT_ACTIONS.has(action);
+  return PROFILE_MANAGEMENT_ACTIONS.has(action) || isProfileAdvancedAction(action);
 }
 
 export async function executeProfileManagementCommand(
   command: ProfileManagementCommand,
   options: ProfileManagementContext
 ): Promise<unknown> {
+  if (isProfileAdvancedCommand(command)) {
+    return executeProfileAdvancedCommand(command, options);
+  }
   const manager = options.profileManager;
   const platform = options.platform || process.platform;
 

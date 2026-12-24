@@ -1,10 +1,13 @@
 import { MAC_FULL_DISK_ACCESS_STEPS } from "../shared/native-extension-only";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "./profilepilot-management-protocol";
+import { formatProfileAdvancedCliSuccess, profileAdvancedHelpSection } from "./profile-advanced-format";
 
 export function formatProfileCliSuccess(
   response: Extract<ProfilePilotManagementResponse, { ok: true }>,
   action?: ProfilePilotManagementCommand["action"]
 ): string {
+  const advanced = formatProfileAdvancedCliSuccess(response, action);
+  if (advanced !== null) return advanced;
   const data = response.data as Record<string, unknown>;
   if (action === "profile.list") {
     const profiles = Array.isArray(data.profiles) ? data.profiles as Array<Record<string, unknown>> : [];
@@ -100,7 +103,7 @@ export function profileCliHelpText(): string {
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]
   ppilot browser profile stop <名称|ID> [--json]
   ppilot browser profile delete <名称|ID> --yes [--json]
-
+${profileAdvancedHelpSection()}
 重要说明：
   - clone / import / sync 复制或同步的是本地 Profile/账号数据（sync_status.local_data_synced），不会自动验证第三方网站实时登录态（live_web_auth_verified: false）；仍需打开目标站点确认登录是否有效。
   - start 响应会返回 effective_launch_mode 与 launch_mode_reason：若已迁移的未打包扩展在 Chrome 137+ 需要运行时加载，普通 start 也会自动开启 CDP；若 Profile 已在运行，则保持原模式不强行重启。

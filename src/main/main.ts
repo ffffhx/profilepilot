@@ -1704,6 +1704,23 @@ function reloadMainWorkspace(): void {
   }
 }
 
+async function saveQuickLaunchShortcut(id: string, value: string | null): Promise<AppState> {
+  const save = async (): Promise<AppState> => {
+    const shortcut = normalizeQuickLaunchShortcut(value, process.platform);
+    if (value !== null && !shortcut) throw new Error("快捷键无效，请重新按下组合键。");
+    if (shortcut && shortcut === normalizeQuickLaunchShortcut(MINI_SUMMON_SHORTCUT, process.platform)) {
+      throw new Error("这个快捷键用于打开 Mini 面板，请换一个组合键。");
+    }
+    const persist = () => profileManager.setQuickLaunchShortcut(id, shortcut);
+    if (quickLaunchShortcuts) await quickLaunchShortcuts.save(id, shortcut, persist);
+    else await persist();
+    return updatedAppState();
+  };
+  const result = shortcutSaveQueue.then(save);
+  shortcutSaveQueue = result.catch(() => {});
+  return result;
+}
+
 async function bifrostSnapshotForRenderer(): Promise<BifrostSnapshot> {
   const [snapshot, systemProxy] = await Promise.all([
     profileManager.getBifrostSnapshot(),
@@ -1833,20 +1850,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(IPC_CHANNELS.setQuickLaunchShortcut, (_event, id: string, value: string | null): Promise<AppState> => {
-    const save = async (): Promise<AppState> => {
-      const shortcut = normalizeQuickLaunchShortcut(value, process.platform);
-      if (value !== null && !shortcut) throw new Error("快捷键无效，请重新按下组合键。");
-      if (shortcut && shortcut === normalizeQuickLaunchShortcut(MINI_SUMMON_SHORTCUT, process.platform)) {
-        throw new Error("这个快捷键用于打开 Mini 面板，请换一个组合键。");
-      }
-      const persist = () => profileManager.setQuickLaunchShortcut(id, shortcut);
-      if (quickLaunchShortcuts) await quickLaunchShortcuts.save(id, shortcut, persist);
-      else await persist();
-      return updatedAppState();
-    };
-    const result = shortcutSaveQueue.then(save);
-    shortcutSaveQueue = result.catch(() => {});
-    return result;
+    return saveQuickLaunchShortcut(id, value);
   });
 
   ipcMain.handle(IPC_CHANNELS.setMiniPanelPinned, async (_event, pinned: boolean): Promise<void> => {
@@ -2321,6 +2325,8 @@ if (!app.requestSingleInstanceLock()) {
         profileManager,
         getTaskService: () => taskService,
         getNativeBrowserStates: () => browserConnection?.states() ?? [],
+        getBifrostSnapshot: bifrostSnapshotForRenderer,
+        setQuickLaunchShortcut: async (id, shortcut) => { await saveQuickLaunchShortcut(id, shortcut); },
         getPhoneService: () => phonesService,
         getDesktopService: () => desktopService,
         getSkydiveService: () => skydiveService,

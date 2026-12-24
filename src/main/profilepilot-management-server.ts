@@ -26,6 +26,12 @@ import {
   type ProfileManagementCommand
 } from "./profile-management-commands";
 import {
+  isProfileAdvancedAction,
+  sanitizeProfileAdvancedMetadata,
+  scrubProxySecretsInText,
+  type ProfileAdvancedManagementCommand
+} from "./profile-advanced-protocol";
+import {
   PROFILEPILOT_MANAGEMENT_DEFAULT_SERVER_TIMEOUT_MS,
   PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES,
   PROFILEPILOT_FOLLOW_MAX_REQUEST_BYTES,
@@ -49,6 +55,8 @@ export interface ProfilePilotManagementServerOptions {
   getTaskService?: () => TaskService | undefined;
   /** Live extension connections; lets profile.list show connected system profiles missing from disk. */
   getNativeBrowserStates?: () => NativeBrowserState[];
+  getBifrostSnapshot?: () => Promise<import("../shared/types").BifrostSnapshot>;
+  setQuickLaunchShortcut?: (id: string, shortcut: string | null) => Promise<void>;
   getPhoneService?: () => PhonesService | undefined;
   getDesktopService?: () => DesktopService | undefined;
   getGpuiService?: () => GpuiService | undefined;
@@ -177,7 +185,7 @@ export async function startProfilePilotManagementServer(
 
 export async function executeProfilePilotManagementCommand(
   command: ProfilePilotManagementCommand,
-  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
+  options: Pick<ProfilePilotManagementServerOptions, "profileManager" | "appVersion" | "appLifecycle" | "onMutation" | "getTaskService" | "getNativeBrowserStates" | "getBifrostSnapshot" | "setQuickLaunchShortcut" | "getPhoneService" | "getDesktopService" | "getLocalAppsService" | "getGpuiService" | "getSkydiveService">
 ): Promise<unknown> {
   if (typeof command?.action !== "string") throw new ProfileManagerError("管理请求缺少 command。", "MANAGEMENT_COMMAND_REQUIRED");
   if (command.action === "app") {
@@ -285,7 +293,7 @@ async function handleRequestLine(
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
       // Task errors can contain model text or user answers. Diagnostic logs
       // only record the error code for these commands.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" ? {} : { error: typeof candidate?.message === "string" ? candidate.message : String(error) })
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
     });
     return responseFromError(id, error);
   } finally {
@@ -355,6 +363,9 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
       only_extensions: command.onlyExtensions === true
     };
   }
+  if (isProfileAdvancedAction(command.action)) {
+    return sanitizeProfileAdvancedMetadata(command as ProfileAdvancedManagementCommand);
+  }
   return { action: command.action, ...("selector" in command ? { profile_selector: command.selector } : {}) };
 }
 
@@ -399,7 +410,7 @@ function responseFromError(id: string, error: unknown): ProfilePilotManagementRe
   return errorResponse(
     id,
     typeof candidate?.code === "string" ? candidate.code : "PROFILEPILOT_MANAGEMENT_ERROR",
-    typeof candidate?.message === "string" ? candidate.message : String(error),
+    scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)),
     candidate?.details
   );
 }

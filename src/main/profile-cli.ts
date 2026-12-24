@@ -1,5 +1,6 @@
 import { resolveLongFlagValue, splitLongFlag } from "./cli-flag-parser";
 import type { ProfilePilotManagementCommand } from "./profilepilot-management-protocol";
+import { parseProfileAdvancedCliArgs } from "./profile-advanced-cli";
 
 export { formatProfileCliSuccess, formatProfileLine, profileCliHelpText, topLevelCliHelpText } from "./profile-cli-format";
 
@@ -79,6 +80,8 @@ export function parseProfileCliArgs(positionals: string[], json: boolean, yes: b
   if (verb === "clone") return parseProfileCloneArgs(positionals.slice(2), json);
   if (verb === "import") return parseProfileImportArgs(positionals.slice(2), json);
   if (verb === "sync" || verb === "account-sync") return parseProfileSyncArgs(positionals.slice(2), json);
+  const advanced = parseProfileAdvancedCliArgs(positionals, json, yes);
+  if (advanced) return advanced;
   throw new Error(`不支持的 profile 命令：${verb}`);
 }
 

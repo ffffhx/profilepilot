@@ -12,7 +12,7 @@ export interface ControlRecovery {
 
 export function controlRecovery(code: string, context: Partial<Pick<ControlRecovery, "stage" | "actionOutcome">> = {}): ControlRecovery {
   let result: Omit<ControlRecovery, "cause" | "automaticReplay">;
-  if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED/.test(code)) result = {
+  if (/INVALID|VALIDATION|REQUEST_CONFLICT|BAD_REQUEST|AMBIGUOUS|ALREADY_REGISTERED|CONFIRMATION_REQUIRED/.test(code)) result = {
     stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "fix-input",
     instruction: "修正参数后重新调用；不要从失败结果中读取会话或元素引用。"
   };

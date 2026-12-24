@@ -10,7 +10,6 @@ import { LocalAppsService } from "./service";
 import type { ProfileManager } from "../profile-manager";
 import { LocalAppGateway, localAppProfileId } from "./gateway";
 import { createLocalAppIconResolver, icnsPng } from "./icons";
-import { LocalAppWindows } from "./preview";
 
 export function registerLocalApps(profileManager: ProfileManager): LocalAppsService {
   const iconFor = createLocalAppIconResolver(async file => {
@@ -34,8 +33,6 @@ export function registerLocalApps(profileManager: ProfileManager): LocalAppsServ
     return (Math.max(size.width, size.height) > 128 ? image.resize(size.width >= size.height ? { width: 128 } : { height: 128 }) : image).toDataURL();
   });
   const gateway = process.env.CPM_ELECTRON_SMOKE_TEST !== "1" || process.env.CPM_E2E_LOCAL_APP_GATEWAY === "1" ? new LocalAppGateway() : undefined;
-  const windows = gateway ? new LocalAppWindows(gateway) : undefined;
-  const previews = new Map<string, Promise<import("../../shared/local-apps").LocalAppPreview>>();
   const service = new LocalAppsService(path.join(process.env.CPM_DATA_DIR || defaultDataDir(), "local-apps"), async () => {
     const state = await profileManager.getState();
     return new Set(state.profiles.flatMap(profile => [profile.fixedCdpPort, profile.cdpPort].filter((port): port is number => typeof port === "number")));
@@ -92,20 +89,8 @@ export function registerLocalApps(profileManager: ProfileManager): LocalAppsServ
         const options = z.object({ confirmationToken: z.string().uuid() }).strict().optional().parse(args[1]);
         return service.connect(id, options?.confirmationToken);
       }
-      case "preview": {
-        const config = service.get(id);
-        if (!windows) return { screenshot: null, title: "", capturedAt: new Date().toISOString(), error: "应用尚未连接。" };
-        // Coalesce requests from the same pane; retain no captured images on disk.
-        let pending = previews.get(id);
-        if (!pending) { pending = windows.preview(config).finally(() => previews.delete(id)); previews.set(id, pending); }
-        return pending;
-      }
-      case "showWindow": {
-        const config = service.get(id);
-        if (backgroundTest) return; // Isolated background UI tests never raise native windows.
-        if (!windows) throw new Error("应用尚未连接，请先连接应用。");
-        return windows.show(config);
-      }
+      case "preview": return service.preview(id);
+      case "showWindow": return service.showWindow(id);
       case "logs": {
         const logOptions = z.object({ tailLines: z.number().int().min(1).max(5000).optional(), grep: z.string().max(512).optional() }).strict().optional().parse(args[1]);
         return service.logs(id, logOptions);

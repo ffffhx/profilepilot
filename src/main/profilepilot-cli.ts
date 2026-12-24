@@ -158,6 +158,7 @@ async function runProfilePilotCommand(
   if (args[0] === "electron") {
     return runElectronCli(args.slice(1), io, effectiveEnv, {
       homeDir: runtime.homeDir,
+      stdin: runtime.stdin,
       request: runtime.request || ((command) => requestProfilePilotManagement(command, effectiveHomeDir, effectiveEnv, 90_000))
     });
   }

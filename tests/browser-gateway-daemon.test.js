@@ -10,13 +10,14 @@ const { removeFixtureDir } = require("./helpers/fixture-home.cjs");
 const {
   PROFILEPILOT_AGENT_BROWSER_HARD_STOP_EXIT_CODE,
   ensureConfiguredGatewayProfileRunning,
+  findActiveProfilePilotNotice,
   prepareGatewayTransport,
   runAgentBrowserWrapper
 } = require("../dist/main/agent-browser-wrapper.js");
 const { acquireAgentBrowserProfileLeaseSync, readAgentBrowserProfileLeaseSync } = require("../dist/main/agent-browser-lease.js");
 const {
-  BROWSER_GATEWAY_START_GENERATION_ENV, browserGatewaySocketPath, ensureBrowserGatewayDaemon, readBrowserGatewayShutdownGeneration,
-  requestBrowserGateway, subscribeBrowserGatewayEvents
+  BROWSER_GATEWAY_START_GENERATION_ENV, browserGatewayDaemonIdentityPath, browserGatewaySocketPath, ensureBrowserGatewayDaemon,
+  readBrowserGatewayShutdownGeneration, readOrCreateBrowserGatewayDaemonIdentity, requestBrowserGateway, subscribeBrowserGatewayEvents
 } = require("../dist/main/browser-gateway-client.js");
 const {
   BrowserGatewayDaemon,
@@ -813,6 +814,59 @@ test("reconnect timeout releases the old Session and leaves a terminal Agent not
   }
 });
 
+test("a driver still connected at Gateway shutdown does not expire its Session afterwards", async () => {
+  const home = gatewayFixtureHome("pp-gw-stop-leak-");
+  const fakeChrome = writeFakeChrome(home);
+  const port = await freePort();
+  const graceMs = 150;
+  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: graceMs });
+  const sessionId = "cx-stop-leak";
+  const identityPath = browserGatewayDaemonIdentityPath(sessionId, home);
+  let ws;
+  await daemon.start();
+  try {
+    await requestBrowserGateway({
+      action: "launch-profile",
+      profileId: "profile-stop-leak",
+      profileName: "Profile Stop Leak",
+      publicPort: port,
+      executable: process.execPath,
+      args: [fakeChrome]
+    }, { homeDir: home });
+    const daemonInstanceId = readOrCreateBrowserGatewayDaemonIdentity(sessionId, home);
+    const acquired = await requestBrowserGateway({
+      action: "acquire",
+      publicPort: port,
+      sessionId,
+      daemonInstanceId
+    }, { homeDir: home });
+    ws = await openWebSocket(acquired.webSocketUrl);
+    await waitFor(async () => {
+      const current = await requestBrowserGateway({ action: "status" }, { homeDir: home });
+      return current.state.profiles.find((profile) => profile.publicPort === port)?.driverState === "connected";
+    }, "Gateway driver connection");
+
+    // Shutdown closes the driver's socket itself. That disconnect must not start
+    // a reconnect deadline that outlives the daemon and later retires the Session.
+    await daemon.stop();
+    await new Promise((resolve) => setTimeout(resolve, graceMs * 3));
+    assert.equal(
+      existsSync(identityPath) ? readFileSync(identityPath, "utf8").trim() : "",
+      daemonInstanceId,
+      "a stopped Gateway must not retire the driver identity"
+    );
+    assert.equal(
+      findActiveProfilePilotNotice(["--session", sessionId, "snapshot"], { ...process.env, AGENT_BROWSER_SESSION: sessionId }),
+      null,
+      "a stopped Gateway must not leave a terminal Agent notice"
+    );
+  } finally {
+    ws?.close();
+    await daemon.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("agent-browser wrapper retries Gateway transport at most three times and recovers", async () => {
   // Keep the Unix control socket below macOS' sockaddr_un path limit.
   const home = gatewayFixtureHome("pp-gw-retry-");
@@ -843,7 +897,9 @@ process.exit(fs.existsSync(process.env.READY_PATH) ? 0 : 8);
 `);
   chmodSync(fakeAgentBrowser, 0o755);
   const port = await freePort();
-  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 3_000 });
+  // Default reconnect grace: the three connect attempts share one deadline, and the
+  // wrapper's own backoff plus four process starts already take about 2.5s.
+  const daemon = testGatewayDaemon(home);
   await daemon.start();
   try {
     await requestBrowserGateway({
@@ -883,7 +939,7 @@ process.exit(fs.existsSync(process.env.READY_PATH) ? 0 : 8);
   }
 });
 
-test("handoff reveal has one abortable deadline while takeover ownership remains committed", async () => {
+test("handoff reveal has one abortable deadline while takeover ownership remains committed", { timeout: 20_000 }, async (t) => {
   const home = gatewayFixtureHome("pp-gw-deadline-");
   const fakeChrome = writeFakeChrome(home);
   const chromeCallsPath = path.join(home, "fake-chrome-calls.ndjson");
@@ -929,6 +985,10 @@ test("handoff reveal has one abortable deadline while takeover ownership remains
       params: { targetId: "page-1" }
     }, { homeDir: home });
 
+    // The 80ms deadline covers target activation and the focus call together. Hold
+    // the clock until focus is in flight: on a slow machine activation alone can use
+    // the deadline up, focus then never starts, and waiting for it would never end.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     const startedAt = Date.now();
     const handoff = requestBrowserGateway({
       action: "control",
@@ -937,8 +997,16 @@ test("handoff reveal has one abortable deadline while takeover ownership remains
       pendingUserAction: "完成登录",
       revealAgentTarget: true
     }, { homeDir: home, timeoutMs: 1_000 });
-    await focusStarted;
+    await Promise.race([
+      focusStarted,
+      handoff.then(
+        () => { throw new Error("handoff finished before the Profile focus call started"); },
+        (error) => { throw error; }
+      )
+    ]);
+    t.mock.timers.tick(80);
     const result = await handoff;
+    t.mock.timers.reset();
 
     assert.equal(result.handoffTransitioned, true);
     assert.equal(result.revealAttempted, true);
@@ -1616,7 +1684,8 @@ process.exit(1);
 `);
   chmodSync(fakeAgentBrowser, 0o755);
   const port = await freePort();
-  const daemon = testGatewayDaemon(home, { driverReconnectGraceMs: 3_000 });
+  // Default reconnect grace: the fake connect command alone may wait two seconds.
+  const daemon = testGatewayDaemon(home);
   await daemon.start();
   try {
     await requestBrowserGateway({

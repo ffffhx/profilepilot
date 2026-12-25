@@ -953,6 +953,10 @@ export class BrowserGatewayDaemon {
     if (reconnecting.ownerSessionId === sessionId && reconnecting.driverState === "reconnecting") {
       this.driverLifecycle.reconnecting(reconnecting, reconnectDeadlineAt);
     }
+    // close() has already cleared the deadlines and then drops the driver sockets
+    // itself. A deadline armed by that disconnect would outlive the daemon and
+    // retire the Session it no longer owns.
+    if (this.shutdownRequested) return;
     const timer = setTimeout(() => {
       void this.expireDriverReconnect(sessionId, daemonInstanceId, "driver-reconnect-timeout");
     }, this.driverReconnectGraceMs);

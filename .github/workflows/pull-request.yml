@@ -17,9 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15-intel mirrors the release workflow's macOS x64 runner. Temporary:
-        # added to verify the Gateway test fixes on Intel before they reach main.
-        os: [windows-latest, macos-latest, macos-15-intel]
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

@@ -86,18 +86,24 @@ test('unavailable services retain known associations without granting current ow
   assert.equal(result.status, 'unknown'); assert.equal(result.matches[0].profileId, 'local-app:fixture');
 });
 
-test('shared discovery retains both results until both settle and resamples ownership afterwards', async () => {
+test('shared discovery retains both results until both settle and resamples ownership afterwards', async t => {
+  // Deadlines are driven by hand. With a real 10 ms timer a busy runner can
+  // expire the new round before the single setImmediate turn waited for below.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let rounds = 0, finish, now = 100; const order = [];
+  const turn = () => new Promise(resolve => setImmediate(resolve));
   const admit = createRuntimeDesktopAdmission({ now: () => now, timeoutMs: 10,
     discovery: () => { rounds++; order.push('discovery'); return {
       catalog: new Promise(resolve => { finish = () => resolve(catalog(100)); }),
       apps: Promise.resolve({ applications: [] }) }; },
     gateway: async () => { order.push('gateway'); return { state: { profiles: [] }, ports: [] }; },
     native: async () => { order.push('native'); return { states: [] }; } });
-  assert.equal((await admit({ pid: 20 })).status, 'unknown'); now = 200;
-  assert.equal((await admit({ pid: 20 })).status, 'unknown'); assert.equal(rounds, 1);
-  finish(); await new Promise(resolve => setImmediate(resolve));
-  const next = admit({ pid: 20 }); await new Promise(resolve => setImmediate(resolve));
+  const first = admit({ pid: 20 }); await turn(); t.mock.timers.tick(10);
+  assert.equal((await first).status, 'unknown'); now = 200;
+  const second = admit({ pid: 20 }); await turn(); t.mock.timers.tick(10);
+  assert.equal((await second).status, 'unknown'); assert.equal(rounds, 1);
+  finish(); await turn();
+  const next = admit({ pid: 20 }); await turn();
   assert.equal(rounds, 2); assert.equal(order.at(-1), 'discovery');
   finish(); assert.equal((await next).status, 'unmanaged');
   assert.deepEqual(order.slice(-2).sort(), ['gateway', 'native']);

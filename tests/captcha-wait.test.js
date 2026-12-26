@@ -17,10 +17,42 @@ function fixture() {
   const fields = [field('h-captcha-response'), field('g-recaptcha-response')];
   const root = {matches:()=>false, querySelectorAll:selector=>fields.filter(f=>f.matches(selector))};
   const window = {}, location = {href:'https://example.test/demo'};
-  const document = {documentElement:root, querySelectorAll:()=>[root]};
+  const document = {documentElement:root, querySelectorAll:selector=>selector==='*'?[]:fields.filter(f=>f.matches(selector))};
   const context = vm.createContext({window, location, document});
   return {fields, field, form, widget, window, location, document, context, browser:{evaluate:async source=>vm.runInContext(source, context)}};
 }
+
+function nestedFixture(mode) {
+  const field = { name: 'h-captcha-response', value: '', id: '', form: null, parentElement: {}, closest: () => null };
+  const nestedRoot = { querySelectorAll: selector => selector === '*' ? [] : [field] };
+  let document;
+  if (mode === 'shadow') {
+    const host = { tagName: 'DIV', shadowRoot: nestedRoot };
+    document = { querySelectorAll: selector => selector === '*' ? [host] : [] };
+  } else {
+    const frameDocument = { querySelectorAll: selector => selector === '*' ? [] : [field] };
+    const iframe = { tagName: 'IFRAME', contentDocument: frameDocument };
+    document = { querySelectorAll: selector => selector === '*' ? [iframe] : [] };
+  }
+  const window = {}, location = { href: 'https://example.test/nested-wait' };
+  const context = vm.createContext({ window, location, document });
+  return { field, browser: { evaluate: async source => vm.runInContext(source, context) } };
+}
+
+test('wait observes response fields inside a same-origin iframe or open shadow root', async () => {
+  for (const mode of ['iframe', 'shadow']) {
+    const f = nestedFixture(mode);
+    let clock = 0;
+    const result = await waitForCaptchaResponse(f.browser, { timeout: 1000, now: () => clock, sleep: async ms => {
+      clock += ms; if (clock >= 250) f.field.value = 'private-nested-token';
+    } });
+    assert.equal(result.status, 'response_present');
+    assert.equal(result.elapsedMs, 250);
+    assert.equal(result.kind, 'hcaptcha');
+    assert.equal(result.verified, false);
+    assert.ok(!JSON.stringify(result).includes('private-nested-token'));
+  }
+});
 
 test('wait observes delayed hCaptcha response without exporting its token or claiming server verification', async () => {
   const f=fixture();let clock=0;
@@ -96,7 +128,7 @@ test('reusing a response element for another widget ends the wait before accepti
 
 test('selector can disambiguate a response field, while an invalid selector fails without polling', async () => {
   const f=fixture();const selected=f.field('mtcaptcha-verifiedtoken',{value:'private-token'});
-  f.document.querySelectorAll=selector=>{assert.equal(selector,'#selected');return [selected]};
+  f.document.querySelectorAll=selector=>{assert.ok(selector==='*'||selector==='#selected');return selector==='*'?[]:[selected]};
   const result=await waitForCaptchaResponse(f.browser,{timeout:1000,selector:'#selected'});
   assert.equal(result.status,'response_present');assert.equal(result.kind,'mtcaptcha');
   f.document.querySelectorAll=()=>{throw new Error('Invalid selector')};
@@ -115,6 +147,42 @@ test('pre-existing responses and whitespace never imply this attempt succeeded',
 test('unexpected evaluation properties cannot escape in the wait result', async () => {
   const result=await waitForCaptchaResponse({evaluate:async()=>({status:'response_present',kind:'mtcaptcha',token:'private-token',text:'private page text',verified:true})},{timeout:1000});
   assert.equal(result.verified,false);assert.equal(result.kind,'mtcaptcha');assert.ok(!('token' in result));assert.ok(!('text' in result));
+});
+
+test('requireChange rejects a pre-existing token and times out as unchanged', async () => {
+  const f=fixture();f.fields[0].value='old-token';let clock=0;
+  const result=await waitForCaptchaResponse(f.browser,{timeout:1000,requireChange:true,now:()=>clock,sleep:async ms=>{clock+=ms}});
+  assert.equal(result.status,'response_unchanged');assert.equal(result.timedOut,true);
+  assert.equal(result.requireChange,true);assert.equal(result.verified,false);
+  assert.ok(!JSON.stringify(result).includes('old-token'));
+});
+
+test('requireChange accepts a new token and supports a field that appears after the wait starts', async () => {
+  const f=fixture();f.fields[0].value='old-token';let clock=0;
+  const changed=await waitForCaptchaResponse(f.browser,{timeout:1000,requireChange:true,now:()=>clock,sleep:async ms=>{
+    clock+=ms;if(clock>=500)f.fields[0].value='new-token';
+  }});
+  assert.equal(changed.status,'response_present');assert.equal(changed.fresh,true);assert.equal(changed.elapsedMs,500);
+  assert.ok(!JSON.stringify(changed).includes('new-token'));
+
+  const late=fixture();late.fields.length=0;clock=0;
+  const appeared=await waitForCaptchaResponse(late.browser,{timeout:1000,requireChange:true,now:()=>clock,sleep:async ms=>{
+    clock+=ms;if(clock>=500)late.fields.push(late.field('mtcaptcha-verifiedtoken',{value:'late-token'}));
+  }});
+  assert.equal(appeared.status,'response_present');assert.equal(appeared.fresh,true);assert.equal(appeared.elapsedMs,500);
+  assert.equal(appeared.kind,'mtcaptcha');assert.ok(!JSON.stringify(appeared).includes('late-token'));
+});
+
+test('wait CLI parses --require-change and forwards the freshness option', async () => {
+  const route=parseBrowserCliRoute(['--session','test','captcha','wait','--require-change']);
+  let stdout='',stderr='';let options;
+  const io={stdout:{write:s=>stdout+=s},stderr:{write:s=>stderr+=s}};
+  const runtime={browser:{evaluate:()=>assert.fail('must use injected wait')},wait:async(_browser,value)=>{
+    options=value;return{status:'response_unchanged',timedOut:true,verified:false,requireChange:true};
+  }};
+  assert.equal(await runCaptchaCli(route,io,{},runtime),0);
+  assert.equal(options.requireChange,true);
+  assert.equal(JSON.parse(stdout).result.status,'response_unchanged');
 });
 
 test('wait CLI makes no provider call and stops on ownership failure', async () => {

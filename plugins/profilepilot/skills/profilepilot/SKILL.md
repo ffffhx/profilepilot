@@ -13,6 +13,14 @@ Use the installed `ppilot` CLI on the user's Windows or macOS computer. It provi
 2. **Local `localhost` E2E tests**: Use Playwright instead of occupying the user's everyday signed-in Chrome.
 3. **Restricted sandbox IPC (`SANDBOX_SOCKET_EPERM`)**: If the first call fails with `SANDBOX_SOCKET_EPERM` (exit code `69`, `retryable: false`, `actionOutcome: "not-executed"`) or `EPERM`/`EACCES` on `control.sock` / `127.0.0.1:*`, **stop retrying `ppilot` immediately** and report that the command must run outside the sandbox.
 
+## Accessibility-First Execution (无障碍代办原则)
+
+Assume users of ProfilePilot may have accessibility or motor barriers that make manual browser operation difficult (默认按无障碍代办原则执行，不把常规网页操作交回给用户):
+
+1. **Complete all routine browser actions via `ppilot`**: Do **not** hand off routine webpage clicks, form filling, option selection, navigation, or ordinary page confirmations to the user. Execute everything the Agent can perform via `ppilot` directly.
+2. **High-stakes actions — confirm in chat, then execute via `ppilot`**: For spending/payment, deletion, or external publishing/posting, still ask and obtain explicit approval in chat first. Once the user agrees, return to the webpage and complete the operation via `ppilot` rather than asking the user to click it manually (only pause for `handoff` if the checkout or action reaches a strictly user-only step below).
+3. **Strictly user-only steps — finish every prerequisite first**: Reserve `handoff` strictly for steps only the user can complete in person (QR code scanning, SMS verification codes when unavailable automatically, face recognition, biometrics/Passkey, real-name/ID verification, or human-only verification gates). Complete **all** prerequisite steps first (navigate, fill all fields, and advance to the exact confirmation/scan/code screen) so **only** that single user-only step remains, pause cleanly with `ppilot browser --session TASK handoff`, and tell the user clearly and specifically what single action to take.
+
 ## Default Profile discovery first
 
 When a browser task requires existing Chrome login, SSO, or cookies:
@@ -64,7 +72,7 @@ The extension route can run without the desktop app once the CLI and extension a
 - **Tiered verification policy**:
   1. SMS / Email codes -> fetch via `sms_latest_code` / `mail_search` when available.
   2. Visible image / slider / click / Turnstile verification -> prefer handling in the current conversation via `ppilot browser observe --output` + `action`/`pointer` or `ppilot browser captcha solve/recognize` (read [visible verification puzzles](references/captcha.md)).
-  3. Only `handoff` to the user for face recognition, real-name/ID KYC, biometrics/Passkey, or payment/billing confirmation (or when supported attempts cannot resolve verification).
+  3. Only `handoff` to the user for strictly user-only steps (QR code scanning, SMS codes unavailable automatically, face recognition, real-name/ID KYC, biometrics/Passkey, or human-only verification gates) — complete all prerequisite steps first so only that single action remains, and state clearly what the user needs to do. For high-stakes actions (spending/payment, deletion, external publishing/posting), obtain explicit approval in chat first, then complete the webpage operation via `ppilot` unless a strictly user-only gate is reached.
 - After uncertain input, timeout, disconnect, or exit code `75`, inspect state before proceeding. Do not automatically replay the action or resume after user takeover. Exit code `69` with `SANDBOX_SOCKET_EPERM` means local IPC is blocked by sandbox (stop retrying).
 - Explicit consent in the current conversation to return control authorizes resuming the same target and session through its supported command. Do not ask for the same permission again or require an app click solely as a skill rule.
 - Authorization does not prove that the controller has resumed. Check the command result; if it still requires a hand-back action, explain that concrete prerequisite and keep target actions paused. Do not change sessions, routes, persisted control state or controller checks to bypass the requirement. After a successful resume, observe again.

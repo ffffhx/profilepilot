@@ -198,3 +198,19 @@ test("CODEX_HOME selects the Codex target without leaking into alternate homes",
     else process.env.CODEX_HOME = original;
   }
 });
+
+test("both bundled SKILL.md files include Accessibility-First Execution rules without personal hardcoding", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const skillFiles = [
+    path.join(repoRoot, "skills", "profilepilot", "SKILL.md"),
+    path.join(repoRoot, "plugins", "profilepilot", "skills", "profilepilot", "SKILL.md")
+  ];
+  for (const file of skillFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.match(content, /## Accessibility-First Execution \(无障碍代办原则\)/, `${file}: missing Accessibility-First section`);
+    assert.match(content, /routine webpage clicks, form filling/i, `${file}: missing routine browser execution rule`);
+    assert.match(content, /spending\/payment, deletion, or external publishing\/posting/i, `${file}: missing high-stakes approval-then-execute rule`);
+    assert.match(content, /QR code scanning.*SMS verification codes.*face recognition.*biometrics\/Passkey/i, `${file}: missing strictly user-only steps rule`);
+    assert.match(content, /Complete \*\*all\*\* prerequisite steps first/i, `${file}: missing prerequisite-completion rule before handoff`);
+  }
+});

@@ -3,6 +3,8 @@ import { readSitePage } from "./page";
 import { prepareSitePage } from "./prepare-page";
 import { readBossDom } from "./boss-dom";
 import { prepareXiaohongshuSearch } from "./xiaohongshu-page";
+import { isXiaohongshuApiOperation, runXiaohongshuApiAdapter } from "./xiaohongshu-api";
+import { isXApiOperation, runXApiAdapter } from "./x-api";
 import { runXianyuAdapter } from "./xianyu";
 
 export interface SiteTransport {
@@ -21,6 +23,12 @@ export async function runSiteAdapter(input: SiteInput, transport: SiteTransport)
   const plan = planSiteAdapter(input, { homeDir: transport.homeDir, adaptersDir: transport.adaptersDir });
   if (!plan.externalExtractor && plan.operation.startsWith("xianyu.")) {
     return runXianyuAdapter({ operation: plan.operation, params: plan.params }, transport);
+  }
+  if (!plan.externalExtractor && isXiaohongshuApiOperation(plan.operation)) {
+    return runXiaohongshuApiAdapter(plan, transport);
+  }
+  if (!plan.externalExtractor && isXApiOperation(plan.operation)) {
+    return runXApiAdapter(plan, transport);
   }
   const start = Date.now(); let calls = 0;
   plan.access = transport.access;

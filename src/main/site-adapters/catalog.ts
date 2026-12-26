@@ -32,7 +32,8 @@ const definitions = {
   "wechat.article": { batch: 3, title: "微信公众号文章正文（支持搜狗跳转链接）", schema: z.object({ url, offset: z.number().int().min(0).max(1000000).default(0), textLimit: z.number().int().min(100).max(30000).default(12000) }) },
   "youtube.search": { batch: 3, title: "YouTube 视频搜索", schema: z.object({ query, limit, itemOffset }) },
   "youtube.detail": { batch: 3, title: "YouTube 视频详情", schema: z.object({ id: z.string().regex(/^[\w-]{11}$/) }) },
-  "youtube.transcript": { batch: 3, title: "YouTube 已有字幕", schema: z.object({ id: z.string().regex(/^[\w-]{11}$/), language: z.string().regex(/^[\w-]{2,20}$/).optional(), offset: z.number().int().min(0).max(100000).default(0), limit: z.number().int().min(1).max(500).default(100) }) }
+  "youtube.transcript": { batch: 3, title: "YouTube 已有字幕", schema: z.object({ id: z.string().regex(/^[\w-]{11}$/), language: z.string().regex(/^[\w-]{2,20}$/).optional(), offset: z.number().int().min(0).max(100000).default(0), limit: z.number().int().min(1).max(500).default(100) }) },
+  "x.search": { batch: 1, title: "X 帖子搜索", schema: z.object({ query, limit, itemOffset, sort: z.enum(["top", "latest"]).default("top"), cursor: z.string().max(1000).optional() }) }
 } as const;
 
 export type BuiltinSiteOperation = keyof typeof definitions;
@@ -512,7 +513,7 @@ export function planSiteAdapter(input: SiteInput, options?: SiteCatalogOptions):
     xianyu: ["www.goofish.com"],
     boss: ["www.zhipin.com"], bilibili: ["www.bilibili.com", "search.bilibili.com"], zhihu: ["www.zhihu.com"],
     smzdm: ["search.smzdm.com"], reddit: ["www.reddit.com"], xiaohongshu: ["www.xiaohongshu.com"],
-    wechat: ["weixin.sogou.com", "mp.weixin.qq.com"], youtube: ["www.youtube.com"]
+    wechat: ["weixin.sogou.com", "mp.weixin.qq.com"], youtube: ["www.youtube.com"], x: ["x.com", "www.x.com", "twitter.com"]
   };
   if (site === "xianyu") target = operation === "xianyu.detail" ? `https://www.goofish.com/item?id=${params.id}` : operation === "xianyu.search" ? `https://www.goofish.com/search?q=${q}` : "https://www.goofish.com/";
   if (site === "boss") { target = operation === "boss.detail" ? `https://www.zhipin.com/job_detail/${params.id}.html` : `https://www.zhipin.com/web/geek/jobs?query=${q}&city=${params.city}&page=${params.page}`; reuseOrigin = operation === "boss.detail" && Boolean(params.securityId); }
@@ -523,6 +524,7 @@ export function planSiteAdapter(input: SiteInput, options?: SiteCatalogOptions):
   if (site === "xiaohongshu") { target = params.url || `https://www.xiaohongshu.com/search_result?keyword=${q}&source=web_search_result_notes`; reuseOrigin = false; }
   if (site === "wechat") { target = params.url || `https://weixin.sogou.com/weixin?type=2&query=${q}&page=${params.page}`; reuseOrigin = operation === "wechat.search"; }
   if (site === "youtube") { target = params.id ? `https://www.youtube.com/watch?v=${params.id}` : `https://www.youtube.com/results?search_query=${q}`; reuseOrigin = false; }
+  if (site === "x") target = "https://x.com/home";
   const parsed = new URL(target);
   if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || !hosts[site].includes(parsed.hostname)) throw new Error("链接不属于该适配器允许的网站。");
   if (site === "xiaohongshu" && params.url && !/^\/(explore|discovery\/item)\/[a-f0-9]{24}\/?$/.test(parsed.pathname)) throw new Error("需要小红书笔记的完整链接，保留原链接的 xsec_token。");

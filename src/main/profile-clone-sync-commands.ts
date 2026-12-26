@@ -1,3 +1,4 @@
+import { loginSummary, type LoginNotice } from "../shared/login-notice";
 import type {
   AccountSyncDiffResult,
   AccountSyncResult,
@@ -126,9 +127,11 @@ export async function executeProfileClone(
       name: item.name,
       port: item.port,
       launched: item.launched,
+      ...(item.loginNotice && { login_notice: item.loginNotice }),
       ...(matched ? { profile: toManagementProfile(matched) } : {})
     };
   });
+  const loginMessage = loginSummary(result.created.map(item => item.loginNotice));
   const dataScope = mode === "windows-native-template"
     ? (includeExtensions ? "windows_native_bookmarks_template_and_extensions" : "windows_native_bookmarks_template")
     : (includeExtensions ? "profile_data_and_extensions" : "profile_data");
@@ -152,9 +155,9 @@ export async function executeProfileClone(
       abe_limited: portabilityGuidance.abeLimited,
       dbsc_warning: portabilityGuidance.dbscWarning,
       recommended_profile: "native:Default",
-      summary: mode === "windows-native-template"
+      summary: loginMessage || (mode === "windows-native-template"
         ? `Created ${created.length} lightweight Windows native template profile(s). Sign in on target websites or verify active auth after launching.`
-        : `Copied local profile/account data into ${created.length} managed clone(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`
+        : `Copied local profile/account data into ${created.length} managed clone(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`)
     }
   };
 }
@@ -245,6 +248,7 @@ export async function executeProfileImport(
 
   let nextPortSeed = basePort ?? 9223;
   const importedItems: Array<Record<string, unknown>> = [];
+  const loginNotices: LoginNotice[] = [];
   for (const item of plannedItems) {
     const result = await options.profileManager.cloneProfiles({
       sourceProfileId: item.source.id,
@@ -255,6 +259,7 @@ export async function executeProfileImport(
       launchAfter
     });
     const createdInfo = result.created[0];
+    if (createdInfo?.loginNotice) loginNotices.push(createdInfo.loginNotice);
     if (createdInfo?.port) nextPortSeed = createdInfo.port + 1;
     const matched = createdInfo ? result.state.profiles.find((p) => p.id === createdInfo.profileId) : undefined;
     importedItems.push({
@@ -264,6 +269,7 @@ export async function executeProfileImport(
       name: createdInfo?.name ?? item.plannedName,
       port: createdInfo?.port ?? null,
       launched: createdInfo?.launched ?? false,
+      ...(createdInfo?.loginNotice && { login_notice: createdInfo.loginNotice }),
       ...(matched ? { profile: toManagementProfile(matched) } : {})
     });
   }
@@ -285,9 +291,9 @@ export async function executeProfileImport(
       abe_limited: portabilityGuidance.abeLimited,
       dbsc_warning: portabilityGuidance.dbscWarning,
       recommended_profile: "native:Default",
-      summary: anyWindowsTemplate
+      summary: loginSummary(loginNotices) || (anyWindowsTemplate
         ? `Imported ${importedItems.length} native profile(s) using Windows lightweight template pipeline. Live third-party web auth is NOT verified until checked on target sites.`
-        : `Imported local profile/account data from ${importedItems.length} native profile(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`
+        : `Imported local profile/account data from ${importedItems.length} native profile(s). Live third-party website authentication is NOT verified until opened and checked on target sites.`)
     }
   };
 }
@@ -439,7 +445,9 @@ export async function executeProfileSync(
       skipped_count: skippedCount,
       copied_items: accountResult.copiedItems.map((item) => ({ label: item.label, relative_path: item.relativePath })),
       skipped_items: accountResult.skippedItems.map((item) => ({ label: item.label, relative_path: item.relativePath, reason: item.reason })),
-      protocol_cookies_synced: protocolCookiesSynced,
+      ...(accountResult.loginNotice && { login_notice: accountResult.loginNotice }),
+      protocol_cookies_synced: accountResult.loginNotice
+        ? accountResult.loginNotice.status === "unverified" : protocolCookiesSynced,
       launched_target: accountResult.launchedTarget || (launchTarget && includeExtensions),
       restored_target_tabs: accountResult.restoredTargetTabs
     } : null,
@@ -459,11 +467,11 @@ export async function executeProfileSync(
       abe_limited: portabilityGuidance.abeLimited,
       dbsc_warning: portabilityGuidance.dbscWarning,
       recommended_profile: "native:Default",
-      summary: !syncAccountPart
+      summary: accountResult?.loginNotice?.message || (!syncAccountPart
         ? `Extension sync completed (${extCopiedCount} copied). Local profile/account data was skipped (--only-extensions); live third-party web auth is NOT verified.`
         : copiedCount > 0
           ? `Local profile/account data synced (${copiedCount} item(s) copied, ${skippedCount} skipped). Live third-party website authentication is NOT verified by sync; open target site(s) to confirm active login.`
-          : `Local profile/account data already up to date (0 items copied, ${skippedCount} skipped). Live third-party website authentication is NOT verified by sync; open target site(s) to confirm active login.`
+          : `Local profile/account data already up to date (0 items copied, ${skippedCount} skipped). Live third-party website authentication is NOT verified by sync; open target site(s) to confirm active login.`)
     }
   };
 }

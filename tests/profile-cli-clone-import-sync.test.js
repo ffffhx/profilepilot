@@ -259,6 +259,43 @@ test("CLI help clearly differentiates create vs clone, import, and sync across a
   assert.match(browserCliHelp, /profile sync/);
 });
 
+test("clone / import / sync keep login notices separate from successful local copies", async () => {
+  const { loginFailure, loginProgress } = require("../dist/shared/login-notice.js");
+  const manager = createFakeManager();
+  const context = { profileManager: manager, platform: "darwin" };
+  const clone = manager.cloneProfiles.bind(manager);
+  const sync = manager.syncAccount.bind(manager);
+  const missing = loginFailure("unavailable");
+  const pending = loginProgress(false);
+  manager.cloneProfiles = async request => {
+    const result = await clone(request);
+    result.created[0].loginNotice = missing;
+    if (result.created[1]) result.created[1].loginNotice = pending;
+    return result;
+  };
+  const source = "native:Default";
+  for (const action of ["profile.clone", "profile.import"]) {
+    const data = await executeProfilePilotManagementCommand({ action, source, count: 2 }, context);
+    assert.equal(data.sync_status.local_data_synced, true);
+    assert.equal(data.sync_status.live_web_auth_verified, false);
+    assert.deepEqual((data.created ?? data.items)[0].login_notice, missing);
+    const text = formatHumanSuccess({ ok: true, data }, action);
+    assert.match(text, /登录没有带过去/);
+    if (data.created) {
+      assert.deepEqual(data.created[1].login_notice, pending);
+      assert.match(text, /暂存/);
+    }
+  }
+  for (const notice of [missing, pending, loginFailure("empty"), loginProgress(true)]) {
+    manager.syncAccount = async request => ({ ...(await sync(request)), loginNotice: notice });
+    const action = "profile.sync";
+    const data = await executeProfilePilotManagementCommand({ action, source, target: "isolated:alpha" }, context);
+    assert.deepEqual(data.account_sync.login_notice, notice);
+    assert.equal(data.sync_status.live_web_auth_verified, false);
+    assert.ok(formatHumanSuccess({ ok: true, data }, action).includes(notice.message));
+  }
+});
+
 test("profile.clone supports non-destructive dry-run, live execution, and sync status transparency", async () => {
   const manager = createFakeManager();
   let mutations = 0;

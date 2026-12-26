@@ -26,6 +26,7 @@ import { agentControlNoticePaths, errorMessage, externalUserDataDirFromProfileId
 import { normalizeMiniProfileIds, normalizeProfileOrder } from "./profile-layout";
 import { ProfileRuntimeMaintenance } from "./profile-maintenance";
 import { ProfileManagerError } from "./profile-manager-error";
+import { loginFailure, loginProgress, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
 import { DefaultTargetStore } from "./default-targets";
 import type { InputGuardFactory } from "./input-guard";
 import { ProfileStateReader, type CollectedProfileState, type ControlAdmissionState } from "./profile-state";
@@ -2282,8 +2283,20 @@ export class ProfileManager {
     if (!sourceProfile || !targetProfile) {
       throw new ProfileManagerError("没有找到源 Profile 或目标 Profile。", "PROFILE_NOT_FOUND");
     }
-    const protocolCookies =
-      targetProfile.source === "isolated" ? await this.exportCookiesFromSourceProtocol(sourceProfile) : null;
+    const reportLogin = needsLoginNotice(process.platform, sourceProfile, targetProfile);
+    let unavailable = loginFailure("unavailable");
+    const noteExportFailure = (error: unknown): void => {
+      const code = isRecord(error) ? error.code : undefined;
+      unavailable = loginFailure(code === "NATIVE_DISCONNECTED" || code === "NATIVE_BROWSER_NOT_CONNECTED"
+        ? "disconnected" : "export_failed");
+    };
+    const protocolCookies = targetProfile.source === "isolated"
+      ? await this.exportCookiesFromSourceProtocol(sourceProfile, reportLogin ? noteExportFailure : undefined)
+      : null;
+    let loginNotice = reportLogin
+      ? !protocolCookies ? unavailable
+        : !protocolCookies.cookies.length ? loginFailure("empty") : loginProgress(false)
+      : undefined;
     const allowCrossDataDir = Boolean(
       executionOptions.allowWindowsCrossDataDir ||
       (sourceProfile.source === "isolated" && targetProfile.source === "isolated") ||
@@ -2339,7 +2352,13 @@ export class ProfileManager {
       await waitIfPaused(pauseSignal, abortSignal);
       report(`正在通过协议向 ${targetProfile.name} 实时注入 Cookies…`, "注入 Cookies", 5);
       if (protocolCookies.cookies.length > 0) {
-        await this.injectCookiesOverCdp(targetProfile.cdpPort, protocolCookies.cookies);
+        try {
+          await this.injectCookiesOverCdp(targetProfile.cdpPort, protocolCookies.cookies);
+          if (reportLogin) loginNotice = loginProgress(true);
+        } catch (error) {
+          if (!reportLogin) throw error;
+          throw new ProfileManagerError(loginFailure("apply_failed").message, "LOGIN_APPLY_FAILED");
+        }
       }
       await fs.rm(stagedCookiesFilePath(this.dataDir, targetProfile.id), { force: true }).catch(() => undefined);
       const copiedItems: AccountSyncCopiedItem[] = [
@@ -2365,6 +2384,7 @@ export class ProfileManager {
         skippedItems,
         launchedTarget: false,
         restoredTargetTabs: 0,
+        ...(loginNotice && { loginNotice }),
         state: await this.getState()
       };
     }
@@ -2479,7 +2499,12 @@ export class ProfileManager {
     }
 
     if (protocolCookies !== null) {
-      await writeStagedCookies(this.dataDir, targetProfile.id, protocolCookies.cookies, this.cookieCipher);
+      try {
+        await writeStagedCookies(this.dataDir, targetProfile.id, protocolCookies.cookies, this.cookieCipher);
+      } catch (error) {
+        if (!reportLogin) throw error;
+        throw new ProfileManagerError(loginFailure("staging_failed").message, "LOGIN_STAGING_FAILED");
+      }
       copiedItems.push({
         label: "协议级 Cookies 同步",
         relativePath: protocolCookies.via === "extension" ? "Protocol / chrome.cookies" : "Protocol / Storage.getCookies"
@@ -2518,7 +2543,8 @@ export class ProfileManager {
     if (protocolCookies !== null) {
       const updatedTarget = finalState.profiles.find((profile) => profile.id === targetProfileId);
       if (updatedTarget?.running && updatedTarget.cdpPort !== null) {
-        await this.consumeStagedCookiesOverCdp(targetProfile.id, updatedTarget.cdpPort);
+        const applied = await this.consumeStagedCookiesOverCdp(targetProfile.id, updatedTarget.cdpPort, reportLogin);
+        if (reportLogin && applied > 0) loginNotice = loginProgress(true);
       }
     }
 
@@ -2539,6 +2565,7 @@ export class ProfileManager {
       skippedItems,
       launchedTarget,
       restoredTargetTabs,
+      ...(loginNotice && { loginNotice }),
       state: finalState
     };
   }
@@ -2668,6 +2695,7 @@ export class ProfileManager {
         });
         const targetId = makeIsolatedProfileId(createdProfile.id);
         try {
+          let loginNotice: LoginNotice | undefined;
           if (mode === "windows-native-template") {
             report(`正在为 ${name} 复制轻量模板（${i + 1}/${count}）…`, i + 1);
             await this.syncWindowsNativeAgentTemplate(
@@ -2683,7 +2711,7 @@ export class ProfileManager {
             }
           } else {
             report(`正在为 ${name} 复制 Profile 数据（${i + 1}/${count}）…`, i + 1);
-            await this.syncAccount(
+            const sync = await this.syncAccount(
               { sourceProfileId, targetProfileId: targetId, launchTarget: false, onlyChanged: false },
               (update) => report(update.message, i + 1),
               abortSignal,
@@ -2693,6 +2721,7 @@ export class ProfileManager {
                 copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated"
               }
             );
+            loginNotice = sync?.loginNotice;
           }
 
           if (includeExtensions) {
@@ -2724,7 +2753,7 @@ export class ProfileManager {
             launched = true;
             nextPortSeed = port + 1;
           }
-          created.push({ profileId: targetId, name, port, launched });
+          created.push({ profileId: targetId, name, port, launched, ...(loginNotice && { loginNotice }) });
         } catch (error) {
           // 当前这份失败（含用户中止）：清理半成品；前面已成功的副本保留。
           await this.deleteProfile(targetId).catch(() => undefined);
@@ -2801,7 +2830,8 @@ export class ProfileManager {
                 copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated"
               }
             );
-        refreshed.push({ profileId: targetId, name: clone.name, copiedCount: result.copiedItems.length });
+        refreshed.push({ profileId: targetId, name: clone.name, copiedCount: result.copiedItems.length,
+          ...(result.loginNotice && { loginNotice: result.loginNotice }) });
       } catch (error) {
         if (error instanceof ProfileManagerError && error.code === "ACCOUNT_SYNC_SOURCE_EMPTY") {
           skippedCount += 1;
@@ -3066,6 +3096,7 @@ export class ProfileManager {
     const proxyArgs = options.bypassProxy
       ? directConnectionChromeArgs(true)
       : await this.ensureProxyForLaunch(profile, { startBifrost: options.startBifrost });
+    const reportLoginFailure = process.platform === "darwin" && !!profile.clonedFromProfileId?.startsWith("native:");
     const needsRuntimeCdp = launchPlan.runtimeLoadPaths.length > 0;
     const shouldStartCdp = Boolean(options.forceCdp || needsRuntimeCdp);
     let cdpPort: number | null = null;
@@ -3086,13 +3117,13 @@ export class ProfileManager {
       }
       const preferredGatewayProfile = await this.gatewayProfileForPort(preferredPort);
       if (preferredGatewayProfile?.profileId === makeIsolatedProfileId(profile.id)) {
-        await this.consumeStagedCookiesOverCdp(profile.id, preferredPort);
+        await this.consumeStagedCookiesOverCdp(profile.id, preferredPort, reportLoginFailure);
         return preferredPort;
       }
       cdpPort = options.cdpPort ?? (await findAvailableUnreservedCdpPort(preferredPort, reserved));
       const existingGatewayProfile = await this.gatewayProfileForPort(cdpPort);
       if (existingGatewayProfile?.profileId === makeIsolatedProfileId(profile.id)) {
-        await this.consumeStagedCookiesOverCdp(profile.id, cdpPort);
+        await this.consumeStagedCookiesOverCdp(profile.id, cdpPort, reportLoginFailure);
         return cdpPort;
       }
       if (!(await isPortAvailable(cdpPort))) {
@@ -3147,7 +3178,7 @@ export class ProfileManager {
 
     if (cdpPort !== null) {
       await waitForCdp(cdpPort, 6000);
-      await this.consumeStagedCookiesOverCdp(profile.id, cdpPort);
+      await this.consumeStagedCookiesOverCdp(profile.id, cdpPort, reportLoginFailure);
       if (launchPlan.runtimeLoadPaths.length) {
         await loadUnpackedExtensionsOverCdp(cdpPort, launchPlan.runtimeLoadPaths);
       }
@@ -3823,13 +3854,14 @@ export class ProfileManager {
 
   private async exportExtensionCookiesFromProfile(
     profileId: string,
-    domains?: string[]
+    domains?: string[],
+    onFailure?: (error: unknown) => void
   ): Promise<ChromeCookieRecord[] | null> {
-    if (this.customExportExtensionCookies) {
-      const cookies = await this.customExportExtensionCookies(profileId, domains);
-      return cookies ? filterCookiesByDomains(cookies, domains) : null;
-    }
     try {
+      if (this.customExportExtensionCookies) {
+        const cookies = await this.customExportExtensionCookies(profileId, domains);
+        return cookies ? filterCookiesByDomains(cookies, domains) : null;
+      }
       const response = await requestNativeControl(
         {
           requestId: `cookies-export-${randomUUID()}`,
@@ -3846,7 +3878,9 @@ export class ProfileManager {
           ? response
           : null;
       return rawCookies ? filterCookiesByDomains(rawCookies as ChromeCookieRecord[], domains) : null;
-    } catch {
+    } catch (error) {
+      if (this.customExportExtensionCookies && !onFailure) throw error;
+      onFailure?.(error);
       return null;
     }
   }
@@ -3877,10 +3911,11 @@ export class ProfileManager {
   }
 
   private async exportCookiesFromSourceProtocol(
-    sourceProfile: PublicProfile
+    sourceProfile: PublicProfile,
+    onFailure?: (error: unknown) => void
   ): Promise<{ cookies: CdpCookieParam[]; via: "extension" | "cdp" } | null> {
     if (sourceProfile.source === "native") {
-      const exported = await this.exportExtensionCookiesFromProfile(sourceProfile.id);
+      const exported = await this.exportExtensionCookiesFromProfile(sourceProfile.id, undefined, onFailure);
       if (!exported) return null;
       const cookies = exported
         .map((cookie) => chromeCookieToCdpCookieParam(cookie))
@@ -3916,13 +3951,18 @@ export class ProfileManager {
     }
   }
 
-  private async consumeStagedCookiesOverCdp(profileId: string, cdpPort: number): Promise<number> {
-    return consumeStagedCookies(
-      this.dataDir,
-      profileId,
-      (cookies) => this.injectCookiesOverCdp(cdpPort, cookies),
-      this.cookieCipher
-    );
+  private async consumeStagedCookiesOverCdp(profileId: string, cdpPort: number, reportLogin = false): Promise<number> {
+    try {
+      return await consumeStagedCookies(
+        this.dataDir,
+        profileId,
+        (cookies) => this.injectCookiesOverCdp(cdpPort, cookies),
+        this.cookieCipher
+      );
+    } catch (error) {
+      if (!reportLogin) throw error;
+      throw new ProfileManagerError(loginFailure("apply_failed").message, "LOGIN_APPLY_FAILED");
+    }
   }
 }
 

@@ -127,14 +127,14 @@ export function formatProfileAdvancedCliSuccess(
   }
   if (action === "profile.clones.refresh") {
     if (data.dry_run) return `[Dry Run] 计划刷新 ${String(data.planned_count ?? 0)} 个副本\n`;
-    return `副本刷新完成：已刷新 ${String(data.refreshed_count ?? 0)} 个，跳过 ${String(data.skipped_count ?? 0)} 个\n`;
+    return `副本刷新完成：已刷新 ${String(data.refreshed_count ?? 0)} 个，跳过 ${String(data.skipped_count ?? 0)} 个\n${data.login_message ? `${data.login_message}\n` : ""}`;
   }
   if (action === "profile.clones.reset") {
     if (data.dry_run) {
       const target = data.target_profile as Record<string, unknown> | undefined;
       return `[Dry Run] 计划重置副本“${String(target?.name || "")}”\n`;
     }
-    return `副本重置完成：已覆盖 ${String(data.copied_count ?? 0)} 项，跳过 ${String(data.skipped_count ?? 0)} 项\n`;
+    return `副本重置完成：已覆盖 ${String(data.copied_count ?? 0)} 项，跳过 ${String(data.skipped_count ?? 0)} 项\n${data.login_message ? `${data.login_message}\n` : ""}`;
   }
   if (action === "profile.clones.recycle") {
     if (data.dry_run) {

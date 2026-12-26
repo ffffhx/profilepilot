@@ -214,3 +214,21 @@ test("both bundled SKILL.md files include Accessibility-First Execution rules wi
     assert.match(content, /Complete \*\*all\*\* prerequisite steps first/i, `${file}: missing prerequisite-completion rule before handoff`);
   }
 });
+
+test("both bundled SKILL.md files route to references/site-adapters.md with a general Site-Adapter-First rule", () => {
+  const repoRoot = path.resolve(__dirname, "..");
+  const skillFiles = [
+    path.join(repoRoot, "skills", "profilepilot", "SKILL.md"),
+    path.join(repoRoot, "plugins", "profilepilot", "skills", "profilepilot", "SKILL.md")
+  ];
+  for (const file of skillFiles) {
+    const content = fs.readFileSync(file, "utf8");
+    assert.match(content, /\]\(references\/site-adapters\.md\)/, `${file}: missing references/site-adapters.md link`);
+    assert.match(content, /\|[^\n]*references\/site-adapters\.md[^\n]*\|/, `${file}: missing references/site-adapters.md routing table entry`);
+    assert.match(content, /## Site-Adapter-First\b/, `${file}: missing Site-Adapter-First section`);
+    assert.match(content, /ppilot browser sites \[site\]/, `${file}: missing dynamic site discovery command`);
+    assert.match(content, /ppilot browser --session TASK site --params-file/, `${file}: missing Extension site execution command`);
+    assert.match(content, /ppilot browser --session TASK --cdp PORT site --params-file/, `${file}: missing Gateway site execution command`);
+    assert.match(content, /fall back to generic/i, `${file}: missing fallback guidance`);
+  }
+});

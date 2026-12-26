@@ -1,3 +1,4 @@
+import { loginSummary } from "../shared/login-notice";
 import type {
   AccountSyncDiffResult,
   AppState,
@@ -273,6 +274,7 @@ export async function executeProfileFleetCommand(
         throw unavailable("CLONES_REFRESH_UNAVAILABLE", "当前 Profile 管理服务不支持批量刷新副本。");
       }
       const result = await manager.refreshClones(source.id);
+      const loginMessage = loginSummary(result.refreshed.map(item => item.loginNotice));
       options.onMutation?.();
       return {
         dry_run: false,
@@ -280,7 +282,9 @@ export async function executeProfileFleetCommand(
         source_profile_id: result.sourceProfileId,
         refreshed_count: result.refreshedCount,
         skipped_count: result.skippedCount,
-        refreshed: result.refreshed.map((item) => ({ profile_id: item.profileId, name: item.name, copied_count: item.copiedCount }))
+        ...(loginMessage && { login_message: loginMessage }),
+        refreshed: result.refreshed.map((item) => ({ profile_id: item.profileId, name: item.name, copied_count: item.copiedCount,
+          ...(item.loginNotice && { login_notice: item.loginNotice }) }))
       };
     }
 
@@ -321,6 +325,7 @@ export async function executeProfileFleetCommand(
       return {
         dry_run: false,
         changed: result.copiedItems.length > 0,
+        ...(result.loginNotice && { login_notice: result.loginNotice, login_message: result.loginNotice.message }),
         source_profile_id: result.sourceProfileId,
         target_profile_id: result.targetProfileId,
         copied_count: result.copiedItems.length,

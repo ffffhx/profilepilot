@@ -1,3 +1,4 @@
+import { loginSummary } from "../shared/login-notice";
 export { renderConfirmModal, confirmModalView, extensionMigrationConfirmDataLine } from "./render/confirm";
 import { profileApi } from "./api";
 import { accountSyncProgressStepsForTarget, emphasizeName, extensionSyncProgressStepsForProfiles, pendingBusySteps, setToast, withBusy } from "./busy";
@@ -298,7 +299,7 @@ export function executeCloneProfilesConfirm(intent: Extract<ConfirmIntent, { kin
       setToast(
         windowsNativeTemplate
           ? `已创建 ${result.created.length} 个 Agent 浏览器，请首次启动后分别登录`
-          : `已克隆 ${result.created.length} 个副本，登录状态请在目标网站验证`
+          : `已克隆 ${result.created.length} 个副本。${loginSummary(result.created.map(item => item.loginNotice)) || "登录状态请在目标网站验证"}`
       );
     },
     undefined,
@@ -321,8 +322,9 @@ export function executeRefreshClonesConfirm(intent: Extract<ConfirmIntent, { kin
       const result = await profileApi().refreshClones(intent.sourceProfileId);
       store.state = result.state;
       store.clonePoolSourceId = intent.sourceProfileId;
+      const loginMessage = loginSummary(result.refreshed.map(item => item.loginNotice));
       setToast(
-        `已${windowsNativeTemplate ? "更新" : "刷新"} ${result.refreshedCount} 个副本${windowsNativeTemplate ? "的书签模板" : "数据"}${result.skippedCount ? `，跳过 ${result.skippedCount} 个` : ""}`
+        `已${windowsNativeTemplate ? "更新" : "刷新"} ${result.refreshedCount} 个副本${windowsNativeTemplate ? "的书签模板" : "数据"}${result.skippedCount ? `，跳过 ${result.skippedCount} 个` : ""}${loginMessage ? `。${loginMessage}` : ""}`
       );
     },
     undefined,
@@ -348,10 +350,11 @@ export function executeResetCloneConfirm(intent: Extract<ConfirmIntent, { kind: 
       const result = await profileApi().resetClone(intent.profileId);
       store.state = result.state;
       store.selectedId = intent.profileId;
+      setToast(windowsNativeTemplate
+        ? `已更新 ${emphasizeName(clone.name)} 的书签模板`
+        : `已重置 ${emphasizeName(clone.name)} 的 Profile 数据${result.loginNotice ? `。${result.loginNotice.message}` : ""}`);
     },
-    windowsNativeTemplate
-      ? `已更新 ${emphasizeName(clone.name)} 的书签模板`
-      : `已重置 ${emphasizeName(clone.name)} 的 Profile 数据`,
+    undefined,
     { key: "reset-clone", message: `正在${windowsNativeTemplate ? "更新" : "重置"} ${clone.name}…`, profileId: intent.profileId }
   );
 }
@@ -490,6 +493,7 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
   const launchViaAccountSync = intent.syncAccount && !intent.syncExtensions && intent.launchTarget;
 
   void (async () => {
+    let loginMessage = "";
     if (intent.syncAccount) {
       let accountDone = false;
       const progressSteps = accountSyncProgressStepsForTarget(targetProfile);
@@ -501,18 +505,15 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
           onlyChanged: false
         });
         store.accountSyncResult = result;
+        loginMessage = result.loginNotice?.message ?? "";
         // 同步完成后源目标已一致，之前扫出的差异作废。
         store.accountSyncDiff = null;
         store.state = result.state;
         store.selectedId = result.targetProfileId;
         accountDone = true;
-      }, launchViaAccountSync
-        ? intent.existingRecordSyncedAt
-          ? "账号重新同步完成，已启动目标 Profile"
-          : "账号同步完成，已启动目标 Profile"
-        : intent.existingRecordSyncedAt
-          ? "账号重新同步完成"
-          : "账号同步完成", {
+        const completed = loginMessage ? "本地数据同步完成" : intent.existingRecordSyncedAt ? "账号重新同步完成" : "账号同步完成";
+        setToast(`${completed}${launchViaAccountSync ? "，已启动目标 Profile" : ""}${loginMessage ? `。${loginMessage}` : ""}`);
+      }, undefined, {
         key: "account-sync",
         message: intent.shouldCloseTarget ? `正在关闭 ${targetProfile.name} 后同步账号…` : "正在同步账号…",
         profileId: intent.targetProfileId,
@@ -558,7 +559,7 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
         store.state = result.state;
         store.selectedId = result.targetProfileId;
         extensionsDone = true;
-      }, "插件同步完成", {
+      }, loginMessage ? `插件同步完成。${loginMessage}` : "插件同步完成", {
         key: "migrate-extensions",
         message: "正在同步插件…",
         profileId: intent.targetProfileId,
@@ -575,7 +576,7 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
       await withBusy(async () => {
         store.state = await profileApi().launchProfile(intent.targetProfileId);
         store.selectedId = intent.targetProfileId;
-      }, `已启动 ${emphasizeName(targetProfile.name)}`, {
+      }, `已启动 ${emphasizeName(targetProfile.name)}${loginMessage ? `。${loginMessage}` : ""}`, {
         key: "launch-profile",
         message: `正在启动 ${targetProfile.name}…`,
         profileId: intent.targetProfileId

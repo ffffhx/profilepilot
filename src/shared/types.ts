@@ -1,3 +1,4 @@
+import type { LoginNotice } from "./login-notice";
 import type { StartupSettings } from "./startup-settings";
 
 export type BrowserKind = "chrome" | "edge" | "brave" | "chromium";
@@ -926,6 +927,7 @@ export interface AccountSyncSkippedItem {
 }
 
 export interface AccountSyncResult {
+  loginNotice?: LoginNotice;
   sourceProfileId: string;
   targetProfileId: string;
   copiedItems: AccountSyncCopiedItem[];
@@ -945,6 +947,7 @@ export interface CloneProfilesRequest {
 }
 
 export interface ClonedProfileInfo {
+  loginNotice?: LoginNotice;
   profileId: string;
   name: string;
   port: number | null;
@@ -961,7 +964,7 @@ export interface RefreshClonesResult {
   sourceProfileId: string;
   refreshedCount: number;
   skippedCount: number;
-  refreshed: Array<{ profileId: string; name: string; copiedCount: number }>;
+  refreshed: Array<{ profileId: string; name: string; copiedCount: number; loginNotice?: LoginNotice }>;
   state: AppState;
 }
 

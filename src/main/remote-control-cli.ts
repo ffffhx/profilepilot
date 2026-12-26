@@ -288,7 +288,7 @@ export async function runRemoteCli(args: string[], io: Io = process, runtime: Re
     const code = error.code || "REMOTE_FAILED";
     write({ ok: false, code, message: error.message, requestId: error.requestId || command?.requestId, recovery: controlRecovery(code), ...(code === "REMOTE_INVALID_ARGUMENTS" ? { guidance: commandGuidance('remote', args[0], remoteCommands) } : {}) });
     if (error.code === "REMOTE_INVALID_ARGUMENTS" || error instanceof SyntaxError) return 2;
-    if (["REMOTE_APP_NOT_RUNNING", "REMOTE_UPDATE_REQUIRED", "REMOTE_PLATFORM_UNAVAILABLE"].includes(error.code || "")) return 69;
+    if (["REMOTE_APP_NOT_RUNNING", "REMOTE_UPDATE_REQUIRED", "REMOTE_PLATFORM_UNAVAILABLE", "SANDBOX_SOCKET_EPERM"].includes(error.code || "")) return 69;
     if (/UNKNOWN|STALE|STOPPED|ENDED|UNPAIRED|ROUTE_CHANGED|CONTROL_BUSY|SESSION_NOT_FOUND|OBSERVATION/.test(error.code || "")) return 75;
     return 1;
   } finally { connection.close(); }

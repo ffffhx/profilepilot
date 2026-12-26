@@ -296,6 +296,27 @@ test("clone / import / sync keep login notices separate from successful local co
   }
 });
 
+test("clone and import output tells the user Google login was left behind", async () => {
+  const { googleLoginSkipped, loginProgress } = require("../dist/shared/login-notice.js");
+  const manager = createFakeManager();
+  const clone = manager.cloneProfiles.bind(manager);
+  const skipped = googleLoginSkipped(loginProgress(true));
+  manager.cloneProfiles = async request => {
+    const result = await clone(request);
+    result.created[0].loginNotice = skipped;
+    return result;
+  };
+  for (const action of ["profile.clone", "profile.import"]) {
+    const data = await executeProfilePilotManagementCommand(
+      { action, source: "native:Default", count: 1 }, { profileManager: manager, platform: "darwin" });
+    assert.equal((data.created ?? data.items)[0].login_notice.googleSkipped, true);
+    assert.match(data.sync_status.summary, /Google 账号的登录没有带过去/);
+    const text = formatHumanSuccess({ ok: true, data }, action);
+    assert.match(text, /登录数据已处理，尚未验证网站登录状态/);
+    assert.match(text, /Google 账号的登录没有带过去.*请在副本里单独登录 Google/);
+  }
+});
+
 test("profile.clone supports non-destructive dry-run, live execution, and sync status transparency", async () => {
   const manager = createFakeManager();
   let mutations = 0;

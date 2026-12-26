@@ -82,22 +82,26 @@ test('resolveRemoteEndpointPath discovers macOS ClipRelay endpoint with env over
   const explicit=resolveRemoteEndpointPath({platform:'darwin',env:{PROFILEPILOT_REMOTE_ENDPOINT:'/custom/ai-endpoint.json',HOME:'/agent/home'},systemHomeDir:()=>'/Users/real',exists:()=>false});
   assert.equal(explicit,'/custom/ai-endpoint.json');
 
-  const macEnvHome=path.join('/Users/custom','Library','Application Support','ClipRelay','ai-endpoint.json');
+  const customHome=path.resolve('/Users/custom');
+  const realHome=path.resolve('/Users/real');
+  const missingHome=path.resolve('/Users/missing');
+
+  const macEnvHome=path.join(customHome,'Library','Application Support','ClipRelay','ai-endpoint.json');
   assert.equal(
-    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/custom'},systemHomeDir:()=>'/Users/real',exists:p=>p===macEnvHome}),
+    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:customHome},systemHomeDir:()=>realHome,exists:p=>p===macEnvHome}),
     macEnvHome
   );
 
   // Managed Agent environment: $HOME is overridden, real UID home has ClipRelay's ai-endpoint.json.
-  const macRealHome=path.join('/Users/real','Library','Application Support','ClipRelay','ai-endpoint.json');
+  const macRealHome=path.join(realHome,'Library','Application Support','ClipRelay','ai-endpoint.json');
   assert.equal(
-    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/real/.persona/profile/home'},systemHomeDir:()=>'/Users/real',exists:p=>p===macRealHome}),
+    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:path.join(realHome,'.persona','profile','home')},systemHomeDir:()=>realHome,exists:p=>p===macRealHome}),
     macRealHome
   );
 
   // When missing on macOS, returns non-empty path so diagnostics report REMOTE_APP_NOT_RUNNING instead of REMOTE_PLATFORM_UNAVAILABLE.
-  const macMissing=resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/missing'},systemHomeDir:()=>'/Users/missing',exists:()=>false});
-  assert.equal(macMissing,path.join('/Users/missing','Library','Application Support','ClipRelay','ai-endpoint.json'));
+  const macMissing=resolveRemoteEndpointPath({platform:'darwin',env:{HOME:missingHome},systemHomeDir:()=>missingHome,exists:()=>false});
+  assert.equal(macMissing,path.join(missingHome,'Library','Application Support','ClipRelay','ai-endpoint.json'));
 
   // Windows parity.
   assert.equal(

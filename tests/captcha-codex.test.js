@@ -10,7 +10,7 @@ const { runCaptchaCli } = loadCli('src/main/captcha/cli.ts');
 const { parseBrowserCliRoute } = loadCli('src/main/browser-cli.ts');
 
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII=', 'base64');
-const textAnswer = { status: 'answered', kind: 'text', text: 'Ab7P', tiles: [], rows: null, columns: null, reason: 'Visible characters.' };
+const textAnswer = { status: 'answered', kind: 'text', text: 'Ab7P', tiles: [], points: [], rows: null, columns: null, reason: 'Visible characters.' };
 function temporary(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ppilot-model-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
@@ -25,15 +25,23 @@ function output() {
 
 test('model output cannot smuggle tokens, invalid cells or guesses into a usable answer', () => {
   assert.deepEqual(validateImageAnswer(textAnswer, 'text'), textAnswer);
-  const grid = { status: 'answered', kind: 'grid', text: null, tiles: [1, 5, 9], rows: 3, columns: 3, reason: 'Buses.' };
+  const grid = { status: 'answered', kind: 'grid', text: null, tiles: [1, 5, 9], points: [], rows: 3, columns: 3, reason: 'Buses.' };
   assert.deepEqual(validateImageAnswer(grid), grid);
+  const point = { status: 'answered', kind: 'point', text: null, tiles: [], points: [{ x: 100, y: 200 }, { x: 900, y: 800 }], rows: null, columns: null, reason: 'Two targets.' };
+  assert.deepEqual(validateImageAnswer(point), point);
+  const slider = { ...point, kind: 'slider', points: [{ x: 500, y: 250 }], reason: 'Gap center.' };
+  assert.deepEqual(validateImageAnswer(slider), slider);
   const unsupported = { ...textAnswer, status: 'unsupported', kind: 'unsupported', text: null };
   assert.deepEqual(validateImageAnswer(unsupported), unsupported);
   for (const candidate of [
     { ...textAnswer, token: 'forged-clearance' }, { ...textAnswer, text: '' }, { ...textAnswer, text: 'line\nbreak' },
-    { ...textAnswer, status: 'uncertain' }, { ...textAnswer, kind: 'unsupported' },
+    { ...textAnswer, status: 'uncertain' }, { ...textAnswer, kind: 'unsupported' }, { ...textAnswer, points: [{ x: 1, y: 2 }] },
     { ...grid, tiles: [0] }, { ...grid, tiles: [10] }, { ...grid, tiles: [1, 1] }, { ...grid, rows: 1 },
-    { ...grid, columns: '3' }, { ...grid, text: 'guess' }, { ...unsupported, rows: 3 }, null, []
+    { ...grid, columns: '3' }, { ...grid, text: 'guess' }, { ...grid, points: [{ x: 1, y: 2 }] },
+    { ...point, points: [] }, { ...point, points: [{ x: -1, y: 0 }] }, { ...point, points: [{ x: 1001, y: 0 }] },
+    { ...point, points: [{ x: 1, y: 2 }, { x: 1, y: 2 }] }, { ...point, points: [{ x: 1.5, y: 2 }] },
+    { ...slider, points: [] }, { ...slider, points: [{ x: 1, y: 2 }, { x: 3, y: 4 }] },
+    { ...unsupported, rows: 3 }, { ...unsupported, points: [{ x: 1, y: 2 }] }, null, []
   ]) assert.throws(() => validateImageAnswer(candidate), { code: 'CAPTCHA_MODEL_RESPONSE_INVALID' });
   assert.throws(() => validateImageAnswer(grid, 'text'), { code: 'CAPTCHA_MODEL_RESPONSE_INVALID' });
 });
@@ -59,6 +67,39 @@ test('recognition uses an immutable image copy, cleans temporary files and never
   assert.equal(result.applied, false); assert.equal(result.verified, false);
   assert.equal(fs.existsSync(cwd), false);
   assert.equal(fs.readFileSync(imageFile, 'utf8'), 'changed outside while model runs');
+});
+
+test('multi-image recognition sends every image in order and validates one answer per image', async t => {
+  const { root, imageFile } = temporary(t);
+  const second = path.join(root, 'second.png');
+  fs.copyFileSync(imageFile, second);
+  const point = { status: 'answered', kind: 'point', text: null, tiles: [], points: [{ x: 100, y: 200 }], rows: null, columns: null, reason: 'One target.' };
+  let cwd, imagePaths = [];
+  const result = await recognizeWithCodex({ imageFiles: [imageFile, second], kind: 'auto' }, {}, async job => {
+    cwd = job.cwd;
+    imagePaths = job.args.flatMap((arg, index) => arg === '--image' ? [job.args[index + 1]] : []);
+    assert.equal(imagePaths.length, 2);
+    assert.deepEqual(fs.readFileSync(imagePaths[0]), fs.readFileSync(imageFile));
+    assert.deepEqual(fs.readFileSync(imagePaths[1]), fs.readFileSync(second));
+    const schema = JSON.parse(fs.readFileSync(job.args[job.args.indexOf('--output-schema') + 1], 'utf8'));
+    assert.ok(schema.properties.answers);
+    fs.writeFileSync(job.args[job.args.indexOf('--output-last-message') + 1], JSON.stringify({ answers: [textAnswer, point] }));
+  });
+  assert.equal(result.answers.length, 2);
+  assert.equal(result.answers[0].text, 'Ab7P');
+  assert.deepEqual(result.answers[1].points, [{ x: 100, y: 200 }]);
+  assert.equal(result.imageSha256.length, 2);
+  assert.equal(result.applied, false); assert.equal(result.verified, false);
+  assert.equal(fs.existsSync(cwd), false);
+});
+
+test('CLI accepts repeated --image-file for multi-image recognition', async () => {
+  let received;
+  const runtime = { recognize: async options => { received = options; return { answers: [] }; } };
+  const out = output();
+  assert.equal(await runCaptchaCli(parseBrowserCliRoute(['captcha', 'recognize', '--image-file', 'a.png', '--image-file', 'b.png', '--kind', 'auto']), out.io, {}, runtime), 0);
+  assert.deepEqual(received.imageFiles, ['a.png', 'b.png']);
+  assert.equal(received.imageFile, 'a.png');
 });
 
 test('invalid inputs fail before model invocation; bad output cleans up without retry', async t => {

@@ -94,6 +94,18 @@ Never click a stale Verify ref after a challenge closes: it may now
 refer to a Terms link or another form button. Record tool errors, incomplete
 attempts, explicit rejection and verified success separately.
 
+## Automated recognition and token solving
+
+`ppilot browser captcha ...` is optional; use it only when the current conversation's Agent cannot handle the puzzle or the user selects it.
+
+- `detect` reports supported widgets and an `unsupported` array. reCAPTCHA v3/Enterprise, hCaptcha Enterprise, full-page Cloudflare challenges and cross-origin iframes are listed there; use `submit`/`result` with an explicit provider task JSON or a frame-specific adapter. A cross-origin iframe cannot be read by the main-document page script.
+- `solve` handles main-document and same-origin iframe/open-shadow-root Turnstile, hCaptcha, reCAPTCHA v2 and MTCaptcha widgets. `--selector` chooses a widget when several exist. The token is written to a response field or a named callback; `applied` does not mean the website accepted it.
+- `wait --require-change` ignores a token already present before the wait. Only a changed value returns `response_present` with `fresh: true`; `response_unchanged` with `timedOut: true` means a value existed but never changed.
+- `recognize` supports `auto`, `text`, `grid`, `point` and `slider`. Point and slider answers use normalized 0–1000 coordinates. Repeat `--image-file` for up to eight images; multi-image output is `answers[]` in input order.
+- Paid providers: `2captcha` (default), `anticaptcha`, `capsolver`, `capmonster`. Select with `--provider` or `PROFILEPILOT_CAPTCHA_PROVIDER`. Keys come from `PROFILEPILOT_CAPTCHA_API_KEY`, `PROFILEPILOT_CAPTCHA_API_KEY_FILE`, or provider-specific `TWOCAPTCHA_API_KEY`, `ANTICAPTCHA_API_KEY`, `CAPSOLVER_API_KEY`, `CAPMONSTER_API_KEY`.
+- Proxy tasks: set `PROFILEPILOT_CAPTCHA_PROXY_URL` (`http://`, `socks4://` or `socks5://`, optional user/password) or the separate `PROFILEPILOT_CAPTCHA_PROXY_TYPE/ADDRESS/PORT/LOGIN/PASSWORD` variables. The task type switches to the provider's proxy variant. Never pass keys or proxy passwords in command arguments.
+- Receipts prevent duplicate billing. Changing provider, proxy or task parameters creates a different receipt identity; keep the receipt directory to reconcile uncertain submissions.
+
 ## Success, uncertainty and alternatives
 
 - A successful fill/click only confirms an input was sent. Observe the verification result or the user's intended destination before continuing or reporting success.

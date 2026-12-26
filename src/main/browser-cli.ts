@@ -76,7 +76,7 @@ Use the target's ProfilePilot logical port, never its native debugging port.
   ppilot browser --connection gateway profiles
   ppilot browser --connection gateway --help
 
-CAPTCHA: paid 2Captcha token service or Codex image recognition:
+CAPTCHA: paid provider token service or Codex image recognition:
   ppilot browser captcha --help
   ppilot browser --session TASK --profile native:Default captcha solve
   ppilot browser --session TASK --cdp PORT captcha solve

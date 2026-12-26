@@ -20,6 +20,14 @@ Check these three gates **before** starting `ppilot`:
 2. **Local `localhost` E2E / automated frontend tests**: Use Playwright or the project's test runner instead of occupying the user's everyday signed-in Chrome.
 3. **Restricted sandbox local IPC (`SANDBOX_SOCKET_EPERM` / `EPERM` / `EACCES`)**: If the first `ppilot` invocation returns code `SANDBOX_SOCKET_EPERM` (exit code `69`, `retryable: false`, `actionOutcome: "not-executed"`) or `EPERM`/`EACCES` on `control.sock` / `127.0.0.1:*`, **stop retrying `ppilot` immediately**. Report that the current process is sandboxed from local IPC and must be run outside the sandbox.
 
+## Accessibility-First Execution (无障碍代办原则)
+
+Assume users of ProfilePilot may have accessibility or motor barriers that make manual browser operation difficult (默认按无障碍代办原则执行，不把常规网页操作交回给用户):
+
+1. **Complete all routine browser actions via `ppilot`**: Do **not** hand off routine webpage clicks, form filling, option selection, navigation, or ordinary page confirmations to the user. Execute everything the Agent can perform via `ppilot` directly.
+2. **High-stakes actions — confirm in chat, then execute via `ppilot`**: For spending/payment, deletion, or external publishing/posting, still ask and obtain explicit approval in chat first. Once the user agrees, return to the webpage and complete the operation via `ppilot` rather than asking the user to click it manually (only pause for `handoff` if the checkout or action reaches a strictly user-only step below).
+3. **Strictly user-only steps — finish every prerequisite first**: Reserve `handoff` strictly for steps only the user can complete in person (QR code scanning, SMS verification codes when unavailable automatically, face recognition, biometrics/Passkey, real-name/ID verification, or human-only verification gates). Complete **all** prerequisite steps first (navigate, fill all fields, and advance to the exact confirmation/scan/code screen) so **only** that single user-only step remains, pause cleanly with `ppilot browser --session TASK handoff`, and tell the user clearly and specifically what single action to take.
+
 ## Default Profile discovery first
 
 When a browser task requires existing Chrome login, SSO, or cookies:
@@ -79,7 +87,7 @@ Apply a **tiered verification policy** during authorized browser tasks instead o
 
 1. **SMS / Email verification codes**: Retrieve automatically via `sms_latest_code` / `mail_search` when available; do not ask the user to read out codes you can fetch.
 2. **Visible image / slider / click / Turnstile verification**: Prefer handling in the **current conversation** via `ppilot browser observe --output` + `action`/`pointer` or `ppilot browser captcha solve/recognize` (read [CAPTCHA in the current conversation](references/captcha.md)). Do not start another Codex process or buy a solver task merely because a puzzle appeared; those are explicit alternatives when the current Agent cannot solve it or the user selects them.
-3. **Human-only gates (require `handoff`)**: Only pause and hand the session to the user (`ppilot browser --session TASK handoff`) for **face recognition, real-name/ID verification, biometrics/Passkey, or payment/billing confirmation** (or after supported `ppilot` attempts cannot complete verification).
+3. **Strictly user-only gates (require `handoff` only after all prerequisites)**: Only pause and hand the session to the user (`ppilot browser --session TASK handoff`) for **QR code scanning, SMS codes unavailable automatically, face recognition, real-name/ID verification, biometrics/Passkey, or human-only verification gates** (or after supported `ppilot` attempts cannot complete the step). High-stakes actions (spending/payment, deletion, external publishing/posting) still require explicit approval in chat first, after which the Agent completes the webpage operation via `ppilot` unless a strictly user-only gate is reached. Complete all prerequisite steps first so only that single user-only action remains, and state clearly what the user needs to do.
 
 Additional shared control rules:
 

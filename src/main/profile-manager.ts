@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeQuickLaunchShortcut, normalizeQuickLaunchShortcuts } from "../shared/quick-launch-shortcut";
 import type { AccountSyncCopiedItem, AccountSyncDiffResult, AccountSyncRecord, AccountSyncRequest, AccountSyncResult, AccountSyncSkippedItem, AgentControlNotice, AgentControlNoticeReason, AgentOverlayRevealEvent, AgentTakeoverEvent, AppState, BifrostSnapshot, BrowserKind, CdpClientInfo, CdpPortSuggestion, CloneProfilesRequest, CloneProfilesResult, ClonedProfileInfo, CreateProfileInput, DeleteProfileOptions, DeleteProfileResult, ExtensionDeleteResult, ExtensionMigrationCopiedExtension, ExtensionMigrationDataCopy, ExtensionMigrationDiffItem, ExtensionMigrationDiffResult, ExtensionMigrationLoadedExtension, ExtensionMigrationManualLoadExtension, ExtensionMigrationRequest, ExtensionMigrationResult, ExtensionMigrationSkippedExtension, ExtensionScanResult, ExternalChromeInstance, LaunchClonesResult, LaunchProfileOptions, OperationPauseSignal, OperationProgressUpdate, ProfileAgentSettings, ProfileBifrostProxyConfig, ProfileExtensionInfo, ProfileProxyConfig, PublicProfile, RecycleIdleClonesResult, RefreshClonesResult, Registry, StoredMigratedExtension, StoredProfile, TakeoverAgentConnectionsResult } from "../shared/types";
-import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, collectAccountSyncPathStats, consumeStagedCookies, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher } from "./account-sync";
+import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, collectAccountSyncPathStats, consumeStagedCookies, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, isGoogleLoginCookie, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher } from "./account-sync";
 import { releaseAgentBrowserProfileLeaseSync, releaseAgentBrowserProfileLeasesForSessionSync, setAgentBrowserProfileLeasesDelegatedSync } from "./agent-browser-lease";
 import { agentBrowserSessionActivityPaths, clearAgentBrowserCommandStateSync, clearAgentBrowserControlWaitStateSync, waitForAgentBrowserCommandSettled } from "./agent-browser-session";
 import { AgentOverlayManager, type AgentOverlayCompleteRequest, type AgentOverlayResumeRequest, type AgentOverlayRevealRequest, type AgentOverlayStopRequest } from "./agent-overlay";
@@ -26,7 +26,7 @@ import { agentControlNoticePaths, errorMessage, externalUserDataDirFromProfileId
 import { normalizeMiniProfileIds, normalizeProfileOrder } from "./profile-layout";
 import { ProfileRuntimeMaintenance } from "./profile-maintenance";
 import { ProfileManagerError } from "./profile-manager-error";
-import { loginFailure, loginProgress, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
+import { googleLoginSkipped, loginFailure, loginProgress, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
 import { DefaultTargetStore } from "./default-targets";
 import type { InputGuardFactory } from "./input-guard";
 import { ProfileStateReader, type CollectedProfileState, type ControlAdmissionState } from "./profile-state";
@@ -90,6 +90,8 @@ interface TakeoverAgentConnectionsOptions {
 interface AccountSyncExecutionOptions {
   allowWindowsCrossDataDir?: boolean;
   copyWindowsLegacyEncryptionKey?: boolean;
+  // Clone, clone refresh and clone reset only; a sync the user asks for keeps carrying Google.
+  skipGoogleLogin?: boolean;
 }
 
 type AvailableCdpPortFinder = (startPort: number) => Promise<number>;
@@ -2290,9 +2292,16 @@ export class ProfileManager {
       unavailable = loginFailure(code === "NATIVE_DISCONNECTED" || code === "NATIVE_BROWSER_NOT_CONNECTED"
         ? "disconnected" : "export_failed");
     };
-    const protocolCookies = targetProfile.source === "isolated"
+    const exportedCookies = targetProfile.source === "isolated"
       ? await this.exportCookiesFromSourceProtocol(sourceProfile, reportLogin ? noteExportFailure : undefined)
       : null;
+    // Same scope as the login notice (macOS system Chrome), so every skip is reported.
+    const protocolCookies = exportedCookies && reportLogin && executionOptions.skipGoogleLogin
+      ? { ...exportedCookies, cookies: exportedCookies.cookies.filter((cookie) => !isGoogleLoginCookie(cookie)) }
+      : exportedCookies;
+    const googleSkipped = Boolean(protocolCookies && exportedCookies && protocolCookies.cookies.length < exportedCookies.cookies.length);
+    const noticeWithGoogle = (notice?: LoginNotice): LoginNotice | undefined =>
+      notice && googleSkipped ? googleLoginSkipped(notice) : notice;
     let loginNotice = reportLogin
       ? !protocolCookies ? unavailable
         : !protocolCookies.cookies.length ? loginFailure("empty") : loginProgress(false)
@@ -2384,7 +2393,7 @@ export class ProfileManager {
         skippedItems,
         launchedTarget: false,
         restoredTargetTabs: 0,
-        ...(loginNotice && { loginNotice }),
+        ...(loginNotice && { loginNotice: noticeWithGoogle(loginNotice) }),
         state: await this.getState()
       };
     }
@@ -2565,7 +2574,7 @@ export class ProfileManager {
       skippedItems,
       launchedTarget,
       restoredTargetTabs,
-      ...(loginNotice && { loginNotice }),
+      ...(loginNotice && { loginNotice: noticeWithGoogle(loginNotice) }),
       state: finalState
     };
   }
@@ -2718,7 +2727,8 @@ export class ProfileManager {
               pauseSignal,
               {
                 allowWindowsCrossDataDir: process.platform === "win32" && source.source === "isolated",
-                copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated"
+                copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated",
+                skipGoogleLogin: true
               }
             );
             loginNotice = sync?.loginNotice;
@@ -2827,7 +2837,8 @@ export class ProfileManager {
               pauseSignal,
               {
                 allowWindowsCrossDataDir: process.platform === "win32" && source.source === "isolated",
-                copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated"
+                copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated",
+                skipGoogleLogin: true
               }
             );
         refreshed.push({ profileId: targetId, name: clone.name, copiedCount: result.copiedItems.length,
@@ -2883,7 +2894,8 @@ export class ProfileManager {
       pauseSignal,
       {
         allowWindowsCrossDataDir: process.platform === "win32" && source.source === "isolated",
-        copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated"
+        copyWindowsLegacyEncryptionKey: process.platform === "win32" && source.source === "isolated",
+        skipGoogleLogin: true
       }
     );
   }

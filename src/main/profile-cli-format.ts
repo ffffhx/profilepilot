@@ -110,6 +110,7 @@ export function profileCliHelpText(): string {
 ${profileAdvancedHelpSection()}
 重要说明：
   - macOS 从系统 Chrome 复制时请查看 sync_status.summary 和每个目标的 login_notice；本地数据复制完成不等于网站已登录。
+  - macOS 从系统 Chrome 克隆（含刷新、重置副本）不带 Google 账号的登录，以免来源资料的 Google 被登出；需要时请在副本里单独登录。
   - clone / import / sync 复制或同步的是本地 Profile/账号数据（sync_status.local_data_synced），不会自动验证第三方网站实时登录态（live_web_auth_verified: false）；仍需打开目标站点确认登录是否有效。
   - DBSC/ABE 提示：硬件绑定的 DBSC/ABE 登录态（如 Google / 高风控 OAuth）无法跨克隆或跨机移植；涉及 Google/OAuth 登录流时，优先附着实时运行的 native:Default（ppilot browser --profile native:Default）。
   - start 响应会返回 effective_launch_mode 与 launch_mode_reason：若已迁移的未打包扩展在 Chrome 137+ 需要运行时加载，普通 start 也会自动开启 CDP；若 Profile 已在运行，则保持原模式不强行重启。

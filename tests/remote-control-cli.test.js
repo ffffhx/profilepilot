@@ -1,7 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs/promises'),os=require('node:os'),path=require('node:path'),net=require('node:net'),crypto=require('node:crypto');
 const {parseRemoteCliArgs,runRemoteCli}=require('../dist/main/remote-control-cli.js');
 const {runProfilePilotCli}=require('../dist/main/profilepilot-cli.js');
-const {RemoteSessionStore}=require('../dist/main/remote-control-client.js');
+const {RemoteSessionStore,RemoteControlConnection,resolveRemoteEndpointPath}=require('../dist/main/remote-control-client.js');
 const session='a'.repeat(32);
 const {remoteActionFeedback,saveRemoteFeedbackImages}=require('../dist/main/remote-control-cli.js');
 
@@ -76,4 +76,98 @@ test('real CLI transport stores lease credentials privately, writes image files,
   fail=true;assert.equal((await run(['windows','--session',session])).code,75);
   assert.equal((await run(['disconnect','--session',session])).code,0);assert.deepEqual((await store.list()).sessions,[]);
   supported=false;assert.equal((await run(['devices'])).code,69);
+});
+
+test('resolveRemoteEndpointPath discovers macOS ClipRelay endpoint with env override, managed-HOME fallback, and Windows parity',()=>{
+  const explicit=resolveRemoteEndpointPath({platform:'darwin',env:{PROFILEPILOT_REMOTE_ENDPOINT:'/custom/ai-endpoint.json',HOME:'/agent/home'},systemHomeDir:()=>'/Users/real',exists:()=>false});
+  assert.equal(explicit,'/custom/ai-endpoint.json');
+
+  const macEnvHome=path.join('/Users/custom','Library','Application Support','ClipRelay','ai-endpoint.json');
+  assert.equal(
+    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/custom'},systemHomeDir:()=>'/Users/real',exists:p=>p===macEnvHome}),
+    macEnvHome
+  );
+
+  // Managed Agent environment: $HOME is overridden, real UID home has ClipRelay's ai-endpoint.json.
+  const macRealHome=path.join('/Users/real','Library','Application Support','ClipRelay','ai-endpoint.json');
+  assert.equal(
+    resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/real/.persona/profile/home'},systemHomeDir:()=>'/Users/real',exists:p=>p===macRealHome}),
+    macRealHome
+  );
+
+  // When missing on macOS, returns non-empty path so diagnostics report REMOTE_APP_NOT_RUNNING instead of REMOTE_PLATFORM_UNAVAILABLE.
+  const macMissing=resolveRemoteEndpointPath({platform:'darwin',env:{HOME:'/Users/missing'},systemHomeDir:()=>'/Users/missing',exists:()=>false});
+  assert.equal(macMissing,path.join('/Users/missing','Library','Application Support','ClipRelay','ai-endpoint.json'));
+
+  // Windows parity.
+  assert.equal(
+    resolveRemoteEndpointPath({platform:'win32',env:{LOCALAPPDATA:'C:\\Users\\demo\\AppData\\Local'}}),
+    path.join('C:\\Users\\demo\\AppData\\Local','ClipRelay','ai-endpoint.json')
+  );
+  assert.equal(resolveRemoteEndpointPath({platform:'win32',env:{}}),'');
+
+  // Unsupported OS without override stays unavailable.
+  assert.equal(resolveRemoteEndpointPath({platform:'linux',env:{HOME:'/home/demo'}}),'');
+});
+
+test('macOS RemoteControlConnection gives accurate missing-app diagnostics, validates Unix socket path, and connects via real-home fallback',async t=>{
+  if(process.platform==='win32')return;
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'pp-mac-ep-'));
+  const fakeAgentHome=path.join(root,'agent-home');
+  const fakeRealHome=path.join(root,'real-home');
+  await fs.mkdir(fakeAgentHome,{recursive:true});
+  await fs.mkdir(fakeRealHome,{recursive:true});
+  t.after(()=>fs.rm(root,{recursive:true,force:true}));
+
+  // 1. Missing ai-endpoint.json on darwin reports REMOTE_APP_NOT_RUNNING (never REMOTE_PLATFORM_UNAVAILABLE).
+  const missingConn=new RemoteControlConnection({HOME:fakeAgentHome},{platform:'darwin',systemHomeDir:()=>fakeRealHome});
+  await assert.rejects(
+    missingConn.start(),
+    err=>err.code==='REMOTE_APP_NOT_RUNNING'&&/macOS ClipRelay/.test(err.message)
+  );
+
+  // 2. Relative / non-absolute socket address is rejected as REMOTE_INVALID_ENDPOINT.
+  const clipDir=path.join(fakeRealHome,'Library','Application Support','ClipRelay');
+  await fs.mkdir(clipDir,{recursive:true});
+  const endpointFile=path.join(clipDir,'ai-endpoint.json');
+  const token='d'.repeat(64);
+  await fs.writeFile(endpointFile,JSON.stringify({protocol:1,address:'relative.sock',token}),{mode:0o600});
+  const badAddrConn=new RemoteControlConnection({HOME:fakeAgentHome},{platform:'darwin',systemHomeDir:()=>fakeRealHome});
+  await assert.rejects(badAddrConn.start(),{code:'REMOTE_INVALID_ENDPOINT'});
+
+  // 3. Real Unix socket discovered via real-home fallback when $HOME is overridden (no PROFILEPILOT_REMOTE_ENDPOINT).
+  const sockPath=path.join(root,'ai-0123456789abcdef.sock');
+  const sockets=new Set();
+  const server=net.createServer(socket=>{
+    sockets.add(socket);socket.on('close',()=>sockets.delete(socket));
+    socket.setEncoding('utf8');let buffer='';
+    socket.on('data',chunk=>{
+      buffer+=chunk;let at;
+      while((at=buffer.indexOf('\n'))>=0){
+        const msg=JSON.parse(buffer.slice(0,at));buffer=buffer.slice(at+1);
+        if(msg.token){
+          if(msg.token!==token){socket.destroy();return;}
+          socket.write(JSON.stringify({id:msg.id,ok:true,result:{protocol:1,cliLeaseProtocol:1}})+'\n');
+        }else if(msg.method==='devices'){
+          socket.write(JSON.stringify({id:msg.id,ok:true,result:{devices:[{id:'paired:win-box',name:'Win Box',connectable:true}]}})+'\n');
+        }
+      }
+    });
+  });
+  await new Promise(resolve=>server.listen(sockPath,resolve));
+  t.after(async()=>{for(const s of sockets)s.destroy();await new Promise(resolve=>server.close(resolve));});
+  await fs.writeFile(endpointFile,JSON.stringify({protocol:1,address:sockPath,token}),{mode:0o600});
+
+  const conn=new RemoteControlConnection({HOME:fakeAgentHome},{platform:'darwin',systemHomeDir:()=>fakeRealHome});
+  await conn.start();
+  try{
+    const devices=await conn.call({method:'devices'});
+    assert.deepEqual(devices,{devices:[{id:'paired:win-box',name:'Win Box',connectable:true}]});
+  }finally{conn.close();}
+
+  // 4. Stale / wrong token rejected by server closes socket cleanly with REMOTE_OUTCOME_UNKNOWN.
+  await fs.writeFile(endpointFile,JSON.stringify({protocol:1,address:sockPath,token:'e'.repeat(64)}),{mode:0o600});
+  const wrongTokenConn=new RemoteControlConnection({HOME:fakeAgentHome},{platform:'darwin',systemHomeDir:()=>fakeRealHome});
+  await assert.rejects(wrongTokenConn.start(),{code:'REMOTE_OUTCOME_UNKNOWN'});
+  wrongTokenConn.close();
 });

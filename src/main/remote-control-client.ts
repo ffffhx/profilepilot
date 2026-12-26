@@ -1,11 +1,43 @@
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { resolveProfilePilotDataDir } from "./profilepilot-home";
+import { resolveProfilePilotDataDir, resolveSystemHomeDir } from "./profilepilot-home";
 
 export const remoteError = (code: string, message = code) => Object.assign(new Error(message), { code });
 const idPattern = /^[a-f0-9]{32}$/;
+
+export interface ResolveRemoteEndpointOptions {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  systemHomeDir?: () => string | undefined;
+  exists?: (targetPath: string) => boolean;
+}
+
+export function resolveRemoteEndpointPath(options: ResolveRemoteEndpointOptions = {}): string {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const exists = options.exists ?? existsSync;
+  const explicit = String(env.PROFILEPILOT_REMOTE_ENDPOINT || "").trim();
+  if (explicit) return explicit;
+  if (platform === "win32") {
+    return env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, "ClipRelay", "ai-endpoint.json") : "";
+  }
+  if (platform === "darwin") {
+    const rawEnvHome = env.HOME && env.HOME.trim() ? path.resolve(env.HOME.trim()) : os.homedir();
+    const envEndpoint = path.join(rawEnvHome, "Library", "Application Support", "ClipRelay", "ai-endpoint.json");
+    if (exists(envEndpoint)) return envEndpoint;
+    const realHomeRaw = (options.systemHomeDir ?? (() => resolveSystemHomeDir(env, platform)))();
+    const realHome = realHomeRaw && realHomeRaw.trim() ? path.resolve(realHomeRaw.trim()) : undefined;
+    if (realHome && realHome !== rawEnvHome) {
+      const realEndpoint = path.join(realHome, "Library", "Application Support", "ClipRelay", "ai-endpoint.json");
+      if (exists(realEndpoint)) return realEndpoint;
+    }
+    return envEndpoint;
+  }
+  return "";
+}
 export interface RemoteSession {
   session: string; leaseToken: string; deviceId: string; name: string; expiresAt: number; leaseSeconds: number;
 }
@@ -47,19 +79,27 @@ export class RemoteControlConnection {
   private socket?: net.Socket;
   private next = 0;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(private env: NodeJS.ProcessEnv = process.env) {}
+  constructor(private env: NodeJS.ProcessEnv = process.env, private options: Omit<ResolveRemoteEndpointOptions, "env"> = {}) {}
   async start(session?: RemoteSession) {
-    const file = this.env.PROFILEPILOT_REMOTE_ENDPOINT || (process.platform === "win32" && this.env.LOCALAPPDATA
-      ? path.join(this.env.LOCALAPPDATA, "ClipRelay", "ai-endpoint.json") : "");
-    if (!file) throw remoteError("REMOTE_PLATFORM_UNAVAILABLE", "当前远控后台由 Windows ClipRelay 提供。请在已安装应用的 Windows 电脑运行此命令。");
+    const platform = this.options.platform ?? process.platform;
+    const file = resolveRemoteEndpointPath({ ...this.options, env: this.env, platform });
+    if (!file) throw remoteError("REMOTE_PLATFORM_UNAVAILABLE", "当前远控后台由 Windows 或 macOS ClipRelay 提供。请在已安装应用的 Windows 或 macOS 电脑运行此命令。");
     let endpoint: any;
     try {
       const stat = await fs.lstat(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) throw new Error();
       endpoint = JSON.parse(await fs.readFile(file, "utf8"));
-    } catch { throw remoteError("REMOTE_APP_NOT_RUNNING", "未找到 ClipRelay 后台连接。请安装或启动 ClipRelay 应用；无需配置 MCP。"); }
-    if (endpoint.protocol !== 1 || typeof endpoint.address !== "string" || !/^[a-f0-9]{64}$/.test(endpoint.token)
-      || process.platform === "win32" && !/^\\\\\.\\pipe\\ClipRelay-AI-[a-f0-9]{32}$/.test(endpoint.address))
+    } catch {
+      throw remoteError(
+        "REMOTE_APP_NOT_RUNNING",
+        platform === "darwin"
+          ? "未找到 macOS ClipRelay 后台连接（ai-endpoint.json）。请启动或更新 macOS 版 ClipRelay 应用；无需配置 MCP。"
+          : "未找到 ClipRelay 后台连接。请安装或启动 ClipRelay 应用；无需配置 MCP。"
+      );
+    }
+    if (endpoint.protocol !== 1 || typeof endpoint.address !== "string" || !endpoint.address || !/^[a-f0-9]{64}$/.test(endpoint.token)
+      || (platform === "win32" && !/^\\\\\.\\pipe\\ClipRelay-AI-[a-f0-9]{32}$/.test(endpoint.address))
+      || (platform !== "win32" && (!path.isAbsolute(endpoint.address) || endpoint.address.includes("\0"))))
       throw remoteError("REMOTE_INVALID_ENDPOINT");
     const socket = this.socket = net.createConnection(endpoint.address);
     socket.setEncoding("utf8");
@@ -85,7 +125,14 @@ export class RemoteControlConnection {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => { socket.destroy(); reject(remoteError("REMOTE_APP_NOT_RUNNING")); }, 5000);
       socket.once("connect", () => { clearTimeout(timer); resolve(); });
-      socket.once("error", () => { clearTimeout(timer); reject(remoteError("REMOTE_APP_NOT_RUNNING", "ClipRelay 后台连接不可用，请确认应用正在运行。")); });
+      socket.once("error", (err: NodeJS.ErrnoException) => {
+        clearTimeout(timer);
+        if (platform !== "win32" && (err?.code === "EPERM" || err?.code === "EACCES")) {
+          reject(remoteError("SANDBOX_SOCKET_EPERM", `无法连接 ClipRelay 本地套接字（${err.code}）；当前环境可能处于沙箱限制中。`));
+          return;
+        }
+        reject(remoteError("REMOTE_APP_NOT_RUNNING", "ClipRelay 后台连接不可用，请确认应用正在运行。"));
+      });
     });
     const hello = await this.call({ token: endpoint.token, client: "cli", ...(session ? { session: session.session, leaseToken: session.leaseToken } : {}) });
     if (hello.cliLeaseProtocol !== 1) throw remoteError("REMOTE_UPDATE_REQUIRED", "请更新 ClipRelay 应用到支持 CLI 会话的版本。");

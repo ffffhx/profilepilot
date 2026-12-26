@@ -1,6 +1,6 @@
 # ppilot remote: computer control
 
-Use `ppilot remote --help` for the installed command contract. This entry directly calls the ClipRelay background service; it does not start or require MCP. The current background implementation runs on Windows. The controlling computer needs an installed, running ClipRelay application; the target needs the corresponding host service and must allow connections. Browser and Electron operations also require the target's ProfilePilot CLI and its prepared extension or registered Gateway connection.
+Use `ppilot remote --help` for the installed command contract. This entry directly calls the ClipRelay background service; it does not start or require MCP. The background service runs inside the installed ClipRelay desktop application on Windows or macOS. The controlling computer needs an installed, running ClipRelay application; the target needs the corresponding host service and must allow connections. Browser and Electron operations also require the target's ProfilePilot CLI and its prepared extension or registered Gateway connection.
 
 ## Select a computer and keep its session
 

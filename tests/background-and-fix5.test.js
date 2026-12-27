@@ -322,6 +322,53 @@ test("Fix #5.1: extension.reload and cookies.import reject sessionless calls whi
   assert.equal(history[0].id, "h1");
 });
 
+test("cookies.import leaves Google sign-in out unless asked, and refuses Google-only input instead of reporting success", async (t) => {
+  const { service, bridgeCalls } = makeIntegratedService(t);
+  await service.request({ requestId: randomUUID(), method: "claim", profileId: "native:Default", sessionId: "s1", params: { tabId: 7 } });
+  // Fake values only.
+  const google = [
+    { domain: ".google.com", name: "SID", value: "fake-g1" },
+    { url: "https://accounts.google.com/", name: "__Host-GAPS", value: "fake-g2" },
+    { domain: ".youtube.com", name: "LOGIN_INFO", value: "fake-g3" }
+  ];
+  const others = [
+    { domain: ".github.com", name: "user_session", value: "fake-1" },
+    { url: "https://example.test/", name: "token", value: "fake-2" }
+  ];
+  const importCookies = (params) => service.request({
+    requestId: randomUUID(), method: "cookies.import", profileId: "native:Default", sessionId: "s1", params
+  });
+  const sent = () => bridgeCalls.filter((call) => call.method === "cookies.import");
+  const namesOf = (cookies) => cookies.map((cookie) => cookie.name);
+
+  // Other sites are untouched and nothing is said about Google.
+  const plain = await importCookies({ cookies: others });
+  assert.deepEqual(namesOf(sent().at(-1).params.cookies), namesOf(others));
+  assert.equal("googleSkipped" in plain, false);
+
+  // Mixed input: Google is left out by default and the result says so.
+  const mixed = await importCookies({ cookies: [...google, ...others] });
+  assert.deepEqual(namesOf(sent().at(-1).params.cookies), namesOf(others));
+  assert.equal(mixed.imported, others.length);
+  assert.equal(mixed.googleSkipped, google.length);
+  assert.match(mixed.googleNotice, /3 个 Google 账号的登录 Cookie 没有导入，其他照常导入.*可能让来源资料的 Google 被登出.*没有用真实账号验证过.*includeGoogleLogin: true/);
+
+  // Google only: never a silent skip reported as success.
+  const before = sent().length;
+  await assert.rejects(importCookies({ cookies: google }), (error) =>
+    error.code === "NATIVE_GOOGLE_LOGIN_CONFIRMATION_REQUIRED" && error.recovery.actionOutcome === "not-executed" &&
+    /全部是 Google 账号的登录，没有导入.*可能.*includeGoogleLogin: true/.test(error.message));
+  assert.equal(sent().length, before);
+
+  // An explicit request carries everything.
+  const asked = await importCookies({ cookies: [...google, ...others], includeGoogleLogin: true });
+  assert.deepEqual(namesOf(sent().at(-1).params.cookies), namesOf([...google, ...others]));
+  assert.equal(asked.imported, google.length + others.length);
+  assert.equal("googleSkipped" in asked, false);
+  const onlyGoogle = await importCookies({ cookies: google, includeGoogleLogin: true });
+  assert.equal(onlyGoogle.imported, google.length);
+});
+
 test("Fix #5.1: cookies.import requires active agent ownership and extension.reload blocks concurrent active sessions before cleanly reloading sole owner", async (t) => {
   const { service, ext, bridgeCalls } = makeIntegratedService(t);
 

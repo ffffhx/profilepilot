@@ -1,6 +1,7 @@
 import { isBusyAction } from "./busy-view";
 import { store } from "../state";
 import type { PublicProfile } from "../../shared/types";
+import { googleSyncDefault, needsLoginNotice } from "../../shared/login-notice";
 import { escapeHtml, formatDate, isWindowsCrossDataDirAccountSyncUnsupported, profileStatusLabel, renderButtonLabel, renderOperationProgress, sourceLabel } from "../util";
 
 export function isAccountSyncBlockedInUi(
@@ -24,6 +25,15 @@ export function isAccountSyncBlockedInUi(
   return isWindowsCrossDataDirAccountSyncUnsupported(platform, source, target);
 }
 
+// 与主进程跳过 Google 登录的范围一致：macOS 系统 Chrome 到独立 Profile。
+export function accountSyncSkipsGoogleByDefault(
+  platform: string | undefined,
+  source: PublicProfile | null,
+  target: PublicProfile | null
+): boolean {
+  return Boolean(source && target && needsLoginNotice(platform as NodeJS.Platform, source, target));
+}
+
 // 合并同步面板：可迁移的 Profile 数据 + 插件共用一对源/目标 Profile，
 // 默认两项都同步，也可以只勾其中一项。
 export function renderSyncPanel(profiles: PublicProfile[]): string {
@@ -43,6 +53,7 @@ export function renderSyncPanel(profiles: PublicProfile[]): string {
   const accountSyncUnsupported = isAccountSyncBlockedInUi(store.state?.platform, sourceProfile, targetProfile);
   const effectiveAccountPart = partAccount && !accountSyncUnsupported;
   const canSync = Boolean(sourceProfile && targetProfile && sourceProfile.id !== targetProfile.id) && (effectiveAccountPart || partExtensions);
+  const googleChoice = effectiveAccountPart && accountSyncSkipsGoogleByDefault(store.state?.platform, sourceProfile, targetProfile);
   const syncingAccount = isBusyAction("account-sync");
   const syncButtonLabel = "同步";
   const syncingLabel = runningBlocker ? "关闭并同步中…" : "同步中…";
@@ -82,6 +93,14 @@ export function renderSyncPanel(profiles: PublicProfile[]): string {
               <input type="checkbox" data-sync-part-extensions ${partExtensions ? "checked" : ""} ${store.busy ? "disabled" : ""} />
               <span>插件</span>
             </label>
+            ${
+              googleChoice
+                ? `<label class="check-control self-end">
+              <input type="checkbox" data-sync-include-google ${store.syncIncludeGoogle ? "checked" : ""} ${store.busy ? "disabled" : ""} />
+              <span>带上 Google 登录</span>
+            </label>`
+                : ""
+            }
             <label class="check-control account-sync-launch self-end">
               <input type="checkbox" data-launch-synced-profile ${store.launchSyncedProfile ? "checked" : ""} ${store.busy ? "disabled" : ""} />
               <span>${launchLabel}</span>
@@ -100,6 +119,12 @@ export function renderSyncPanel(profiles: PublicProfile[]): string {
       ${
         accountSyncUnsupported
           ? '<p class="field-note warning">Windows 无法在不同 user-data-dir 之间可靠复制登录态。这里可只同步插件；独立 Agent 浏览器请首次启动后手动登录，并持续复用同一个 Profile。</p>'
+          : ""
+      }
+
+      ${
+        googleChoice
+          ? `<p class="field-note${store.syncIncludeGoogle ? " warning" : ""}" data-sync-google-note>${escapeHtml(googleSyncDefault)}${store.syncIncludeGoogle ? "你已勾选“带上 Google 登录”，同步前会再确认一次。" : "需要 Google 时请在目标里单独登录，或勾选“带上 Google 登录”。"}</p>`
           : ""
       }
 

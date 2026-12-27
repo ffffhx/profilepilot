@@ -306,6 +306,7 @@ function parseProfileSyncArgs(rest: string[], json: boolean): ParsedProfileCliCo
   let onlyChanged = true;
   let includeExtensions = false;
   let onlyExtensions = false;
+  let includeGoogleLogin = false;
   let launchTarget = false;
   let dryRun = false;
   const fail = (message: string): never => { throw new Error(message); };
@@ -315,6 +316,7 @@ function parseProfileSyncArgs(rest: string[], json: boolean): ParsedProfileCliCo
     if (token === "--all" || token === "--full") { onlyChanged = false; continue; }
     if (token === "--include-extensions") { includeExtensions = true; continue; }
     if (token === "--only-extensions") { onlyExtensions = true; continue; }
+    if (token === "--include-google") { includeGoogleLogin = true; continue; }
     if (token === "--launch" || token === "--launch-target") { launchTarget = true; continue; }
     if (token === "--dry-run") { dryRun = true; continue; }
     const parsedFlag = splitLongFlag(token);
@@ -333,8 +335,11 @@ function parseProfileSyncArgs(rest: string[], json: boolean): ParsedProfileCliCo
     } else if (!token.startsWith("--") && target === undefined) {
       target = token;
     } else {
-      throw new Error("sync 用法：profile sync <源名称|ID> <目标名称|ID> [--all] [--include-extensions] [--only-extensions] [--launch] [--dry-run] [--json]");
+      throw new Error("sync 用法：profile sync <源名称|ID> <目标名称|ID> [--all] [--include-extensions] [--only-extensions] [--include-google] [--launch] [--dry-run] [--json]");
     }
+  }
+  if (includeGoogleLogin && onlyExtensions) {
+    throw new Error("--include-google 只对账号数据同步有效，不能和 --only-extensions 一起用。");
   }
 
   return {
@@ -346,6 +351,7 @@ function parseProfileSyncArgs(rest: string[], json: boolean): ParsedProfileCliCo
       ...(onlyChanged ? {} : { onlyChanged: false }),
       ...(includeExtensions ? { includeExtensions: true } : {}),
       ...(onlyExtensions ? { onlyExtensions: true } : {}),
+      ...(includeGoogleLogin ? { includeGoogleLogin: true } : {}),
       ...(launchTarget ? { launchTarget: true } : {}),
       ...(dryRun ? { dryRun: true } : {})
     }

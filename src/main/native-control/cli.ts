@@ -102,6 +102,8 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
                                  Select, create, or close an authorized tab
   dialog [accept|dismiss]        Handle pending JS alert/confirm/prompt dialog
   cookies.export | cookies.import  Protocol-level decrypted cookie sync
+                                 cookies.import leaves Google sign-in cookies out unless params has includeGoogleLogin:true
+                                 (carrying them may sign the source profile out of Google); Google-only input is refused
   cdp METHOD --params JSON [--allow-activate]
                                  Full Chrome-supported CDP, --cdp-session ID for OOPIF (--allow-activate for explicit bringToFront/activateTarget)
   extension-ui connect          Current tab's extension UI; params {extensionId}

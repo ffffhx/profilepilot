@@ -5,7 +5,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { ProfileManager } = require("../dist/main/profile-manager.js");
 const { isGoogleLoginCookie } = require("../dist/main/account-sync.js");
-const { googleLoginSkipped, loginFailure, loginProgress, loginSummary, needsLoginNotice } = require("../dist/shared/login-notice.js");
+const { googleLoginIncluded, googleLoginSkipped, googleSyncDefault, googleSyncOptIn, loginFailure, loginProgress, loginSummary, needsLoginNotice } = require("../dist/shared/login-notice.js");
 
 const source = { id: "native:Test", source: "native", browserKind: "chrome", name: "Source", running: false };
 const target = { id: "isolated:Test", source: "isolated", name: "Target", running: false, cdpPort: null };
@@ -187,13 +187,91 @@ test("a clone without Google cookies reports nothing about Google", mac, async t
   assert.deepEqual(outcome.loginNotice, loginProgress(false));
 });
 
-test("an account sync the user asks for still carries Google", mac, async t => {
-  const { manager, sync } = await fixture(t);
+test("an account sync the user asks for leaves Google behind by default, keeps other sites and says why", mac, async t => {
+  const { manager, sync, to } = await fixture(t);
   manager.customExportExtensionCookies = async () => [...googleCookies, ...otherCookies];
   const outcome = await sync();
+  assert.deepEqual(names(await staged(manager)), names(otherCookies));
+  assert.deepEqual(outcome.loginNotice, googleLoginSkipped(loginProgress(false), "sync"));
+  assert.equal(outcome.loginNotice.googleSkipped, true);
+  assert.equal(outcome.loginNotice.googleIncluded, undefined);
+  assert.match(outcome.loginNotice.message, /暂存.*同步默认不带 Google 登录.*可能让来源资料的 Google 被登出.*明确选择带上 Google 登录后重新同步/);
+  assert.doesNotMatch(outcome.loginNotice.message, /克隆/);
+  assert.equal(await fs.readFile(path.join(to, "Bookmarks"), "utf8"), "test-only");
+});
+
+test("an account sync carries Google only when the request asks for it, and warns", mac, async t => {
+  const { manager } = await fixture(t);
+  manager.customExportExtensionCookies = async () => [...googleCookies, ...otherCookies];
+  const request = { sourceProfileId: source.id, targetProfileId: target.id };
+  for (const includeGoogleLogin of [false, undefined, "true", 1]) {
+    await manager.syncAccount({ ...request, includeGoogleLogin });
+    assert.deepEqual(names(await staged(manager)), names(otherCookies), String(includeGoogleLogin));
+  }
+  const outcome = await manager.syncAccount({ ...request, includeGoogleLogin: true });
   assert.deepEqual(names(await staged(manager)), names([...googleCookies, ...otherCookies]));
+  assert.deepEqual(outcome.loginNotice, googleLoginIncluded(loginProgress(false)));
+  assert.equal(outcome.loginNotice.googleIncluded, true);
+  assert.equal(outcome.loginNotice.googleSkipped, undefined);
+  assert.match(outcome.loginNotice.message, /暂存.*已按你的选择带上 Google 账号的登录.*可能因此被登出/);
+});
+
+test("asking for Google when the source has none reports nothing about Google", mac, async t => {
+  const { manager } = await fixture(t);
+  manager.customExportExtensionCookies = async () => otherCookies;
+  const outcome = await manager.syncAccount({ sourceProfileId: source.id, targetProfileId: target.id, includeGoogleLogin: true });
+  assert.deepEqual(names(await staged(manager)), names(otherCookies));
   assert.deepEqual(outcome.loginNotice, loginProgress(false));
-  assert.doesNotMatch(outcome.loginNotice.message, /Google/);
+});
+
+test("a sync whose source has nothing but Google says Google was left out instead of reporting plain success", mac, async t => {
+  const { manager, destination } = await fixture(t);
+  Object.assign(destination, { running: true, cdpPort: 12345 });
+  manager.inspectAccountSyncDiff = async () => ({ items: [] });
+  manager.customExportExtensionCookies = async () => googleCookies;
+  manager.injectCookiesOverCdp = async () => { throw Error("nothing should be applied"); };
+  const { loginNotice } = await manager.syncAccount({ sourceProfileId: source.id, targetProfileId: target.id });
+  assert.equal(loginNotice.status, "not_transferred");
+  assert.equal(loginNotice.googleSkipped, true);
+  assert.match(loginNotice.message, /^Google 账号的登录没有带过去：同步默认不带 Google 登录/);
+  assert.doesNotMatch(loginNotice.message, /扩展没有返回/);
+});
+
+test("a clone never carries Google, even if the request asks for it", mac, async t => {
+  const { manager } = await fixture(t);
+  manager.customExportExtensionCookies = async () => [...googleCookies, ...otherCookies];
+  const outcome = await manager.syncAccount(
+    { sourceProfileId: source.id, targetProfileId: target.id, includeGoogleLogin: true }, ...fromClone);
+  assert.deepEqual(names(await staged(manager)), names(otherCookies));
+  assert.deepEqual(outcome.loginNotice, googleLoginSkipped(loginProgress(false)));
+  assert.match(outcome.loginNotice.message, /克隆不带 Google 登录/);
+});
+
+test("a sync between managed profiles is outside the Google default and stays as it was", mac, async t => {
+  const { manager } = await fixture(t);
+  const managed = { id: "isolated:Other", source: "isolated", name: "Managed", running: true, cdpPort: 23456 };
+  manager.getState = async () => ({ profiles: [managed, { ...target }] });
+  manager.resolveAccountSyncLocation = (resolve => async profile =>
+    resolve(profile.id === managed.id ? source : profile))(manager.resolveAccountSyncLocation);
+  manager.customExportCdpCookies = async () => [...googleCookies, ...otherCookies];
+  const outcome = await manager.syncAccount({ sourceProfileId: managed.id, targetProfileId: target.id });
+  assert.deepEqual(names(await staged(manager)), names([...googleCookies, ...otherCookies]));
+  assert.equal(outcome.loginNotice, undefined);
+});
+
+test("the Google wording says the risk is possible and unverified, never proven", () => {
+  for (const text of [googleSyncDefault, googleSyncOptIn]) {
+    assert.match(text, /可能让来源资料的 Google 被登出/);
+    assert.match(text, /推断，没有用真实账号验证过/);
+    assert.doesNotMatch(text, /已证实|已验证|一定会|必然/);
+  }
+  assert.match(googleSyncDefault, /同步默认不带 Google 账号的登录.*其他网站照旧同步/);
+  const skipped = googleLoginSkipped(loginProgress(true), "sync");
+  assert.match(skipped.message, /尚未验证.*同步默认不带 Google 登录.*在目标里单独登录 Google/);
+  assert.notEqual(skipped.message, googleLoginSkipped(loginProgress(true)).message);
+  const failure = loginFailure("disconnected");
+  assert.deepEqual(googleLoginSkipped(failure, "sync"), failure);
+  assert.deepEqual(googleLoginIncluded(failure), failure);
 });
 
 test("the Google notice only extends an outcome where login data moved", () => {

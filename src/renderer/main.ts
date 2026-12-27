@@ -8,7 +8,7 @@ import { activateBusyStep, busyStepsKey, emphasizeName, focusProfileFromUi, hand
 import { closeModalFromUi, executeAgentTakeoverConfirm, executeBifrostStartAndLaunch, executeConfirmIntent } from "./confirm";
 import { normalizeProxyServerInput } from "./proxy";
 import { experimentalProxyRoutingEnabled, onExperimentalFeaturesChanged } from "./experimental-features";
-import { isAccountSyncBlockedInUi } from "./render/account-sync";
+import { accountSyncSkipsGoogleByDefault, isAccountSyncBlockedInUi } from "./render/account-sync";
 import { clampCloneCount } from "./render/clone-pool";
 import { isExtensionMigrationActionItem } from "./render/extensions";
 import { focusLiveTab, openLiveZoom, refreshLiveViewNow, requestLiveViewNow, startLiveViewLoop, toggleLiveScreenshot } from "./render/live-view";
@@ -817,6 +817,8 @@ appRoot.addEventListener("click", (event) => {
     store.accountSyncDiff = null;
     store.accountSyncResult = null;
     store.accountSyncMenuOpen = null;
+    // 换了来源或目标，带 Google 的选择不沿用。
+    store.syncIncludeGoogle = false;
     render();
     return;
   }
@@ -1193,7 +1195,10 @@ appRoot.addEventListener("click", (event) => {
         syncExtensions: store.syncExtensionsPart,
         shouldCloseTarget,
         existingRecordSyncedAt: existingRecord?.syncedAt || null,
-        launchTarget: store.launchSyncedProfile
+        launchTarget: store.launchSyncedProfile,
+        googleLogin: !syncAccount || !accountSyncSkipsGoogleByDefault(store.state.platform, sourceProfile, targetProfile)
+          ? null
+          : store.syncIncludeGoogle ? "include" : "skip"
       }
     };
     render();
@@ -2018,6 +2023,12 @@ appRoot.addEventListener("change", (event) => {
 
   if (target instanceof HTMLInputElement && target.matches("[data-sync-part-account]")) {
     store.syncAccountPart = target.checked;
+    render();
+    return;
+  }
+
+  if (target instanceof HTMLInputElement && target.matches("[data-sync-include-google]")) {
+    store.syncIncludeGoogle = target.checked;
     render();
     return;
   }

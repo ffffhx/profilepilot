@@ -481,6 +481,8 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
   const sourceProfile = store.state?.profiles.find((profile) => profile.id === intent.sourceProfileId);
   const targetProfile = store.state?.profiles.find((profile) => profile.id === intent.targetProfileId);
   store.modal = null;
+  // 带 Google 只对这一次确认有效，下次同步回到默认不带。
+  store.syncIncludeGoogle = false;
 
   if (!sourceProfile || !targetProfile) {
     render();
@@ -502,7 +504,8 @@ export function executeProfileSyncConfirm(intent: Extract<ConfirmIntent, { kind:
           sourceProfileId: intent.sourceProfileId,
           targetProfileId: intent.targetProfileId,
           launchTarget: launchViaAccountSync,
-          onlyChanged: false
+          onlyChanged: false,
+          ...(intent.googleLogin === "include" && { includeGoogleLogin: true })
         });
         store.accountSyncResult = result;
         loginMessage = result.loginNotice?.message ?? "";

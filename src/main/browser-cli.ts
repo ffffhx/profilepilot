@@ -29,7 +29,7 @@ Profile management (desktop app on macOS/Windows; standalone Node gateway on hea
   ppilot browser profile create --name NAME [--json]                          Create an empty managed Profile
   ppilot browser profile clone <SRC> [--name PREFIX] [--count 1-20] [--base-port PORT] [--include-extensions] [--launch] [--dry-run] [--json]
   ppilot browser profile import <NATIVE_SRC>|--all [--name PREFIX] [--base-port PORT] [--include-extensions] [--launch] [--dry-run] [--json]
-  ppilot browser profile sync <SRC> <TARGET> [--all] [--include-extensions] [--only-extensions] [--launch] [--dry-run] [--json]
+  ppilot browser profile sync <SRC> <TARGET> [--all] [--include-extensions] [--only-extensions] [--include-google] [--launch] [--dry-run] [--json]
   ppilot browser profile rename <NAME|ID> NEW_NAME [--json]
   ppilot browser profile configure <NAME|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <NAME|ID> [--cdp [PORT]] [--headless|--headed] [--xvfb] [--no-sandbox] [--json]

@@ -644,6 +644,114 @@ test("renderer enables a paused dedicated Bifrost rule without a confirm dialog"
   }
 });
 
+// Synthetic profiles only; nothing here opens a browser or reads a real profile.
+const syncProfiles = () => [
+  profile({ id: "native:Default", name: "Chrome", source: "native", browserKind: "chrome", running: false }),
+  profile({ id: "isolated:agent", name: "Agent", source: "isolated", running: false }),
+  profile({ id: "isolated:other", name: "Other", source: "isolated", running: false })
+];
+const syncIntent = (googleLogin) => ({
+  kind: "profile-sync", sourceProfileId: "native:Default", targetProfileId: "isolated:agent",
+  syncAccount: true, syncExtensions: false, shouldCloseTarget: false, existingRecordSyncedAt: null,
+  launchTarget: false, googleLogin
+});
+
+test("renderer sync confirm states the Google default and asks again before carrying Google", () => {
+  const { confirm } = loadConfirmHarness({ profiles: syncProfiles() });
+
+  const skip = confirm.confirmModalView(syncIntent("skip"));
+  assert.equal(skip.confirmLabel, "同步");
+  assert.deepEqual(skip.summary.find(row => row.label === "Google 登录"), { label: "Google 登录", value: "不带（默认）" });
+  const skipLine = skip.body.find(line => /Google/.test(line));
+  assert.match(skipLine, /同步默认不带 Google 账号的登录.*可能让来源资料的 Google 被登出.*没有用真实账号验证过.*其他网站照旧同步.*在 Agent 里单独登录.*勾选“带上 Google 登录”/);
+
+  const include = confirm.confirmModalView(syncIntent("include"));
+  assert.equal(include.confirmLabel, "带上 Google 并同步");
+  assert.equal(include.tone, "warn");
+  assert.deepEqual(include.summary.find(row => row.label === "Google 登录"), { label: "Google 登录", value: "带上（你已选择）" });
+  const includeLine = include.body.find(line => /Google/.test(line));
+  assert.match(includeLine, /你选择了带上 Google 登录.*可能让来源资料的 Google 被登出.*没有用真实账号验证过.*Chrome 的 Google 如果被登出.*请取消/);
+  for (const line of [skipLine, includeLine]) assert.doesNotMatch(line, /已证实|已验证|一定会|必然/);
+
+  // Outside the default's scope the dialog does not mention Google at all.
+  const outside = confirm.confirmModalView(syncIntent(null));
+  assert.equal(outside.confirmLabel, "同步");
+  assert.equal(outside.summary.some(row => row.label === "Google 登录"), false);
+  assert.equal(outside.body.some(line => /Google/.test(line)), false);
+});
+
+test("renderer sync sends includeGoogleLogin only for an explicit choice and shows what happened to Google", async () => {
+  const { googleLoginIncluded, googleLoginSkipped, loginProgress } = loadTsModule("src/shared/login-notice.ts");
+  for (const [googleLogin, notice, expected, toast] of [
+    ["skip", googleLoginSkipped(loginProgress(true), "sync"), false, /本地数据同步完成。.*Google 账号的登录没有带过去：同步默认不带 Google 登录/],
+    [null, undefined, false, /^账号同步完成$/],
+    ["include", googleLoginIncluded(loginProgress(true)), true, /本地数据同步完成。.*已按你的选择带上 Google 账号的登录/]
+  ]) {
+    const { calls, confirm, store, waitForBusy } = loadConfirmHarness({ profiles: syncProfiles(), syncLoginNotice: notice });
+    store.syncIncludeGoogle = googleLogin === "include";
+    confirm.executeProfileSyncConfirm(syncIntent(googleLogin));
+    await waitForBusy();
+    // The choice covers one confirmed sync only.
+    assert.equal(store.syncIncludeGoogle, false);
+    assert.equal(calls.syncAccountArgs.length, 1);
+    assert.equal(calls.syncAccountArgs[0].includeGoogleLogin === true, expected, String(googleLogin));
+    assert.equal("includeGoogleLogin" in calls.syncAccountArgs[0], expected);
+    assert.match(calls.toasts.at(-1).message, toast);
+  }
+});
+
+test("renderer sync panel offers the Google choice unchecked, only where Google is left out by default", () => {
+  const profiles = syncProfiles();
+  const store = {
+    state: { ...appState(profiles), platform: "darwin" },
+    accountSyncSourceId: "native:Default", accountSyncTargetId: "isolated:agent", accountSyncMenuOpen: null,
+    syncAccountPart: true, syncExtensionsPart: true, syncIncludeGoogle: false, launchSyncedProfile: false,
+    busy: false, busyState: null, nativeExtensionBrowsers: []
+  };
+  const text = value => String(value ?? "");
+  const panel = loadTsModule("src/renderer/render/account-sync.ts", {
+    stubs: {
+      "src/renderer/state.ts": { store },
+      "src/renderer/render/busy-view.ts": { isBusyAction: () => false },
+      "src/renderer/util.ts": {
+        escapeHtml: text, formatDate: text, profileStatusLabel: () => "", sourceLabel: () => "",
+        renderButtonLabel: (_busy, label) => label, renderOperationProgress: () => "",
+        isWindowsCrossDataDirAccountSyncUnsupported: () => false
+      }
+    }
+  });
+  const html = () => panel.renderSyncPanel(profiles);
+  const box = () => html().match(/<input type="checkbox" data-sync-include-google[^>]*>/)?.[0];
+  const note = () => html().match(/<p class="field-note[^"]*" data-sync-google-note>[^<]*<\/p>/)?.[0];
+
+  assert.ok(box());
+  assert.doesNotMatch(box(), /checked/);
+  assert.match(html(), /带上 Google 登录/);
+  assert.match(note(), /同步默认不带 Google 账号的登录.*可能.*没有用真实账号验证过.*其他网站照旧同步.*在目标里单独登录/);
+  assert.doesNotMatch(note(), /warning/);
+  assert.match(html(), /data-sync-part-account checked/);
+
+  store.syncIncludeGoogle = true;
+  assert.match(box(), /checked/);
+  assert.match(note(), /field-note warning.*同步前会再确认一次/);
+  store.syncIncludeGoogle = false;
+
+  // Managed source, another platform, or no account data: nothing is filtered, so no choice is shown.
+  store.accountSyncSourceId = "isolated:other";
+  assert.equal(box(), undefined);
+  assert.equal(note(), undefined);
+  store.accountSyncSourceId = "native:Default";
+  store.state.platform = "win32";
+  assert.equal(box(), undefined);
+  store.state.platform = "darwin";
+  store.syncAccountPart = false;
+  assert.equal(box(), undefined);
+  store.syncAccountPart = true;
+  assert.equal(panel.accountSyncSkipsGoogleByDefault("darwin", profiles[0], profiles[1]), true);
+  assert.equal(panel.accountSyncSkipsGoogleByDefault("darwin", profiles[2], profiles[1]), false);
+  assert.equal(panel.accountSyncSkipsGoogleByDefault("darwin", null, profiles[1]), false);
+});
+
 function loadConfirmHarness(options = {}) {
   const calls = {
     busyStates: [],
@@ -653,6 +761,7 @@ function loadConfirmHarness(options = {}) {
     launchProfileWithCdpArgs: [],
     renderCount: 0,
     setProfileProxyArgs: [],
+    syncAccountArgs: [],
     takeoverArgs: [],
     toasts: []
   };
@@ -692,6 +801,10 @@ function loadConfirmHarness(options = {}) {
         },
         async getBifrostSnapshot() {
           return options.launchSnapshot || { running: true, ports: [] };
+        },
+        async syncAccount(request) {
+          calls.syncAccountArgs.push(request);
+          return { state: store.state, targetProfileId: request.targetProfileId, loginNotice: options.syncLoginNotice };
         },
         async takeoverAgentConnections(...args) {
           calls.takeoverArgs.push(args);

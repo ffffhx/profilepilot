@@ -317,6 +317,65 @@ test("clone and import output tells the user Google login was left behind", asyn
   }
 });
 
+test("profile sync leaves Google behind by default, carries it only with --include-google, and says which", async () => {
+  const { googleLoginIncluded, googleLoginSkipped, loginProgress } = require("../dist/shared/login-notice.js");
+  const cli = (...flags) => parseProfilePilotCliArgs(["browser", "profile", "sync", "native:Default", "isolated:alpha", ...flags]).command;
+  assert.equal(cli("--json").includeGoogleLogin, undefined);
+  assert.equal(cli("--include-google", "--json").includeGoogleLogin, true);
+  assert.throws(() => cli("--only-extensions", "--include-google"), /--include-google 只对账号数据同步有效/);
+
+  const manager = createFakeManager();
+  const sync = manager.syncAccount.bind(manager);
+  const run = (command, platform = "darwin") => executeProfilePilotManagementCommand(
+    { action: "profile.sync", source: "native:Default", target: "isolated:alpha", ...command }, { profileManager: manager, platform });
+  const lastRequest = () => manager.calls.filter(call => call.op === "syncAccount").at(-1).request;
+
+  manager.syncAccount = async request => ({ ...(await sync(request)), loginNotice: googleLoginSkipped(loginProgress(true), "sync") });
+  let data = await run({});
+  assert.equal("includeGoogleLogin" in lastRequest(), false);
+  assert.equal(data.google_login.policy, "skipped_by_default");
+  assert.match(data.google_login.note, /同步默认不带 Google 账号的登录.*可能.*没有用真实账号验证过.*其他网站照旧同步.*--include-google/);
+  assert.equal(data.account_sync.login_notice.googleSkipped, true);
+  assert.match(formatHumanSuccess({ ok: true, data }, "profile.sync"), /本地数据同步完成.*Google 账号的登录没有带过去：同步默认不带 Google 登录/);
+
+  manager.syncAccount = async request => ({ ...(await sync(request)), loginNotice: googleLoginIncluded(loginProgress(true)) });
+  data = await run({ includeGoogleLogin: true });
+  assert.equal(lastRequest().includeGoogleLogin, true);
+  assert.equal(data.google_login.policy, "included_on_request");
+  assert.match(data.google_login.note, /已按 --include-google 带上.*可能让来源资料的 Google 被登出/);
+  assert.equal(data.account_sync.login_notice.googleIncluded, true);
+  assert.match(data.sync_status.summary, /已按你的选择带上 Google 账号的登录/);
+
+  // A preview states the default without touching anything.
+  const before = manager.calls.filter(call => call.op === "syncAccount").length;
+  data = await run({ dryRun: true });
+  assert.equal(manager.calls.filter(call => call.op === "syncAccount").length, before);
+  assert.equal(data.google_login.policy, "skipped_by_default");
+  assert.match(data.sync_status.summary, /Dry run only.*同步默认不带 Google 账号的登录.*--include-google/);
+  assert.match(formatHumanSuccess({ ok: true, data }, "profile.sync"), /同步默认不带 Google 账号的登录/);
+
+  // Outside macOS system Chrome nothing is filtered, and the result says so instead of implying a skip.
+  manager.syncAccount = sync;
+  data = await run({}, "win32");
+  assert.equal(data.google_login.policy, "not_filtered");
+  assert.match(data.google_login.note, /不在默认跳过 Google 的范围内/);
+  data = await run({ source: "isolated:beta" });
+  assert.equal(data.google_login.policy, "not_filtered");
+  data = await run({ source: "isolated:beta", dryRun: true });
+  assert.doesNotMatch(data.sync_status.summary, /Google/);
+
+  data = await run({ onlyExtensions: true });
+  assert.equal("google_login" in data, false);
+  await assert.rejects(run({ onlyExtensions: true, includeGoogleLogin: true }),
+    error => error.code === "PROFILE_SYNC_GOOGLE_OPTION_INVALID");
+
+  const help = captureIo();
+  assert.equal(await runProfilePilotCli(["browser", "profile", "--help"], help.io), 0);
+  assert.match(help.stdout, /profile sync .*\[--include-google\]/);
+  assert.match(help.stdout, /同步默认不带 Google 账号的登录.*可能.*没有用真实账号验证过.*其他网站照旧同步.*--include-google/);
+  assert.match(browserCliHelp, /profile sync .*\[--include-google\]/);
+});
+
 test("profile.clone supports non-destructive dry-run, live execution, and sync status transparency", async () => {
   const manager = createFakeManager();
   let mutations = 0;

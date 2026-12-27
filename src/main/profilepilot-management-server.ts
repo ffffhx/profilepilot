@@ -430,7 +430,8 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
       only_changed: command.onlyChanged !== false,
       dry_run: command.dryRun === true,
       include_extensions: command.includeExtensions === true,
-      only_extensions: command.onlyExtensions === true
+      only_extensions: command.onlyExtensions === true,
+      include_google: command.includeGoogleLogin === true
     };
   }
   if (isProfileAdvancedAction(command.action)) {

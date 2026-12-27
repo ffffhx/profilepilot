@@ -10,13 +10,38 @@ const failures = {
   apply_failed: "目标浏览器未能应用登录数据"
 };
 
-// Clones leave the Google session behind: a copy that shares it can get the source signed out.
-const googleSkipped = "Google 账号的登录没有带过去：克隆不带 Google 登录，以免来源资料的 Google 被登出。需要时请在副本里单独登录 Google。";
+// Copies leave the Google session behind: a copy that shares it can get the source signed out.
+// This is inferred from Chromium source and a fake-data experiment, never checked with a real account.
+const googleSkipped = {
+  clone: "Google 账号的登录没有带过去：克隆不带 Google 登录，以免来源资料的 Google 被登出。需要时请在副本里单独登录 Google。",
+  sync: "Google 账号的登录没有带过去：同步默认不带 Google 登录，带过去可能让来源资料的 Google 被登出。需要时请在目标里单独登录 Google；确实要带，请明确选择带上 Google 登录后重新同步。"
+};
+const googleIncluded = "已按你的选择带上 Google 账号的登录；来源资料的 Google 可能因此被登出，被登出时请在来源资料里重新登录。";
+
+// One wording for the sync panel, the confirm dialog and CLI help.
+export const googleSyncDefault = "同步默认不带 Google 账号的登录：带过去可能让来源资料的 Google 被登出（按 Chrome 源码和假数据实验推断，没有用真实账号验证过）。其他网站照旧同步。";
+export const googleSyncOptIn = "带上 Google 登录可能让来源资料的 Google 被登出（按 Chrome 源码和假数据实验推断，没有用真实账号验证过）。";
+
+// Hosts that hold the Google account web session: google.com, Google country domains and youtube.com.
+const GOOGLE_LOGIN_COOKIE_HOST = /(^|\.)(google\.[a-z]{2,3}(\.[a-z]{2})?|youtube\.com)$/;
+
+// Host-only cookies carry no domain, only the url they were read from.
+export function isGoogleLoginCookie(cookie: { domain?: string; url?: string }): boolean {
+  let host = String(cookie.domain || "").trim();
+  if (!host && cookie.url) {
+    try {
+      host = new URL(cookie.url).hostname;
+    } catch {
+      host = "";
+    }
+  }
+  return GOOGLE_LOGIN_COOKIE_HOST.test(host.toLowerCase().replace(/^\.+/, ""));
+}
 
 export type LoginNotice = (
   | { status: "not_transferred"; reason: keyof typeof failures; message: string }
   | { status: "pending" | "unverified"; message: string }
-) & { googleSkipped?: true };
+) & { googleSkipped?: true; googleIncluded?: true };
 
 export function needsLoginNotice(
   platform: NodeJS.Platform,
@@ -41,12 +66,19 @@ export function loginProgress(applied: boolean): LoginNotice {
 }
 
 // Call only when Google cookies were actually left out of an export.
-export function googleLoginSkipped(notice: LoginNotice): LoginNotice {
+export function googleLoginSkipped(notice: LoginNotice, origin: keyof typeof googleSkipped = "clone"): LoginNotice {
   if (notice.status !== "not_transferred") {
-    return { ...notice, googleSkipped: true, message: `${notice.message} ${googleSkipped}` };
+    return { ...notice, googleSkipped: true, message: `${notice.message} ${googleSkipped[origin]}` };
   }
   // Nothing but Google was exported, so "the extension returned nothing" would be untrue.
-  return notice.reason === "empty" ? { ...notice, googleSkipped: true, message: googleSkipped } : notice;
+  return notice.reason === "empty" ? { ...notice, googleSkipped: true, message: googleSkipped[origin] } : notice;
+}
+
+// Call only when the user asked for Google and Google cookies were in the export.
+export function googleLoginIncluded(notice: LoginNotice): LoginNotice {
+  return notice.status === "not_transferred"
+    ? notice
+    : { ...notice, googleIncluded: true, message: `${notice.message} ${googleIncluded}` };
 }
 
 export function loginSummary(notices: (LoginNotice | undefined)[]): string {

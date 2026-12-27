@@ -1,5 +1,6 @@
 import { store } from "../state";
 import type { ConfirmBodyLine, ConfirmIntent, ConfirmModalView, ModalState } from "../types";
+import { googleSyncDefault, googleSyncOptIn } from "../../shared/login-notice";
 import { cdpClientToolSummary, cdpSessionText, closeConfirmCopy, deleteConfirmCopy, escapeHtml, formatDate, formatRelativeTime, isWindowsNativeAgentTemplate, prettyCdpClientLabel, profileAgentControlClients, profileStatusLabel, sourceDetail } from "../util";
 
 export function renderConfirmModal(confirm: Extract<ModalState, { kind: "confirm" }>): string {
@@ -192,6 +193,11 @@ export function confirmModalView(intent: ConfirmIntent): ConfirmModalView | null
           : `${targetProfile.name} 的可迁移 Profile 数据会被 ${sourceProfile.name} 覆盖；登录状态仍需在目标网站验证。`
       );
     }
+    if (intent.googleLogin === "skip") {
+      body.push(`${googleSyncDefault}需要 Google 时请在 ${targetProfile.name} 里单独登录，或返回勾选“带上 Google 登录”。`);
+    } else if (intent.googleLogin === "include") {
+      body.push(`你选择了带上 Google 登录。${googleSyncOptIn}${sourceProfile.name} 的 Google 如果被登出，需要在那边重新登录。不想冒这个风险请取消，去掉“带上 Google 登录”后再同步。`);
+    }
     if (intent.syncExtensions) {
       const activeScan = store.extensionScan?.profileId === intent.sourceProfileId ? store.extensionScan : null;
       const selectedCount = activeScan
@@ -208,12 +214,13 @@ export function confirmModalView(intent: ConfirmIntent): ConfirmModalView | null
       kicker: "同步确认",
       title: `同步 ${sourceProfile.name} 到 ${targetProfile.name}`,
       body,
-      confirmLabel: "同步",
+      confirmLabel: intent.googleLogin === "include" ? "带上 Google 并同步" : "同步",
       tone: "warn",
       summary: [
         { label: "源 Profile", value: sourceProfile.name },
         { label: "目标 Profile", value: targetProfile.name },
         { label: "同步内容", value: parts },
+        ...(intent.googleLogin ? [{ label: "Google 登录", value: intent.googleLogin === "include" ? "带上（你已选择）" : "不带（默认）" }] : []),
         { label: "完成后", value: intent.launchTarget ? "启动目标" : "不启动目标" }
       ]
     };

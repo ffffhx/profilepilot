@@ -31,6 +31,8 @@ export type ConfirmIntent =
       shouldCloseTarget: boolean;
       existingRecordSyncedAt: string | null;
       launchTarget: boolean;
+      // null：这对来源和目标不在默认跳过 Google 的范围内。
+      googleLogin: "skip" | "include" | null;
     }
   | {
       kind: "delete-extension";

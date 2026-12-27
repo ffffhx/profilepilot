@@ -1172,21 +1172,8 @@ export function filterCookiesByDomains<T extends { domain?: string }>(
   });
 }
 
-// Hosts that hold the Google account web session: google.com, Google country domains and youtube.com.
-const GOOGLE_LOGIN_COOKIE_HOST = /(^|\.)(google\.[a-z]{2,3}(\.[a-z]{2})?|youtube\.com)$/;
-
-// Host-only cookies carry no domain, only the url they were read from.
-export function isGoogleLoginCookie(cookie: { domain?: string; url?: string }): boolean {
-  let host = String(cookie.domain || "").trim();
-  if (!host && cookie.url) {
-    try {
-      host = new URL(cookie.url).hostname;
-    } catch {
-      host = "";
-    }
-  }
-  return GOOGLE_LOGIN_COOKIE_HOST.test(host.toLowerCase().replace(/^\.+/, ""));
-}
+// Lives in shared/ so the control service can use it without loading this module.
+export { isGoogleLoginCookie } from "../shared/login-notice";
 
 export function normalizeStagedCookieProfileKey(profileId: string): string {
   const stripped = String(profileId || "").trim().replace(/^isolated:/, "");

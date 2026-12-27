@@ -6,6 +6,7 @@ import type { NativeBrowserBridge, NativeBrowserTransport, NativeConnectionState
 import { NativeBrowser } from "../tasks/native-browser";
 import type { DomCandidate } from "../tasks/fast-browser";
 import { NativeControlError, nativeControlError } from "./errors";
+import { googleSyncOptIn, isGoogleLoginCookie } from "../../shared/login-notice";
 import { controlRecovery } from "../../shared/control-recovery";
 import { parseCommonBrowserAction } from "../../shared/browser-contract";
 import {
@@ -2065,6 +2066,20 @@ export class NativeControlService {
         });
         if (this.sessions.get(task.sessionId) === session) this.sessions.delete(task.sessionId);
         return this.bridge.request(task.profileId, "extension.reload", { ...params, sessionId: task.sessionId }, 15000);
+      }
+      if (method === "cookies.import" && guardedParams.includeGoogleLogin !== true && Array.isArray(guardedParams.cookies)) {
+        // Google sign-in is written only when the caller asks: a second profile sharing it can get the source signed out.
+        const cookies = guardedParams.cookies.filter((cookie) => !cookie || typeof cookie !== "object" || !isGoogleLoginCookie(cookie));
+        const googleSkipped = guardedParams.cookies.length - cookies.length;
+        const how = `${googleSyncOptIn}确认要带请在参数里加 includeGoogleLogin: true 后重试。`;
+        if (googleSkipped && !cookies.length) {
+          throw new NativeControlError("NATIVE_GOOGLE_LOGIN_CONFIRMATION_REQUIRED", `要导入的 Cookie 全部是 Google 账号的登录，没有导入。${how}`);
+        }
+        if (googleSkipped) {
+          task.observation = undefined;
+          const result = await this.bridge.request(task.profileId, method, { ...guardedParams, cookies, sessionId: task.sessionId }, 15000);
+          return { ...(result as Record<string, unknown>), googleSkipped, googleNotice: `其中 ${googleSkipped} 个 Google 账号的登录 Cookie 没有导入，其他照常导入。${how}` };
+        }
       }
       if (["tabs", "history", "cdp", "cookies.export", "cookies.import", "downloads.start", "downloads.search", "downloads.wait", "downloads.cancel", "downloads.disarm"].includes(method)) {
         if (!["tabs", "history", "cookies.export", "downloads.search", "downloads.wait"].includes(method)) task.observation = undefined;

@@ -1,4 +1,4 @@
-import { loginSummary, type LoginNotice } from "../shared/login-notice";
+import { googleSyncDefault, googleSyncOptIn, loginSummary, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
 import type {
   AccountSyncDiffResult,
   AccountSyncResult,
@@ -309,6 +309,10 @@ export async function executeProfileSync(
   const syncAccountPart = !onlyExtensions;
   const launchTarget = command.launchTarget === true;
   const dryRun = command.dryRun === true;
+  const includeGoogleLogin = command.includeGoogleLogin === true;
+  if (includeGoogleLogin && onlyExtensions) {
+    throw new ProfileManagerError("--include-google 只对账号数据同步有效，不能和 --only-extensions 一起用。", "PROFILE_SYNC_GOOGLE_OPTION_INVALID");
+  }
 
   const state = await options.profileManager.getState();
   const source = resolveProfile(state, command.source);
@@ -317,6 +321,13 @@ export async function executeProfileSync(
     throw new ProfileManagerError("请选择两个不同的 Profile 进行账号同步。", "INVALID_ACCOUNT_SYNC_PROFILES");
   }
   assertCliManageable(target);
+  // States the Google policy of this run; whether Google cookies were actually present is in login_notice.
+  const googleLogin = !syncAccountPart ? null
+    : !needsLoginNotice(platform, source, target)
+      ? { policy: "not_filtered", note: "这对来源和目标不在默认跳过 Google 的范围内（只覆盖 macOS 系统 Chrome 到独立 Profile），Google 登录照旧随账号数据处理。" }
+      : includeGoogleLogin
+        ? { policy: "included_on_request", note: `已按 --include-google 带上 Google 账号的登录。${googleSyncOptIn}` }
+        : { policy: "skipped_by_default", note: `${googleSyncDefault}确实要带请加 --include-google。` };
   const portabilityGuidance = buildDbscAbeGuidance(platform, {
     operation: "account-sync",
     nativeDefaultConnected: isNativeDefaultConnected(options)
@@ -359,6 +370,7 @@ export async function executeProfileSync(
       target_profile: toManagementProfile(target),
       only_changed: onlyChanged,
       account_sync: accountDiff ? formatAccountDiff(accountDiff) : null,
+      ...(googleLogin && { google_login: googleLogin }),
       extension_sync: extensionDiff ? formatExtensionDiff(extensionDiff) : null,
       ...portabilityGuidance,
       sync_status: {
@@ -373,7 +385,7 @@ export async function executeProfileSync(
         recommended_profile: "native:Default",
         summary: !syncAccountPart
           ? "Dry run only (extensions only): no local profile/account data or extensions were modified."
-          : `Dry run only: ${syncableCount} local profile/account item(s) would be synced (${accountDiff?.summary.sameCount ?? 0} already up to date). Live third-party web auth is not checked by dry run.`
+          : `Dry run only: ${syncableCount} local profile/account item(s) would be synced (${accountDiff?.summary.sameCount ?? 0} already up to date). Live third-party web auth is not checked by dry run.${googleLogin && googleLogin.policy !== "not_filtered" ? ` ${googleLogin.note}` : ""}`
       }
     };
   }
@@ -387,7 +399,8 @@ export async function executeProfileSync(
       sourceProfileId: source.id,
       targetProfileId: target.id,
       launchTarget: launchTarget && !includeExtensions,
-      onlyChanged
+      onlyChanged,
+      ...(includeGoogleLogin && { includeGoogleLogin: true })
     });
   }
 
@@ -451,6 +464,7 @@ export async function executeProfileSync(
       launched_target: accountResult.launchedTarget || (launchTarget && includeExtensions),
       restored_target_tabs: accountResult.restoredTargetTabs
     } : null,
+    ...(googleLogin && { google_login: googleLogin }),
     extension_sync: includeExtensions ? {
       executed: true,
       copied_count: extCopiedCount,

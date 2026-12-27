@@ -59,6 +59,8 @@ export interface RendererState {
   // 合并同步面板的内容开关：默认 Profile 数据和插件都同步，允许只勾其一。
   syncAccountPart: boolean;
   syncExtensionsPart: boolean;
+  // 同步默认不带 Google 登录（带过去可能让来源被登出），用户勾选才带。
+  syncIncludeGoogle: boolean;
   // 账号同步差异扫描（源 vs 目标）：手动触发，换源/换目标/同步完成后清空。
   accountSyncDiff: AccountSyncDiffResult | null;
   accountSyncDiffLoading: boolean;
@@ -138,6 +140,7 @@ export const store: RendererState = {
   launchSyncedProfile: true,
   syncAccountPart: true,
   syncExtensionsPart: true,
+  syncIncludeGoogle: false,
   accountSyncDiff: null,
   accountSyncDiffLoading: false,
   accountSyncDiffCollapsed: false,

@@ -26,7 +26,7 @@ import { agentControlNoticePaths, errorMessage, externalUserDataDirFromProfileId
 import { normalizeMiniProfileIds, normalizeProfileOrder } from "./profile-layout";
 import { ProfileRuntimeMaintenance } from "./profile-maintenance";
 import { ProfileManagerError } from "./profile-manager-error";
-import { googleLoginSkipped, loginFailure, loginProgress, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
+import { googleLoginIncluded, googleLoginSkipped, loginFailure, loginProgress, needsLoginNotice, type LoginNotice } from "../shared/login-notice";
 import { DefaultTargetStore } from "./default-targets";
 import type { InputGuardFactory } from "./input-guard";
 import { ProfileStateReader, type CollectedProfileState, type ControlAdmissionState } from "./profile-state";
@@ -90,7 +90,8 @@ interface TakeoverAgentConnectionsOptions {
 interface AccountSyncExecutionOptions {
   allowWindowsCrossDataDir?: boolean;
   copyWindowsLegacyEncryptionKey?: boolean;
-  // Clone, clone refresh and clone reset only; a sync the user asks for keeps carrying Google.
+  // Clone, clone refresh and clone reset: never carry Google. A sync the user asks for
+  // carries it only when the request says includeGoogleLogin.
   skipGoogleLogin?: boolean;
 }
 
@@ -2296,12 +2297,16 @@ export class ProfileManager {
       ? await this.exportCookiesFromSourceProtocol(sourceProfile, reportLogin ? noteExportFailure : undefined)
       : null;
     // Same scope as the login notice (macOS system Chrome), so every skip is reported.
-    const protocolCookies = exportedCookies && reportLogin && executionOptions.skipGoogleLogin
+    const skipGoogle = Boolean(executionOptions.skipGoogleLogin) || request.includeGoogleLogin !== true;
+    const protocolCookies = exportedCookies && reportLogin && skipGoogle
       ? { ...exportedCookies, cookies: exportedCookies.cookies.filter((cookie) => !isGoogleLoginCookie(cookie)) }
       : exportedCookies;
     const googleSkipped = Boolean(protocolCookies && exportedCookies && protocolCookies.cookies.length < exportedCookies.cookies.length);
+    const googleIncluded = Boolean(reportLogin && !skipGoogle && exportedCookies?.cookies.some((cookie) => isGoogleLoginCookie(cookie)));
     const noticeWithGoogle = (notice?: LoginNotice): LoginNotice | undefined =>
-      notice && googleSkipped ? googleLoginSkipped(notice) : notice;
+      !notice ? notice
+        : googleSkipped ? googleLoginSkipped(notice, executionOptions.skipGoogleLogin ? "clone" : "sync")
+          : googleIncluded ? googleLoginIncluded(notice) : notice;
     let loginNotice = reportLogin
       ? !protocolCookies ? unavailable
         : !protocolCookies.cookies.length ? loginFailure("empty") : loginProgress(false)

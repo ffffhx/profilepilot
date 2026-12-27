@@ -182,6 +182,7 @@ export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManag
       onlyChanged?: boolean;
       includeExtensions?: boolean;
       onlyExtensions?: boolean;
+      includeGoogleLogin?: boolean;
       launchTarget?: boolean;
       dryRun?: boolean;
     };

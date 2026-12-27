@@ -891,6 +891,8 @@ export interface AccountSyncRequest {
   targetProfileId: string;
   launchTarget: boolean;
   onlyChanged?: boolean;
+  // Off unless the user asks: carrying Google sign-in can get the source signed out of Google.
+  includeGoogleLogin?: boolean;
 }
 
 export type AccountSyncDiffStatus = "changed" | "same" | "source_missing" | "target_missing";

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeQuickLaunchShortcut, normalizeQuickLaunchShortcuts } from "../shared/quick-launch-shortcut";
 import type { AccountSyncCopiedItem, AccountSyncDiffResult, AccountSyncRecord, AccountSyncRequest, AccountSyncResult, AccountSyncSkippedItem, AgentControlNotice, AgentControlNoticeReason, AgentOverlayRevealEvent, AgentTakeoverEvent, AppState, BifrostSnapshot, BrowserKind, CdpClientInfo, CdpPortSuggestion, CloneProfilesRequest, CloneProfilesResult, ClonedProfileInfo, CreateProfileInput, DeleteProfileOptions, DeleteProfileResult, ExtensionDeleteResult, ExtensionMigrationCopiedExtension, ExtensionMigrationDataCopy, ExtensionMigrationDiffItem, ExtensionMigrationDiffResult, ExtensionMigrationLoadedExtension, ExtensionMigrationManualLoadExtension, ExtensionMigrationRequest, ExtensionMigrationResult, ExtensionMigrationSkippedExtension, ExtensionScanResult, ExternalChromeInstance, LaunchClonesResult, LaunchProfileOptions, OperationPauseSignal, OperationProgressUpdate, ProfileAgentSettings, ProfileBifrostProxyConfig, ProfileExtensionInfo, ProfileProxyConfig, PublicProfile, RecycleIdleClonesResult, RefreshClonesResult, Registry, StoredMigratedExtension, StoredProfile, TakeoverAgentConnectionsResult } from "../shared/types";
-import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, collectAccountSyncPathStats, consumeStagedCookies, consumeStagedLoginState, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, isGoogleLoginCookie, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, writeStagedLoginState, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher, type StagedLoginState } from "./account-sync";
+import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, clearStagedLoginState, collectAccountSyncPathStats, consumeStagedCookies, consumeStagedLoginState, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, isGoogleLoginCookie, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, writeStagedLoginState, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher, type StagedLoginState } from "./account-sync";
 import { injectLoginStateOverCdp } from "./cdp-login-state";
 import { createLinuxStagedCookieCipher } from "./linux-staged-cookie-cipher";
 import { releaseAgentBrowserProfileLeaseSync, releaseAgentBrowserProfileLeasesForSessionSync, setAgentBrowserProfileLeasesDelegatedSync } from "./agent-browser-lease";
@@ -2302,11 +2302,16 @@ export class ProfileManager {
       : null;
     // Same scope as the login notice (macOS system Chrome), so every skip is reported.
     const skipGoogle = Boolean(executionOptions.skipGoogleLogin) || request.includeGoogleLogin !== true;
-    const protocolCookies = exportedCookies && reportLogin && skipGoogle
+    const filterGoogleProtocolCookies =
+      reportLogin ||
+      process.platform === "linux" ||
+      (process.platform === "win32" && sourceProfile.source === "native" && targetProfile.source === "isolated") ||
+      Boolean(executionOptions.skipGoogleLogin);
+    const protocolCookies = exportedCookies && filterGoogleProtocolCookies && skipGoogle
       ? { ...exportedCookies, cookies: exportedCookies.cookies.filter((cookie) => !isGoogleLoginCookie(cookie)) }
       : exportedCookies;
     const googleSkipped = Boolean(protocolCookies && exportedCookies && protocolCookies.cookies.length < exportedCookies.cookies.length);
-    const googleIncluded = Boolean(reportLogin && !skipGoogle && exportedCookies?.cookies.some((cookie) => isGoogleLoginCookie(cookie)));
+    const googleIncluded = Boolean(filterGoogleProtocolCookies && !skipGoogle && exportedCookies?.cookies.some((cookie) => isGoogleLoginCookie(cookie)));
     const noticeWithGoogle = (notice?: LoginNotice): LoginNotice | undefined =>
       !notice ? notice
         : googleSkipped ? googleLoginSkipped(notice, executionOptions.skipGoogleLogin ? "clone" : "sync")
@@ -2725,7 +2730,17 @@ export class ProfileManager {
             );
             const protocolCookies = await this.exportCookiesFromSourceProtocol(source);
             if (protocolCookies !== null) {
-              await writeStagedCookies(this.dataDir, createdProfile.id, protocolCookies.cookies, this.cookieCipher);
+              const filteredCookies = protocolCookies.cookies.filter((cookie) => !isGoogleLoginCookie(cookie));
+              const googleSkipped = filteredCookies.length < protocolCookies.cookies.length;
+              if (filteredCookies.length > 0) {
+                await writeStagedCookies(this.dataDir, createdProfile.id, filteredCookies, this.cookieCipher);
+              }
+              if (googleSkipped) {
+                loginNotice = googleLoginSkipped(
+                  filteredCookies.length > 0 ? loginProgress(false) : loginFailure("empty"),
+                  "clone"
+                );
+              }
             }
           } else {
             report(`正在为 ${name} 复制 Profile 数据（${i + 1}/${count}）…`, i + 1);
@@ -4000,7 +4015,9 @@ export class ProfileManager {
         );
       }
       const injected = await this.injectStagedStateOverCdp(target.cdpPort, stagedState);
-      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
+      if (stagedState.replace === true) {
+        await clearStagedLoginState(this.dataDir, target.id);
+      }
       return {
         deliveryMode: "live_cdp",
         cookiesApplied: injected.cookiesApplied,
@@ -4009,7 +4026,8 @@ export class ProfileManager {
       };
     }
     await writeStagedLoginState(this.dataDir, target.id, stagedState, this.cookieCipher, {
-      requireEncryption: process.platform === "linux"
+      requireEncryption: true,
+      mergeExisting: stagedState.replace !== true
     });
     return {
       deliveryMode: "staged_encrypted",
@@ -4017,6 +4035,20 @@ export class ProfileManager {
       originsApplied: 0,
       originsSkipped: []
     };
+  }
+
+  private readonly lastStagedConsumptionByProfileId = new Map<
+    string,
+    { cookiesApplied: number; originsApplied: number; originsSkipped: string[] }
+  >();
+
+  consumeLastStagedStateApplied(
+    profileId: string
+  ): { cookiesApplied: number; originsApplied: number; originsSkipped: string[] } | undefined {
+    const key = profileId.replace(/^isolated:/, "");
+    const found = this.lastStagedConsumptionByProfileId.get(key);
+    this.lastStagedConsumptionByProfileId.delete(key);
+    return found;
   }
 
   private async injectStagedStateOverCdp(
@@ -4033,18 +4065,27 @@ export class ProfileManager {
   }
 
   private async consumeStagedCookiesOverCdp(profileId: string, cdpPort: number, reportLogin = false): Promise<number> {
+    const key = profileId.replace(/^isolated:/, "");
     try {
+      let applied = { cookiesApplied: 0, originsApplied: 0, originsSkipped: [] as string[] };
       const result = await consumeStagedLoginState(
         this.dataDir,
         profileId,
         async (state) => {
-          await this.injectStagedStateOverCdp(cdpPort, state);
+          const injected = await this.injectStagedStateOverCdp(cdpPort, state);
+          applied = {
+            cookiesApplied: injected.cookiesApplied,
+            originsApplied: injected.originsApplied,
+            originsSkipped: injected.originsSkipped
+          };
         },
         this.cookieCipher,
         { requireEncryption: process.platform === "linux" }
       );
+      this.lastStagedConsumptionByProfileId.set(key, applied);
       return result.cookies;
     } catch (error) {
+      this.lastStagedConsumptionByProfileId.delete(key);
       if (!reportLogin) throw error;
       throw new ProfileManagerError(loginFailure("apply_failed").message, "LOGIN_APPLY_FAILED");
     }

@@ -399,6 +399,7 @@ interface GatewayStartOptions {
   daemonScriptPath?: string;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  stripEnvKeys?: readonly string[];
 }
 const pendingStarts = new Map<string, Promise<GatewayControlResponse>>();
 
@@ -444,7 +445,12 @@ async function startBrowserGateway(options: GatewayStartOptions): Promise<Gatewa
   }
   const root = browserGatewayRoot(homeDir);
   mkdirSync(root, { recursive: true });
-  const effectiveEnv = options.env || process.env;
+  const effectiveEnv: NodeJS.ProcessEnv = { ...(options.env || process.env) };
+  if (Array.isArray(options.stripEnvKeys)) {
+    for (const key of options.stripEnvKeys) {
+      delete effectiveEnv[key];
+    }
+  }
   const runtimePath = options.runtimePath || process.execPath;
   const daemonScriptPath = options.daemonScriptPath || resolveBrowserGatewayDaemonScriptPath(__dirname, effectiveEnv);
   let spawnError: Error | undefined;

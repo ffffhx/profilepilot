@@ -5,6 +5,25 @@ export interface SplitLongFlag {
 }
 
 /**
+ * Extracts only the flag name from a CLI option token without any attached value,
+ * safe to include in error messages without echoing potential secrets:
+ * - `--passphrase=SECRET` -> `--passphrase`
+ * - `-p=SECRET` -> `-p`
+ * - `-pSECRET` -> `-p`
+ * - `--foo` -> `--foo`
+ */
+export function extractFlagName(token: string): string {
+  if (!token.startsWith("-") || token === "-" || token === "--") return token;
+  if (token.startsWith("--")) {
+    const eq = token.indexOf("=");
+    return eq >= 0 ? token.slice(0, eq) : token;
+  }
+  const eq = token.indexOf("=");
+  if (eq >= 0) return token.slice(0, eq);
+  return token.length > 2 ? token.slice(0, 2) : token;
+}
+
+/**
  * Splits a `--flag` or `--flag=VALUE` token on the first `=`.
  * Returns `null` for non-long-option tokens and `--`.
  */

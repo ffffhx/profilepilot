@@ -33,12 +33,35 @@ export interface ExportCdpLoginStateOptions {
 
 export interface InjectCdpLoginStateOptions {
   homeDir?: string;
+  allowPartial?: boolean;
 }
 
 export interface InjectCdpLoginStateResult {
+  cookiesRequested: number;
   cookiesApplied: number;
+  originsRequested: number;
   originsApplied: number;
   originsSkipped: string[];
+}
+
+export function assertCompleteCdpLoginStateInjection(result: InjectCdpLoginStateResult): void {
+  if (
+    result.originsSkipped.length > 0 ||
+    result.cookiesApplied !== result.cookiesRequested ||
+    result.originsApplied !== result.originsRequested
+  ) {
+    throw new ProfileManagerError(
+      `CDP 登录态注入未全部成功（Cookies ${result.cookiesApplied}/${result.cookiesRequested}，localStorage 站点 ${result.originsApplied}/${result.originsRequested}，失败/跳过 ${result.originsSkipped.length} 个），已中止并保留暂存状态以便重试。`,
+      "CDP_LOGIN_STATE_PARTIAL_FAILURE",
+      {
+        cookiesRequested: result.cookiesRequested,
+        cookiesApplied: result.cookiesApplied,
+        originsRequested: result.originsRequested,
+        originsApplied: result.originsApplied,
+        originsSkipped: result.originsSkipped
+      }
+    );
+  }
 }
 
 interface TargetInfoEntry {
@@ -212,6 +235,15 @@ export async function exportLoginStateOverCdp(
   cdpPort: number,
   options: ExportCdpLoginStateOptions = {}
 ): Promise<FilteredLoginStateResult> {
+  const hasExplicitDomainFilter = options.domains !== undefined && options.domains !== null;
+  const normalizedFilters = hasExplicitDomainFilter ? normalizeDomainFilters(options.domains) : [];
+  if (hasExplicitDomainFilter && normalizedFilters.length === 0) {
+    throw new ProfileManagerError(
+      "域名白名单（--domains）无效：规范化后为空，已拒绝回退为全量导出。",
+      "INVALID_ARGUMENTS"
+    );
+  }
+
   const version = await requestCdpVersionInfo(cdpPort, options.homeDir);
   if (!version.webSocketDebuggerUrl) {
     throw new ProfileManagerError(
@@ -232,7 +264,6 @@ export async function exportLoginStateOverCdp(
       .map((cookie) => chromeCookieToCdpCookieParam(cookie as unknown as ChromeCookieRecord))
       .filter((cookie): cookie is CdpCookieParam => cookie !== null);
 
-    const normalizedFilters = normalizeDomainFilters(options.domains);
     const includeGoogle = options.includeGoogle === true;
     const includeLocalStorage = options.includeLocalStorage !== false;
     const maxOrigins = options.maxLocalStorageOrigins ?? DEFAULT_MAX_LOCAL_STORAGE_ORIGINS;
@@ -321,7 +352,13 @@ export async function injectLoginStateOverCdp(
   const replace = state.replace === true;
 
   if (!cookies.length && !origins.length && !replace) {
-    return { cookiesApplied: 0, originsApplied: 0, originsSkipped: [] };
+    return {
+      cookiesRequested: 0,
+      cookiesApplied: 0,
+      originsRequested: 0,
+      originsApplied: 0,
+      originsSkipped: []
+    };
   }
 
   const version = await requestCdpVersionInfo(cdpPort, options.homeDir);
@@ -334,74 +371,106 @@ export async function injectLoginStateOverCdp(
 
   const client = await CdpBrowserClient.connect(version.webSocketDebuggerUrl, 5_000);
   try {
+    let cookiesApplied = 0;
     if (replace) {
       await client.send("Storage.clearCookies", {}, 10_000);
     }
     if (cookies.length > 0) {
       await client.send("Storage.setCookies", { cookies }, 15_000);
+      cookiesApplied = cookies.length;
     }
 
+    let originsRequested = 0;
     let originsApplied = 0;
     const originsSkipped: string[] = [];
+    const validOrigins: Array<{ origin: string; items: Array<{ name: string; value: string }> }> = [];
 
-    const validOrigins = origins.filter((entry) => {
+    for (const entry of origins) {
       if (!entry || typeof entry.origin !== "string" || !extractOriginHost(entry.origin)) {
-        if (entry && typeof entry.origin === "string") originsSkipped.push(entry.origin);
-        return false;
+        originsRequested += 1;
+        originsSkipped.push(entry && typeof entry.origin === "string" ? entry.origin : "<invalid-origin>");
+        continue;
       }
-      const items = Array.isArray(entry.localStorage)
-        ? entry.localStorage.filter((item) => item && typeof item.name === "string" && typeof item.value === "string")
-        : [];
-      return items.length > 0 || replace;
-    });
-
-    if (validOrigins.length > 0) {
-      await withSyntheticOriginSession(client, async (visitOrigin, sessionId) => {
-        for (const entry of validOrigins) {
-          const items = Array.isArray(entry.localStorage)
-            ? entry.localStorage.filter((item) => item && typeof item.name === "string" && typeof item.value === "string")
-            : [];
-          try {
-            const ok = await visitOrigin(entry.origin);
-            if (!ok) {
-              originsSkipped.push(entry.origin);
-              continue;
-            }
-            const serializedItems = JSON.stringify(items);
-            const clearFlag = replace ? "true" : "false";
-            const evalRes = await client.send<{ exceptionDetails?: unknown }>(
-              "Runtime.evaluate",
-              {
-                expression: `(() => {
-                  const pairs = ${serializedItems};
-                  if (${clearFlag}) window.localStorage.clear();
-                  for (const pair of pairs) {
-                    window.localStorage.setItem(pair.name, pair.value);
-                  }
-                  return pairs.length;
-                })()`,
-                returnByValue: true
-              },
-              5_000,
-              sessionId
-            );
-            if (evalRes?.exceptionDetails) {
-              originsSkipped.push(entry.origin);
-            } else {
-              originsApplied += 1;
-            }
-          } catch {
-            originsSkipped.push(entry.origin);
-          }
-        }
-      });
+      if (!Array.isArray(entry.localStorage)) {
+        originsRequested += 1;
+        originsSkipped.push(entry.origin);
+        continue;
+      }
+      const hasInvalidItem = entry.localStorage.some(
+        (item) => !item || typeof item.name !== "string" || typeof item.value !== "string"
+      );
+      if (hasInvalidItem) {
+        originsRequested += 1;
+        originsSkipped.push(entry.origin);
+        continue;
+      }
+      const items = entry.localStorage.map((item) => ({ name: item.name, value: item.value }));
+      if (items.length > 0 || replace) {
+        originsRequested += 1;
+        validOrigins.push({ origin: entry.origin, items });
+      }
     }
 
-    return {
-      cookiesApplied: cookies.length,
+    if (validOrigins.length > 0) {
+      let currentIndex = 0;
+      try {
+        await withSyntheticOriginSession(client, async (visitOrigin, sessionId) => {
+          for (; currentIndex < validOrigins.length; currentIndex += 1) {
+            const entry = validOrigins[currentIndex];
+            try {
+              const ok = await visitOrigin(entry.origin);
+              if (!ok) {
+                originsSkipped.push(entry.origin);
+                continue;
+              }
+              const serializedItems = JSON.stringify(entry.items);
+              const clearFlag = replace ? "true" : "false";
+              const evalRes = await client.send<{ result?: { value?: unknown }; exceptionDetails?: unknown }>(
+                "Runtime.evaluate",
+                {
+                  expression: `(() => {
+                    const pairs = ${serializedItems};
+                    if (${clearFlag}) window.localStorage.clear();
+                    for (const pair of pairs) {
+                      window.localStorage.setItem(pair.name, pair.value);
+                    }
+                    return pairs.length;
+                  })()`,
+                  returnByValue: true
+                },
+                5_000,
+                sessionId
+              );
+              if (evalRes?.exceptionDetails || evalRes?.result?.value !== entry.items.length) {
+                originsSkipped.push(entry.origin);
+              } else {
+                originsApplied += 1;
+              }
+            } catch {
+              originsSkipped.push(entry.origin);
+            }
+          }
+        });
+      } catch {
+        for (; currentIndex < validOrigins.length; currentIndex += 1) {
+          originsSkipped.push(validOrigins[currentIndex].origin);
+        }
+      }
+    }
+
+    const result: InjectCdpLoginStateResult = {
+      cookiesRequested: cookies.length,
+      cookiesApplied,
+      originsRequested,
       originsApplied,
       originsSkipped
     };
+
+    if (!options.allowPartial) {
+      assertCompleteCdpLoginStateInjection(result);
+    }
+
+    return result;
   } finally {
     client.close();
   }

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, promises as fs } from "node:fs";
+import { constants as fsConstants, existsSync, promises as fs } from "node:fs";
 import path from "node:path";
 import type {
   AccountSyncDiffItem,
@@ -8,7 +8,7 @@ import type {
   OperationPauseSignal
 } from "../shared/types";
 import { collectCopyStats, copyPathWithProgress, formatByteSize, formatCopyRemainingTime, formatDuration, preserveTimestamps, throwIfAborted, waitIfPaused } from "./fs-copy";
-import { cloneJsonValue, exists, getAvailableDiskBytes, isRecord, moveStringToFront, normalizeSafeRelativePath, readJsonFile, stableJsonStringify, stringArrayValue, uniqueStrings, writeJsonFileAtomic } from "./fs-util";
+import { assertPathContainedNoSymlink, cloneJsonValue, exists, getAvailableDiskBytes, isRecord, moveStringToFront, normalizeSafeRelativePath, readJsonFile, sleep, stableJsonStringify, stringArrayValue, uniqueStrings, writeJsonFileAtomic } from "./fs-util";
 import { ACCOUNT_SYNC_DISK_SPACE_BUFFER_RATIO, ACCOUNT_SYNC_DISK_SPACE_MAX_BUFFER_BYTES, ACCOUNT_SYNC_DISK_SPACE_MIN_BUFFER_BYTES, ACCOUNT_SYNC_PARTIAL_SUFFIX, ACCOUNT_SYNC_PREFERENCE_FILES, ACCOUNT_SYNC_PREVIOUS_SUFFIX, ACCOUNT_SYNC_WORK_PREFIX, AccountSyncCopyPlan, AccountSyncDataLocation, AccountSyncExtensionPreferencesSnapshot, AccountSyncPathSpec, ChromeLocalState, CopyStats, JsonPropertySnapshot } from "./internal-types";
 import { ProfileManagerError } from "./profile-manager-error";
 
@@ -380,6 +380,7 @@ export async function mergeAccountLocalStateValues(
 ): Promise<boolean> {
   const sourceLocalStatePath = path.join(sourceLocation.userDataPath, "Local State");
   const targetLocalStatePath = path.join(targetLocation.userDataPath, "Local State");
+  await assertPathContainedNoSymlink(targetLocation.userDataPath, targetLocalStatePath, { allowMissingTail: true });
   const sourceLocalState = await readJsonFile<ChromeLocalState>(sourceLocalStatePath);
   if (!sourceLocalState) {
     return false;
@@ -756,6 +757,26 @@ export function accountSyncDiskSpaceBufferBytes(plannedBytes: number): number {
   );
 }
 
+async function assertSafeSyncTargetPath(targetPath: string, allowedRoot?: string): Promise<void> {
+  if (allowedRoot) {
+    await assertPathContainedNoSymlink(allowedRoot, targetPath, { allowMissingTail: true });
+    return;
+  }
+  const parentPath = path.dirname(targetPath);
+  for (const candidate of [parentPath, targetPath]) {
+    try {
+      const stat = await fs.lstat(candidate);
+      if (stat.isSymbolicLink()) {
+        throw new ProfileManagerError("目标同步路径或其父目录为符号链接，已拒绝操作。", "UNSAFE_PATH");
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+    }
+  }
+}
+
 export async function copyAccountSyncPath(
   sourcePath: string,
   targetPath: string,
@@ -763,12 +784,15 @@ export async function copyAccountSyncPath(
   abortSignal?: AbortSignal,
   pauseSignal?: OperationPauseSignal,
   precomputedStats?: CopyStats,
-  prepareStaging?: (stagingPath: string) => Promise<void>
+  prepareStaging?: (stagingPath: string) => Promise<void>,
+  allowedRoot?: string
 ): Promise<void> {
   throwIfAborted(abortSignal);
   await waitIfPaused(pauseSignal, abortSignal);
+  await assertSafeSyncTargetPath(targetPath, allowedRoot);
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
-  await recoverInterruptedAccountSyncPath(targetPath);
+  await assertSafeSyncTargetPath(targetPath, allowedRoot);
+  await recoverInterruptedAccountSyncPath(targetPath, allowedRoot);
   const shouldCopy = (source: string): boolean => shouldCopyAccountSyncPathEntry(sourcePath, source);
   onProgress?.(precomputedStats ? "正在准备复制" : "正在统计文件");
   const stats = precomputedStats || (await collectCopyStats(sourcePath, shouldCopy, abortSignal, pauseSignal));
@@ -783,7 +807,7 @@ export async function copyAccountSyncPath(
       await preserveTimestamps(stagingPath, sourceStat);
       await prepareStaging?.(stagingPath);
       throwIfAborted(abortSignal);
-      await replacePathWithStagedCopy(stagingPath, targetPath);
+      await replacePathWithStagedCopy(stagingPath, targetPath, allowedRoot);
     }
     onProgress?.("没有需要复制的文件");
     return;
@@ -831,7 +855,7 @@ export async function copyAccountSyncPath(
     throwIfAborted(abortSignal);
     await waitIfPaused(pauseSignal, abortSignal);
     onProgress?.("正在替换目标数据");
-    await replacePathWithStagedCopy(stagingPath, targetPath);
+    await replacePathWithStagedCopy(stagingPath, targetPath, allowedRoot);
   } catch (error) {
     await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => undefined);
     throw error;
@@ -841,11 +865,18 @@ export async function copyAccountSyncPath(
 
 export async function recoverInterruptedAccountSyncArtifactsForProfile(profilePath: string): Promise<void> {
   for (const spec of accountSyncCopySpecs()) {
-    await recoverInterruptedAccountSyncPath(path.join(profilePath, normalizeSafeRelativePath(spec.relativePath)));
+    await recoverInterruptedAccountSyncPath(
+      path.join(profilePath, normalizeSafeRelativePath(spec.relativePath)),
+      profilePath
+    );
   }
 }
 
-export async function recoverInterruptedAccountSyncPath(targetPath: string): Promise<void> {
+export async function recoverInterruptedAccountSyncPath(
+  targetPath: string,
+  allowedRoot?: string
+): Promise<void> {
+  await assertSafeSyncTargetPath(targetPath, allowedRoot);
   const parentPath = path.dirname(targetPath);
   const entries = await fs.readdir(parentPath).catch(() => []);
   if (!entries.length) {
@@ -871,8 +902,14 @@ export async function recoverInterruptedAccountSyncPath(targetPath: string): Pro
     // 取出最新一份备份用于恢复；无论成功失败，它都不再进入下面的“清理更旧备份”列表。
     const latestPreviousPath = previousPaths.pop() as string;
     try {
+      const prevStat = await fs.lstat(latestPreviousPath);
+      if (prevStat.isSymbolicLink()) {
+        throw new ProfileManagerError("检测到符号链接备份，拒绝恢复。", "UNSAFE_PATH");
+      }
+      await assertSafeSyncTargetPath(targetPath, allowedRoot);
       await fs.rename(latestPreviousPath, targetPath);
-    } catch {
+    } catch (error) {
+      if (error instanceof ProfileManagerError) throw error;
       // 恢复失败：保留这份最新备份（不删，下次启动再试），但仍继续清理更旧的备份，避免无限堆积。
       console.warn(
         `[profilepilot] 恢复备份 ${latestPreviousPath} 到 ${targetPath} 失败，已保留待下次重试。`
@@ -884,12 +921,22 @@ export async function recoverInterruptedAccountSyncPath(targetPath: string): Pro
   await Promise.all(previousPaths.map((previousPath) => fs.rm(previousPath, { recursive: true, force: true })));
 }
 
-export async function replacePathWithStagedCopy(stagingPath: string, targetPath: string): Promise<void> {
+export async function replacePathWithStagedCopy(
+  stagingPath: string,
+  targetPath: string,
+  allowedRoot?: string
+): Promise<void> {
+  await assertSafeSyncTargetPath(targetPath, allowedRoot);
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  await assertSafeSyncTargetPath(targetPath, allowedRoot);
 
   const previousPath = makeAccountSyncWorkPath(targetPath, ACCOUNT_SYNC_PREVIOUS_SUFFIX);
   const targetExists = await exists(targetPath);
   if (targetExists) {
+    const targetLstat = await fs.lstat(targetPath);
+    if (targetLstat.isSymbolicLink()) {
+      throw new ProfileManagerError("目标文件为符号链接，已拒绝替换。", "UNSAFE_PATH");
+    }
     await fs.rm(previousPath, { recursive: true, force: true });
     await fs.rename(targetPath, previousPath);
   }
@@ -999,8 +1046,8 @@ export interface ChromeCookieSetDetails {
 
 export interface StagedCookieCipher {
   isEncryptionAvailable(): boolean;
-  encryptString(plainText: string): Buffer;
-  decryptString(encrypted: Buffer): string;
+  encryptString(plainText: string, aad?: Buffer): Buffer;
+  decryptString(encrypted: Buffer, aad?: Buffer): string;
 }
 
 export function buildCookieUrl(domain: string, cookiePath = "/", secure = false): string {
@@ -1160,6 +1207,7 @@ export interface StagedLoginState {
 
 export interface StagedCookieIoOptions {
   requireEncryption?: boolean;
+  mergeExisting?: boolean;
 }
 
 export function extractCookieHost(cookie: { domain?: string; url?: string }): string {
@@ -1218,6 +1266,8 @@ export function stagedCookiesFilePath(dataDir: string, profileId: string): strin
 interface StagedCookieEnvelope {
   version: 1 | 2;
   encrypted: boolean;
+  profileKey?: string;
+  generation?: string;
   createdAt: string;
   payload?: string;
   cookies?: CdpCookieParam[];
@@ -1225,15 +1275,242 @@ interface StagedCookieEnvelope {
   replace?: boolean;
 }
 
-async function writeStagedEnvelopeAtomic(
-  dataDir: string,
-  profileId: string,
+const stagedProfileInProcessLocks = new Map<string, Promise<unknown>>();
+const STAGED_LOCK_TIMEOUT_MS = 10_000;
+const STAGED_LOCK_STALE_MS = 30_000;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+async function withStagedProfileLock<T>(filePath: string, fn: () => Promise<T>): Promise<T> {
+  const normalizedPath = path.resolve(filePath);
+  const previous = stagedProfileInProcessLocks.get(normalizedPath) ?? Promise.resolve();
+  let releaseInProcess!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseInProcess = resolve;
+  });
+  const chained = previous.then(() => gate);
+  stagedProfileInProcessLocks.set(normalizedPath, chained);
+
+  await previous;
+
+  const dirPath = path.dirname(normalizedPath);
+  const lockPath = `${normalizedPath}.lock`;
+  let lockAcquired = false;
+  try {
+    await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
+    await fs.chmod(dirPath, 0o700).catch(() => undefined);
+
+    const deadline = Date.now() + STAGED_LOCK_TIMEOUT_MS;
+    while (!lockAcquired) {
+      try {
+        const flags =
+          fsConstants.O_CREAT |
+          fsConstants.O_EXCL |
+          fsConstants.O_WRONLY |
+          (process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0);
+        const handle = await fs.open(lockPath, flags, 0o600);
+        try {
+          await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: Date.now() }), "utf8");
+        } finally {
+          await handle.close().catch(() => undefined);
+        }
+        lockAcquired = true;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") {
+          throw error;
+        }
+        try {
+          const lockStat = await fs.lstat(lockPath);
+          const ageMs = Date.now() - lockStat.mtimeMs;
+          let ownerDead = false;
+          if (lockStat.isFile()) {
+            const raw = await fs.readFile(lockPath, "utf8").catch(() => "");
+            try {
+              const info = JSON.parse(raw) as { pid?: unknown };
+              if (typeof info.pid === "number" && !isPidAlive(info.pid)) {
+                ownerDead = true;
+              }
+            } catch {
+              // Ignore partial lockfile write during startup.
+            }
+          }
+          if (ageMs > STAGED_LOCK_STALE_MS || (ownerDead && ageMs > 1_000)) {
+            await fs.rm(lockPath, { force: true }).catch(() => undefined);
+            continue;
+          }
+        } catch {
+          // Lockfile removed concurrently; retry.
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new ProfileManagerError("等待 Profile 暂存登录态锁超时，请稍后重试。", "STAGED_COOKIES_LOCK_TIMEOUT");
+        }
+        await sleep(25);
+      }
+    }
+
+    return await fn();
+  } finally {
+    if (lockAcquired) {
+      await fs.rm(lockPath, { force: true }).catch(() => undefined);
+    }
+    releaseInProcess();
+    if (stagedProfileInProcessLocks.get(normalizedPath) === chained) {
+      stagedProfileInProcessLocks.delete(normalizedPath);
+    }
+  }
+}
+
+function buildStagedCookieAad(version: 1 | 2, profileKey: string): Buffer {
+  return Buffer.from(
+    stableJsonStringify({
+      schema: "profilepilot.staged-cookies",
+      version,
+      profileKey
+    }),
+    "utf8"
+  );
+}
+
+function assertValidCdpCookiesArray(value: unknown): CdpCookieParam[] {
+  if (!Array.isArray(value)) {
+    throw new ProfileManagerError("暂存的 Cookies 数据结构无效。", "INVALID_STAGED_COOKIES");
+  }
+  for (const item of value) {
+    if (!isRecord(item) || typeof item.name !== "string" || typeof item.value !== "string") {
+      throw new ProfileManagerError("暂存的 Cookies 包含无效条目。", "INVALID_STAGED_COOKIES");
+    }
+  }
+  return value as CdpCookieParam[];
+}
+
+function assertValidLoginStateOriginsArray(value: unknown): LoginStateOriginEntry[] {
+  if (!Array.isArray(value)) {
+    throw new ProfileManagerError("暂存的 localStorage 站点列表结构无效。", "INVALID_STAGED_COOKIES");
+  }
+  for (const entry of value) {
+    if (!isRecord(entry) || typeof entry.origin !== "string" || !Array.isArray(entry.localStorage)) {
+      throw new ProfileManagerError("暂存的 localStorage 站点条目无效。", "INVALID_STAGED_COOKIES");
+    }
+    for (const pair of entry.localStorage) {
+      if (!isRecord(pair) || typeof pair.name !== "string" || typeof pair.value !== "string") {
+        throw new ProfileManagerError("暂存的 localStorage 键值条目无效。", "INVALID_STAGED_COOKIES");
+      }
+    }
+  }
+  return value as LoginStateOriginEntry[];
+}
+
+function cookieMergeIdentityKey(cookie: CdpCookieParam): string {
+  const domainKey =
+    typeof cookie.domain === "string" && cookie.domain.trim()
+      ? `d:${cookie.domain.trim().toLowerCase()}`
+      : `h:${extractCookieHost(cookie)}`;
+  const pathKey = typeof cookie.path === "string" && cookie.path ? cookie.path : "/";
+  const partitionKey =
+    typeof cookie.partitionKey === "string"
+      ? cookie.partitionKey
+      : isRecord(cookie.partitionKey)
+        ? `${String(cookie.partitionKey.topLevelSite || "")}:${Boolean(cookie.partitionKey.hasCrossSiteAncestors)}`
+        : "";
+  return `${cookie.name}\0${domainKey}\0${pathKey}\0${partitionKey}`;
+}
+
+function canonicalOriginKey(rawOrigin: string): string {
+  try {
+    return new URL(rawOrigin).origin.toLowerCase();
+  } catch {
+    return rawOrigin.trim().toLowerCase();
+  }
+}
+
+export function mergeStagedLoginStates(
+  existing: StagedLoginState,
+  incoming: StagedLoginState
+): StagedLoginState {
+  if (incoming.replace === true) {
+    return {
+      cookies: [...incoming.cookies],
+      origins: incoming.origins.map((entry) => ({
+        origin: entry.origin,
+        localStorage: entry.localStorage.map((pair) => ({ name: pair.name, value: pair.value }))
+      })),
+      replace: true
+    };
+  }
+
+  const cookieOrder: string[] = [];
+  const cookieMap = new Map<string, CdpCookieParam>();
+  for (const cookie of [...existing.cookies, ...incoming.cookies]) {
+    const key = cookieMergeIdentityKey(cookie);
+    if (!cookieMap.has(key)) {
+      cookieOrder.push(key);
+    }
+    cookieMap.set(key, cookie);
+  }
+
+  const originOrder: string[] = [];
+  const originMap = new Map<string, { origin: string; itemsOrder: string[]; items: Map<string, string> }>();
+  const addOrigin = (entry: LoginStateOriginEntry): void => {
+    const key = canonicalOriginKey(entry.origin);
+    let bucket = originMap.get(key);
+    if (!bucket) {
+      bucket = { origin: entry.origin, itemsOrder: [], items: new Map() };
+      originMap.set(key, bucket);
+      originOrder.push(key);
+    }
+    for (const pair of entry.localStorage) {
+      if (!bucket.items.has(pair.name)) {
+        bucket.itemsOrder.push(pair.name);
+      }
+      bucket.items.set(pair.name, pair.value);
+    }
+  };
+  for (const entry of existing.origins) addOrigin(entry);
+  for (const entry of incoming.origins) addOrigin(entry);
+
+  const mergedOrigins: LoginStateOriginEntry[] = originOrder.map((key) => {
+    const bucket = originMap.get(key)!;
+    return {
+      origin: bucket.origin,
+      localStorage: bucket.itemsOrder.map((name) => ({ name, value: bucket.items.get(name)! }))
+    };
+  });
+
+  return {
+    cookies: cookieOrder.map((key) => cookieMap.get(key)!),
+    origins: mergedOrigins,
+    ...(existing.replace === true ? { replace: true } : {})
+  };
+}
+
+async function writeStagedEnvelopeAtomicUnlocked(
+  filePath: string,
   envelope: StagedCookieEnvelope
 ): Promise<string> {
-  const filePath = stagedCookiesFilePath(dataDir, profileId);
   const dirPath = path.dirname(filePath);
   await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
   await fs.chmod(dirPath, 0o700).catch(() => undefined);
+
+  try {
+    const existingStat = await fs.lstat(filePath);
+    if (existingStat.isSymbolicLink() || !existingStat.isFile()) {
+      throw new ProfileManagerError("拒绝覆盖非普通文件或符号链接暂存文件。", "UNSAFE_PATH");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw error;
+    }
+  }
 
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
@@ -1248,6 +1525,137 @@ async function writeStagedEnvelopeAtomic(
   return filePath;
 }
 
+interface ParsedStagedRecord {
+  state: StagedLoginState;
+  generation: string | null;
+  version: 1 | 2;
+}
+
+async function readStagedRecordUnlocked(
+  dataDir: string,
+  profileId: string,
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<ParsedStagedRecord | null> {
+  const profileKey = normalizeStagedCookieProfileKey(profileId);
+  const filePath = stagedCookiesFilePath(dataDir, profileId);
+  let raw: string;
+  try {
+    const stat = await fs.lstat(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw new ProfileManagerError("拒绝读取符号链接或非普通文件的暂存登录态。", "UNSAFE_PATH");
+    }
+    raw = await fs.readFile(filePath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(raw);
+  } catch {
+    throw new ProfileManagerError("暂存的 Cookies JSON 已损坏。", "INVALID_STAGED_COOKIES");
+  }
+
+  const parsed = parsedUnknown as Partial<StagedCookieEnvelope>;
+  if (!isRecord(parsed) || (parsed.version !== 1 && parsed.version !== 2) || typeof parsed.encrypted !== "boolean") {
+    throw new ProfileManagerError("暂存的 Cookies 格式无效。", "INVALID_STAGED_COOKIES");
+  }
+
+  if (parsed.profileKey !== undefined && parsed.profileKey !== profileKey) {
+    throw new ProfileManagerError(
+      "暂存登录态的目标 Profile 身份不匹配，已拒绝读取。",
+      "INVALID_STAGED_COOKIES"
+    );
+  }
+
+  if ((options.requireEncryption || parsed.version === 2) && parsed.encrypted !== true) {
+    throw new ProfileManagerError(
+      "拒绝读取明文暂存的 Cookies（当前模式要求加密存储）。",
+      "STAGED_COOKIES_PLAINTEXT_FORBIDDEN"
+    );
+  }
+
+  const generation = typeof parsed.generation === "string" && parsed.generation ? parsed.generation : null;
+
+  if (parsed.encrypted === true) {
+    if (!cipher || !cipher.isEncryptionAvailable() || typeof parsed.payload !== "string" || !parsed.payload) {
+      throw new ProfileManagerError("无法解密暂存的 Cookies（加密器不可用或负载缺失）。", "STAGED_COOKIES_DECRYPT_UNAVAILABLE");
+    }
+    const aad = buildStagedCookieAad(parsed.version, profileKey);
+    const decrypted = cipher.decryptString(Buffer.from(parsed.payload, "base64"), aad);
+    let payload: unknown;
+    try {
+      payload = JSON.parse(decrypted);
+    } catch {
+      throw new ProfileManagerError("解密后的暂存登录态 JSON 无效。", "INVALID_STAGED_COOKIES");
+    }
+
+    if (parsed.version === 1) {
+      if (isRecord(payload)) {
+        if (payload.version !== 1 || payload.profileKey !== profileKey) {
+          throw new ProfileManagerError(
+            "暂存的 Cookies 载荷版本或目标 Profile 与声明不一致。",
+            "INVALID_STAGED_COOKIES"
+          );
+        }
+        return {
+          state: {
+            cookies: assertValidCdpCookiesArray(payload.cookies),
+            origins: []
+          },
+          generation,
+          version: 1
+        };
+      }
+      if (Array.isArray(payload) && parsed.profileKey === undefined) {
+        return {
+          state: {
+            cookies: assertValidCdpCookiesArray(payload),
+            origins: []
+          },
+          generation,
+          version: 1
+        };
+      }
+      throw new ProfileManagerError("暂存的 v1 Cookies 载荷结构与声明版本不匹配。", "INVALID_STAGED_COOKIES");
+    }
+
+    // parsed.version === 2
+    if (!isRecord(payload) || payload.version !== 2 || payload.profileKey !== profileKey) {
+      throw new ProfileManagerError(
+        "暂存的 v2 登录态载荷版本或目标 Profile 与声明不一致。",
+        "INVALID_STAGED_COOKIES"
+      );
+    }
+    if (payload.replace !== undefined && typeof payload.replace !== "boolean") {
+      throw new ProfileManagerError("暂存的 v2 登录态 replace 字段无效。", "INVALID_STAGED_COOKIES");
+    }
+    return {
+      state: {
+        cookies: assertValidCdpCookiesArray(payload.cookies),
+        origins: assertValidLoginStateOriginsArray(payload.origins),
+        ...(payload.replace === true ? { replace: true } : {})
+      },
+      generation,
+      version: 2
+    };
+  }
+
+  // Plaintext legacy v1 only (requireEncryption is false and version === 1).
+  return {
+    state: {
+      cookies: assertValidCdpCookiesArray(parsed.cookies),
+      origins: []
+    },
+    generation,
+    version: 1
+  };
+}
+
 export async function writeStagedCookies(
   dataDir: string,
   profileId: string,
@@ -1255,28 +1663,40 @@ export async function writeStagedCookies(
   cipher?: StagedCookieCipher | null,
   options: StagedCookieIoOptions = {}
 ): Promise<string> {
-  const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
-  if (options.requireEncryption && !canEncrypt) {
-    throw new ProfileManagerError(
-      "禁止以明文暂存 Cookies：加密器不可用。",
-      "STAGED_COOKIES_ENCRYPTION_REQUIRED"
-    );
-  }
-  const envelope: StagedCookieEnvelope = canEncrypt
-    ? {
-        version: 1,
-        encrypted: true,
-        createdAt: new Date().toISOString(),
-        payload: cipher!.encryptString(JSON.stringify(cookies)).toString("base64")
-      }
-    : {
-        version: 1,
-        encrypted: false,
-        createdAt: new Date().toISOString(),
-        cookies: [...cookies]
-      };
+  const profileKey = normalizeStagedCookieProfileKey(profileId);
+  const filePath = stagedCookiesFilePath(dataDir, profileId);
+  return withStagedProfileLock(filePath, async () => {
+    const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
+    if (options.requireEncryption && !canEncrypt) {
+      throw new ProfileManagerError(
+        "禁止以明文暂存 Cookies：加密器不可用。",
+        "STAGED_COOKIES_ENCRYPTION_REQUIRED"
+      );
+    }
+    const aad = buildStagedCookieAad(1, profileKey);
+    const generation = randomUUID();
+    const envelope: StagedCookieEnvelope = canEncrypt
+      ? {
+          version: 1,
+          encrypted: true,
+          profileKey,
+          generation,
+          createdAt: new Date().toISOString(),
+          payload: cipher!
+            .encryptString(JSON.stringify({ version: 1, profileKey, cookies: [...cookies] }), aad)
+            .toString("base64")
+        }
+      : {
+          version: 1,
+          encrypted: false,
+          profileKey,
+          generation,
+          createdAt: new Date().toISOString(),
+          cookies: [...cookies]
+        };
 
-  return writeStagedEnvelopeAtomic(dataDir, profileId, envelope);
+    return writeStagedEnvelopeAtomicUnlocked(filePath, envelope);
+  });
 }
 
 export async function writeStagedLoginState(
@@ -1286,35 +1706,60 @@ export async function writeStagedLoginState(
   cipher?: StagedCookieCipher | null,
   options: StagedCookieIoOptions = {}
 ): Promise<string> {
-  const normalized: StagedLoginState = {
+  const profileKey = normalizeStagedCookieProfileKey(profileId);
+  const filePath = stagedCookiesFilePath(dataDir, profileId);
+  const incoming: StagedLoginState = {
     cookies: [...state.cookies],
     origins: Array.isArray(state.origins) ? state.origins : [],
     ...(state.replace ? { replace: true } : {})
   };
-  const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
-  if (options.requireEncryption && !canEncrypt) {
-    throw new ProfileManagerError(
-      "禁止以明文暂存登录态数据：加密器不可用。",
-      "STAGED_COOKIES_ENCRYPTION_REQUIRED"
-    );
-  }
-  const envelope: StagedCookieEnvelope = canEncrypt
-    ? {
-        version: 2,
-        encrypted: true,
-        createdAt: new Date().toISOString(),
-        payload: cipher!.encryptString(JSON.stringify(normalized)).toString("base64")
-      }
-    : {
-        version: 2,
-        encrypted: false,
-        createdAt: new Date().toISOString(),
-        cookies: normalized.cookies,
-        origins: normalized.origins,
-        ...(normalized.replace ? { replace: true } : {})
-      };
+  return withStagedProfileLock(filePath, async () => {
+    // v2 login-state staging ALWAYS enforces encryption across ALL platforms (fail closed).
+    const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
+    if (!canEncrypt) {
+      throw new ProfileManagerError(
+        "禁止以明文暂存登录态数据：加密器不可用（所有平台均强制加密暂存）。",
+        "STAGED_COOKIES_ENCRYPTION_REQUIRED"
+      );
+    }
 
-  return writeStagedEnvelopeAtomic(dataDir, profileId, envelope);
+    let finalState = incoming;
+    if (options.mergeExisting && incoming.replace !== true) {
+      const existing = await readStagedRecordUnlocked(dataDir, profileId, cipher, {
+        requireEncryption: true
+      });
+      if (existing !== null) {
+        finalState = mergeStagedLoginStates(existing.state, incoming);
+      }
+    }
+
+    const aad = buildStagedCookieAad(2, profileKey);
+    const generation = randomUUID();
+    const innerPayload = {
+      version: 2 as const,
+      profileKey,
+      cookies: finalState.cookies,
+      origins: finalState.origins,
+      ...(finalState.replace ? { replace: true } : {})
+    };
+    const envelope: StagedCookieEnvelope = {
+      version: 2,
+      encrypted: true,
+      profileKey,
+      generation,
+      createdAt: new Date().toISOString(),
+      payload: cipher!.encryptString(JSON.stringify(innerPayload), aad).toString("base64")
+    };
+
+    return writeStagedEnvelopeAtomicUnlocked(filePath, envelope);
+  });
+}
+
+export async function clearStagedLoginState(dataDir: string, profileId: string): Promise<void> {
+  const filePath = stagedCookiesFilePath(dataDir, profileId);
+  await withStagedProfileLock(filePath, async () => {
+    await fs.rm(filePath, { force: true }).catch(() => undefined);
+  });
 }
 
 export async function readStagedLoginState(
@@ -1323,56 +1768,8 @@ export async function readStagedLoginState(
   cipher?: StagedCookieCipher | null,
   options: StagedCookieIoOptions = {}
 ): Promise<StagedLoginState | null> {
-  const filePath = stagedCookiesFilePath(dataDir, profileId);
-  let raw: string;
-  try {
-    raw = await fs.readFile(filePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return null;
-    }
-    throw error;
-  }
-
-  const parsed = JSON.parse(raw) as Partial<StagedCookieEnvelope>;
-  if (!isRecord(parsed) || (parsed.version !== 1 && parsed.version !== 2)) {
-    throw new ProfileManagerError("暂存的 Cookies 格式无效。", "INVALID_STAGED_COOKIES");
-  }
-
-  if (options.requireEncryption && parsed.encrypted !== true) {
-    throw new ProfileManagerError(
-      "拒绝读取明文暂存的 Cookies（当前模式要求加密存储）。",
-      "STAGED_COOKIES_PLAINTEXT_FORBIDDEN"
-    );
-  }
-
-  if (parsed.encrypted === true) {
-    if (!cipher || !cipher.isEncryptionAvailable() || typeof parsed.payload !== "string") {
-      throw new ProfileManagerError("无法解密暂存的 Cookies（safeStorage 不可用）。", "STAGED_COOKIES_DECRYPT_UNAVAILABLE");
-    }
-    const decrypted = cipher.decryptString(Buffer.from(parsed.payload, "base64"));
-    const payload = JSON.parse(decrypted) as unknown;
-    if (parsed.version === 1) {
-      return {
-        cookies: Array.isArray(payload) ? (payload as CdpCookieParam[]) : [],
-        origins: []
-      };
-    }
-    if (isRecord(payload)) {
-      return {
-        cookies: Array.isArray(payload.cookies) ? (payload.cookies as CdpCookieParam[]) : [],
-        origins: Array.isArray(payload.origins) ? (payload.origins as LoginStateOriginEntry[]) : [],
-        ...(payload.replace === true ? { replace: true } : {})
-      };
-    }
-    return { cookies: [], origins: [] };
-  }
-
-  return {
-    cookies: Array.isArray(parsed.cookies) ? (parsed.cookies as CdpCookieParam[]) : [],
-    origins: Array.isArray(parsed.origins) ? (parsed.origins as LoginStateOriginEntry[]) : [],
-    ...(parsed.replace === true ? { replace: true } : {})
-  };
+  const record = await readStagedRecordUnlocked(dataDir, profileId, cipher, options);
+  return record ? record.state : null;
 }
 
 export async function readStagedCookies(
@@ -1393,14 +1790,53 @@ export async function consumeStagedLoginState(
   options: StagedCookieIoOptions = {}
 ): Promise<{ cookies: number; origins: number }> {
   const filePath = stagedCookiesFilePath(dataDir, profileId);
-  const state = await readStagedLoginState(dataDir, profileId, cipher, options);
-  if (state === null) {
+  const record = await withStagedProfileLock(filePath, async () => {
+    const stat = await fs.lstat(filePath).catch((error) => {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!stat) return null;
+    const parsed = await readStagedRecordUnlocked(dataDir, profileId, cipher, options);
+    if (!parsed) return null;
+    return { ...parsed, dev: stat.dev, ino: stat.ino };
+  });
+
+  if (record === null) {
     return { cookies: 0, origins: 0 };
   }
+
+  const { state } = record;
   if (state.cookies.length > 0 || state.origins.length > 0 || state.replace === true) {
     await apply(state);
   }
-  await fs.rm(filePath, { force: true });
+
+  // Only delete if the exact staged generation / inode confirmed applied is still on disk.
+  await withStagedProfileLock(filePath, async () => {
+    let currentStat;
+    try {
+      currentStat = await fs.lstat(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+      throw error;
+    }
+    if (currentStat.isSymbolicLink() || !currentStat.isFile()) return;
+    if (record.generation !== null) {
+      const raw = await fs.readFile(filePath, "utf8").catch(() => null);
+      if (raw === null) return;
+      try {
+        const currentEnv = JSON.parse(raw) as Partial<StagedCookieEnvelope>;
+        if (currentEnv.generation !== record.generation) {
+          return;
+        }
+      } catch {
+        return;
+      }
+    } else if (currentStat.dev !== record.dev || currentStat.ino !== record.ino) {
+      return;
+    }
+    await fs.rm(filePath, { force: true });
+  });
+
   return { cookies: state.cookies.length, origins: state.origins.length };
 }
 

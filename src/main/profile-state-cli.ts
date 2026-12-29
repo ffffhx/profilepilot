@@ -1,24 +1,28 @@
 import { randomUUID } from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
 import type { Readable } from "node:stream";
 import { chromeCookieToCdpCookieParam, extractCookieHost, type CdpCookieParam, type ChromeCookieRecord, type LoginStateOriginEntry } from "./account-sync";
 import { normalizeCdpPortInput } from "./cdp-client";
 import { exportLoginStateOverCdp, type ExportCdpLoginStateOptions } from "./cdp-login-state";
-import { resolveLongFlagValue, splitLongFlag } from "./cli-flag-parser";
+import { extractFlagName, resolveLongFlagValue, splitLongFlag } from "./cli-flag-parser";
+import { defaultDataDir } from "./fs-util";
 import { HeadlessProfileService, isHeadlessLinuxCliMode } from "./headless-profile-service";
+import { linuxStagedCookieKeyPath } from "./linux-staged-cookie-cipher";
 import {
   decryptLoginStateBundle,
   encryptLoginStateBundle,
   extractOriginHost,
   filterLoginState,
   normalizeDomainFilters,
-  readEncryptedLoginStateBundle,
+  readEncryptedLoginStateBundleWithIdentity,
   shredLoginStateBundle,
   writeEncryptedLoginStateBundle
 } from "./login-state-bundle";
 import { nativeControlRoot, requestNativeControl } from "./native-control/cli";
 import { buildDbscAbeGuidance } from "./profile-clone-sync-commands";
 import { ProfileManagerError } from "./profile-manager-error";
-import { resolveProfilePilotHomeDir } from "./profilepilot-home";
+import { resolveProfilePilotDataDir, resolveProfilePilotHomeDir } from "./profilepilot-home";
 import type { ProfilePilotManagementCommand, ProfilePilotManagementResponse } from "./profilepilot-management-protocol";
 
 const USAGE_EXIT_CODE = 2;
@@ -102,9 +106,8 @@ export interface ProfileStateCliRuntime {
 }
 
 function assertNoPlaintextPassphraseFlag(arg: string): void {
-  const split = splitLongFlag(arg);
-  const flag = split ? split.flag : arg;
-  if (FORBIDDEN_PLAINTEXT_PASSPHRASE_FLAGS.has(flag)) {
+  const flag = extractFlagName(arg);
+  if (FORBIDDEN_PLAINTEXT_PASSPHRASE_FLAGS.has(flag.toLowerCase())) {
     throw new ProfileManagerError(
       `已拒绝参数 '${flag}'：禁止在命令行参数中传递明文口令（会暴露在 argv / ps / 历史记录中）。请改用 --passphrase-stdin、--passphrase-env <环境变量名> 或交互式隐藏 TTY 输入。`,
       "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN"
@@ -112,11 +115,30 @@ function assertNoPlaintextPassphraseFlag(arg: string): void {
   }
 }
 
-function parseDomainsCsv(raw: string, into: string[]): void {
-  for (const part of raw.split(",")) {
-    const trimmed = part.trim();
-    if (trimmed) into.push(trimmed);
+function formatSafeArgForError(token: string): string {
+  return token.startsWith("-") ? extractFlagName(token) : token;
+}
+
+const EXPORT_BOOLEAN_FLAGS = new Set(["--json", "--include-google", "--passphrase-stdin"]);
+const IMPORT_BOOLEAN_FLAGS = new Set(["--json", "--replace", "--launch", "--shred-input", "--passphrase-stdin"]);
+
+function rejectInlineValueOnBooleanFlag(
+  token: string,
+  booleanFlags: ReadonlySet<string>,
+  fail: (message: string) => never
+): void {
+  const parsed = splitLongFlag(token);
+  if (parsed?.hasInlineValue && booleanFlags.has(parsed.flag)) {
+    fail(`${parsed.flag} 是布尔开关，不接受值。`);
   }
+}
+
+function parseDomainsCsv(raw: string, into: string[]): number {
+  const normalized = normalizeDomainFilters([raw]);
+  for (const domain of normalized) {
+    into.push(domain);
+  }
+  return normalized.length;
 }
 
 function validateEnvVarName(name: string): string {
@@ -147,6 +169,7 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
     let source: string | undefined;
     let outPath: string | undefined;
     const domains: string[] = [];
+    let domainsFlagProvided = false;
     let includeGoogle = false;
     let cdpPort: number | undefined;
     let passphraseStdin = false;
@@ -156,6 +179,7 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
     for (let i = 0; i < tokens.length; i += 1) {
       const token = tokens[i];
       assertNoPlaintextPassphraseFlag(token);
+      rejectInlineValueOnBooleanFlag(token, EXPORT_BOOLEAN_FLAGS, fail);
       if (token === "--json") { json = true; continue; }
       if (token === "--include-google") { includeGoogle = true; continue; }
       if (token === "--passphrase-stdin") { passphraseStdin = true; continue; }
@@ -166,8 +190,15 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
         outPath = resolved.value;
         i = resolved.nextIndex;
       } else if (parsed?.flag === "--domains" || parsed?.flag === "--domain") {
-        const resolved = resolveLongFlagValue(tokens, i, parsed, { onError: fail, missingMessage: `${parsed.flag} 需要逗号分隔的域名白名单。` });
-        parseDomainsCsv(resolved.value, domains);
+        domainsFlagProvided = true;
+        const resolved = resolveLongFlagValue(tokens, i, parsed, {
+          onError: fail,
+          missingMessage: `${parsed.flag} 需要逗号分隔的域名白名单。`
+        });
+        const added = parseDomainsCsv(resolved.value, domains);
+        if (added === 0) {
+          fail(`${parsed.flag} 需要至少一个有效域名（不能仅包含空白、逗号或点号），已拒绝回退为全量导出。`);
+        }
         i = resolved.nextIndex;
       } else if (parsed?.flag === "--passphrase-env") {
         const resolved = resolveLongFlagValue(tokens, i, parsed, { onError: fail, missingMessage: "--passphrase-env 需要环境变量名。" });
@@ -189,10 +220,14 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
       } else if (!token.startsWith("-") && source === undefined) {
         source = token;
       } else {
-        fail(`未知参数：${token}。运行 ppilot browser profile state --help 查看用法。`);
+        fail(`未知参数：${formatSafeArgForError(token)}。运行 ppilot browser profile state --help 查看用法。`);
       }
     }
 
+    const normalizedDomains = normalizeDomainFilters(domains);
+    if (domainsFlagProvided && normalizedDomains.length === 0) {
+      fail("--domains 规范化后为空，已拒绝回退为全量导出。");
+    }
     if (passphraseStdin && passphraseEnv) {
       fail("不能同时指定 --passphrase-stdin 和 --passphrase-env。");
     }
@@ -207,7 +242,7 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
       subcommand: "export",
       ...(source ? { source: source.trim() } : {}),
       outPath: outPath.trim(),
-      domains: normalizeDomainFilters(domains),
+      domains: normalizedDomains,
       includeGoogle,
       ...(cdpPort !== undefined ? { cdpPort } : {}),
       passphraseStdin,
@@ -229,6 +264,7 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i];
     assertNoPlaintextPassphraseFlag(token);
+    rejectInlineValueOnBooleanFlag(token, IMPORT_BOOLEAN_FLAGS, fail);
     if (token === "--json") { json = true; continue; }
     if (token === "--replace") { replace = true; continue; }
     if (token === "--launch") { launch = true; continue; }
@@ -251,7 +287,7 @@ export function parseProfileStateCliArgs(rest: string[]): ParsedProfileStateComm
     } else if (!token.startsWith("-") && target === undefined) {
       target = token;
     } else {
-      fail(`未知参数：${token}。运行 ppilot browser profile state --help 查看用法。`);
+      fail(`未知参数：${formatSafeArgForError(token)}。运行 ppilot browser profile state --help 查看用法。`);
     }
   }
 
@@ -288,6 +324,21 @@ function stripSingleTrailingNewline(buf: Buffer): Buffer {
   return buf;
 }
 
+function assertNonEmptyPassphraseBuffer(buf: Buffer, emptyMessage: string): Buffer {
+  if (buf.byteLength > MAX_PASSPHRASE_BYTES) {
+    buf.fill(0);
+    throw new ProfileManagerError(
+      `口令长度超过上限（${MAX_PASSPHRASE_BYTES} 字节）。`,
+      "LOGIN_STATE_PASSPHRASE_TOO_LONG"
+    );
+  }
+  if (buf.byteLength === 0 || buf.toString("utf8").trim().length === 0) {
+    buf.fill(0);
+    throw new ProfileManagerError(emptyMessage, "LOGIN_STATE_EMPTY_PASSPHRASE");
+  }
+  return buf;
+}
+
 async function readPassphraseFromStream(stdin: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -307,11 +358,7 @@ async function readPassphraseFromStream(stdin: Readable): Promise<Buffer> {
   chunks.forEach((c) => c.fill(0));
   const trimmed = Buffer.from(stripSingleTrailingNewline(combined));
   combined.fill(0);
-  if (trimmed.byteLength === 0) {
-    trimmed.fill(0);
-    throw new ProfileManagerError("未从 stdin 读取到有效口令（口令不能为空）。", "LOGIN_STATE_EMPTY_PASSPHRASE");
-  }
-  return trimmed;
+  return assertNonEmptyPassphraseBuffer(trimmed, "未从 stdin 读取到有效口令（口令不能为空或仅包含空白字符）。");
 }
 
 async function readHiddenTtyPassphrase(
@@ -319,14 +366,29 @@ async function readHiddenTtyPassphrase(
   stderr: Pick<NodeJS.WriteStream, "write">,
   promptText: string
 ): Promise<Buffer> {
+  if (typeof stdin.setRawMode !== "function") {
+    throw new ProfileManagerError(
+      "当前终端不支持无回显输入（setRawMode 不可用），已拒绝读取口令。请改用 --passphrase-stdin 或 --passphrase-env <环境变量名>。",
+      "LOGIN_STATE_TTY_RAW_MODE_UNAVAILABLE"
+    );
+  }
+  const wasRaw = Boolean(stdin.isRaw);
+  try {
+    stdin.setRawMode(true);
+  } catch {
+    throw new ProfileManagerError(
+      "无法切换终端到无回显模式（setRawMode 失败），已拒绝读取口令。请改用 --passphrase-stdin 或 --passphrase-env <环境变量名>。",
+      "LOGIN_STATE_TTY_RAW_MODE_UNAVAILABLE"
+    );
+  }
+
   return new Promise<Buffer>((resolve, reject) => {
     stderr.write(promptText);
     const bytes: number[] = [];
-    const wasRaw = Boolean(stdin.isRaw);
     const cleanup = (): void => {
       stdin.off("data", onData);
       try {
-        if (typeof stdin.setRawMode === "function") stdin.setRawMode(wasRaw);
+        stdin.setRawMode(wasRaw);
       } catch {
         // Ignore raw mode restore errors.
       }
@@ -355,16 +417,21 @@ async function readHiddenTtyPassphrase(
           bytes.pop();
           continue;
         }
-        if (bytes.length < MAX_PASSPHRASE_BYTES) {
-          bytes.push(byte);
+        if (bytes.length >= MAX_PASSPHRASE_BYTES) {
+          bytes.fill(0);
+          cleanup();
+          stderr.write("\n");
+          reject(
+            new ProfileManagerError(
+              `口令长度超过上限（${MAX_PASSPHRASE_BYTES} 字节），已拒绝截断。`,
+              "LOGIN_STATE_PASSPHRASE_TOO_LONG"
+            )
+          );
+          return;
         }
+        bytes.push(byte);
       }
     };
-    try {
-      if (typeof stdin.setRawMode === "function") stdin.setRawMode(true);
-    } catch {
-      // Fallback if terminal does not allow raw mode.
-    }
     stdin.resume();
     stdin.on("data", onData);
   });
@@ -378,13 +445,16 @@ async function resolvePassphrase(
   const env = runtime.env || process.env;
   if (parsed.passphraseEnv) {
     const raw = env[parsed.passphraseEnv];
-    if (typeof raw !== "string" || raw.length === 0) {
+    if (typeof raw !== "string") {
       throw new ProfileManagerError(
         `环境变量 ${parsed.passphraseEnv} 未设置或为空，无法读取加密口令。`,
         "LOGIN_STATE_EMPTY_PASSPHRASE"
       );
     }
-    return Buffer.from(raw, "utf8");
+    return assertNonEmptyPassphraseBuffer(
+      Buffer.from(raw, "utf8"),
+      `环境变量 ${parsed.passphraseEnv} 为空或仅包含空白字符，无法读取加密口令。`
+    );
   }
 
   const stdin = runtime.stdin || process.stdin;
@@ -400,11 +470,10 @@ async function resolvePassphrase(
     );
   }
 
-  const first = await readHiddenTtyPassphrase(ttyStdin, io.stderr, "Enter passphrase for login-state bundle: ");
-  if (first.byteLength === 0) {
-    first.fill(0);
-    throw new ProfileManagerError("口令不能为空。", "LOGIN_STATE_EMPTY_PASSPHRASE");
-  }
+  const first = assertNonEmptyPassphraseBuffer(
+    await readHiddenTtyPassphrase(ttyStdin, io.stderr, "Enter passphrase for login-state bundle: "),
+    "口令不能为空或仅包含空白字符。"
+  );
   if (parsed.subcommand === "export") {
     const second = await readHiddenTtyPassphrase(ttyStdin, io.stderr, "Confirm passphrase: ");
     const matches = first.equals(second);
@@ -415,6 +484,57 @@ async function resolvePassphrase(
     }
   }
   return first;
+}
+
+async function resolveCanonicalPathForOverlapCheck(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await fs.realpath(resolved);
+  } catch {
+    try {
+      const parentReal = await fs.realpath(path.dirname(resolved));
+      return path.join(parentReal, path.basename(resolved));
+    } catch {
+      return resolved;
+    }
+  }
+}
+
+function pathsOverlap(candidate: string, protectedPath: string): boolean {
+  if (candidate === protectedPath) return true;
+  const prefix = protectedPath.endsWith(path.sep) ? protectedPath : `${protectedPath}${path.sep}`;
+  return candidate.startsWith(prefix);
+}
+
+async function assertNotInternalStagedStatePath(
+  filePath: string,
+  homeDir: string,
+  env: NodeJS.ProcessEnv,
+  flagName: "--in" | "--out"
+): Promise<void> {
+  const dataDir = env.CPM_DATA_DIR?.trim() ? path.resolve(env.CPM_DATA_DIR.trim()) : defaultDataDir(env);
+  const ppDataDir = resolveProfilePilotDataDir(homeDir, env);
+  const protectedPaths = [
+    path.join(dataDir, "staged-cookies"),
+    path.join(ppDataDir, "staged-cookies"),
+    linuxStagedCookieKeyPath(homeDir, env)
+  ];
+  const resolvedCandidate = path.resolve(filePath);
+  const canonicalCandidate = await resolveCanonicalPathForOverlapCheck(filePath);
+
+  for (const rawProtected of protectedPaths) {
+    const resolvedProtected = path.resolve(rawProtected);
+    const canonicalProtected = await resolveCanonicalPathForOverlapCheck(rawProtected);
+    if (
+      pathsOverlap(resolvedCandidate, resolvedProtected) ||
+      pathsOverlap(canonicalCandidate, canonicalProtected)
+    ) {
+      throw new ProfileManagerError(
+        `拒绝使用 ProfilePilot 内部暂存/密钥路径作为 ${flagName} 参数。`,
+        "LOGIN_STATE_UNSAFE_PATH"
+      );
+    }
+  }
 }
 
 async function sendManagementCommand(
@@ -493,15 +613,32 @@ export async function runProfileStateCli(
   }
 
   const env = runtime.env || process.env;
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  if (parsed.passphraseEnv) {
+    delete childEnv[parsed.passphraseEnv];
+  }
   const platform = runtime.platform ?? (isHeadlessLinuxCliMode(env) ? "linux" : process.platform);
   const homeDir = runtime.homeDir || resolveProfilePilotHomeDir(undefined, env);
 
   const writeError = (error: unknown): number => {
-    const candidate = error as { code?: unknown; message?: unknown };
+    const candidate = error as { code?: unknown; message?: unknown; details?: unknown };
     const code = typeof candidate?.code === "string" ? candidate.code : "LOGIN_STATE_TRANSFER_FAILED";
     const message = typeof candidate?.message === "string" ? candidate.message : String(error);
     if (parsed.json) {
-      io.stderr.write(`${JSON.stringify({ ok: false, error: { code, message } }, null, 2)}\n`);
+      io.stderr.write(
+        `${JSON.stringify(
+          {
+            ok: false,
+            error: {
+              code,
+              message,
+              ...(candidate?.details === undefined ? {} : { details: candidate.details })
+            }
+          },
+          null,
+          2
+        )}\n`
+      );
     } else {
       io.stderr.write(`[ProfilePilot] ${message} (${code})\n`);
     }
@@ -509,6 +646,8 @@ export async function runProfileStateCli(
       code === "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN" ||
       code === "LOGIN_STATE_EMPTY_PASSPHRASE" ||
       code === "LOGIN_STATE_PASSPHRASE_REQUIRED" ||
+      code === "LOGIN_STATE_PASSPHRASE_TOO_LONG" ||
+      code === "LOGIN_STATE_TTY_RAW_MODE_UNAVAILABLE" ||
       code === "LOGIN_STATE_INVALID_ENV_NAME" ||
       code === "INVALID_ARGUMENTS";
     return usageError ? USAGE_EXIT_CODE : COMMAND_FAILED_EXIT_CODE;
@@ -520,6 +659,7 @@ export async function runProfileStateCli(
     const exportCdp = runtime.exportCdpLoginState ?? exportLoginStateOverCdp;
 
     if (parsed.subcommand === "export") {
+      await assertNotInternalStagedStatePath(parsed.outPath, homeDir, env, "--out");
       passphraseBuf = await resolvePassphrase(parsed, io, runtime);
 
       let sourceKind: "isolated" | "native" | "cdp";
@@ -550,7 +690,7 @@ export async function runProfileStateCli(
         const getRes = await sendManagementCommand(
           { action: "profile.get", selector: parsed.source as string },
           homeDir,
-          env,
+          childEnv,
           platform,
           runtime.requestManagement
         );
@@ -682,11 +822,22 @@ export async function runProfileStateCli(
     }
 
     // subcommand === "import"
-    const envelope = await readEncryptedLoginStateBundle(parsed.inPath);
+    await assertNotInternalStagedStatePath(parsed.inPath, homeDir, env, "--in");
+    const { envelope, identity: bundleIdentity } = await readEncryptedLoginStateBundleWithIdentity(parsed.inPath);
     passphraseBuf = await resolvePassphrase(parsed, io, runtime);
     const { payload } = await decryptLoginStateBundle(envelope, passphraseBuf);
     passphraseBuf.fill(0);
     passphraseBuf = null;
+
+    const expectedOriginsCount = payload.origins.filter(
+      (entry) =>
+        !entry ||
+        typeof entry.origin !== "string" ||
+        !extractOriginHost(entry.origin) ||
+        !Array.isArray(entry.localStorage) ||
+        entry.localStorage.length > 0 ||
+        parsed.replace
+    ).length;
 
     const stageRes = await sendManagementCommand(
       {
@@ -697,12 +848,12 @@ export async function runProfileStateCli(
         ...(parsed.replace ? { replace: true } : {})
       },
       homeDir,
-      env,
+      childEnv,
       platform,
       runtime.requestManagement
     );
     if (!stageRes.ok) {
-      throw new ProfileManagerError(stageRes.error.message, stageRes.error.code);
+      throw new ProfileManagerError(stageRes.error.message, stageRes.error.code, stageRes.error.details);
     }
 
     const stageData = stageRes.data as {
@@ -718,28 +869,92 @@ export async function runProfileStateCli(
       stageData.deliveryMode === "live_cdp" ? "live_cdp" : "staged_encrypted";
     let cookiesApplied = typeof stageData.cookiesApplied === "number" ? stageData.cookiesApplied : 0;
     let originsApplied = typeof stageData.originsApplied === "number" ? stageData.originsApplied : 0;
-    const originsSkipped = Array.isArray(stageData.originsSkipped) ? stageData.originsSkipped : [];
+    let originsSkipped = Array.isArray(stageData.originsSkipped) ? stageData.originsSkipped : [];
+
+    if (deliveryMode === "live_cdp") {
+      if (
+        originsSkipped.length > 0 ||
+        cookiesApplied < payload.cookies.length ||
+        originsApplied < expectedOriginsCount
+      ) {
+        throw new ProfileManagerError(
+          `登录态注入未全部成功（Cookies ${cookiesApplied}/${payload.cookies.length}，localStorage 站点 ${originsApplied}/${expectedOriginsCount}，跳过/失败 ${originsSkipped.length} 个），已中止并保留输入文件。`,
+          "CDP_LOGIN_STATE_PARTIAL_FAILURE",
+          {
+            cookiesRequested: payload.cookies.length,
+            cookiesApplied,
+            originsRequested: expectedOriginsCount,
+            originsApplied,
+            originsSkipped
+          }
+        );
+      }
+    }
 
     if (parsed.launch && deliveryMode === "staged_encrypted" && targetProfile && typeof targetProfile.id === "string") {
       const startRes = await sendManagementCommand(
         { action: "profile.start", selector: targetProfile.id, cdp: true },
         homeDir,
-        env,
+        childEnv,
         platform,
         runtime.requestManagement
       );
       if (!startRes.ok) {
-        throw new ProfileManagerError(startRes.error.message, startRes.error.code);
+        throw new ProfileManagerError(startRes.error.message, startRes.error.code, startRes.error.details);
       }
-      targetProfile = (startRes.data as { profile?: Record<string, unknown> })?.profile || targetProfile;
+      const startData = startRes.data as {
+        profile?: Record<string, unknown>;
+        staged_state_applied?: {
+          cookiesApplied?: number;
+          originsApplied?: number;
+          originsSkipped?: string[];
+        };
+      };
+      targetProfile = startData?.profile || targetProfile;
+      const applied = startData?.staged_state_applied;
+      if (
+        !applied ||
+        typeof applied.cookiesApplied !== "number" ||
+        typeof applied.originsApplied !== "number"
+      ) {
+        throw new ProfileManagerError(
+          "目标 Profile 已启动，但未确认加密暂存登录态的应用计数；已保留输入加密包，请检查并重试。",
+          "CDP_LOGIN_STATE_PARTIAL_FAILURE",
+          {
+            cookiesRequested: payload.cookies.length,
+            cookiesApplied: 0,
+            originsRequested: expectedOriginsCount,
+            originsApplied: 0,
+            originsSkipped: []
+          }
+        );
+      }
+      cookiesApplied = applied.cookiesApplied;
+      originsApplied = applied.originsApplied;
+      originsSkipped = Array.isArray(applied.originsSkipped) ? applied.originsSkipped : [];
+      if (
+        originsSkipped.length > 0 ||
+        cookiesApplied < payload.cookies.length ||
+        originsApplied < expectedOriginsCount
+      ) {
+        throw new ProfileManagerError(
+          `目标 Profile 启动后登录态注入未全部成功（Cookies ${cookiesApplied}/${payload.cookies.length}，localStorage 站点 ${originsApplied}/${expectedOriginsCount}，跳过/失败 ${originsSkipped.length} 个），已保留暂存与输入加密包。`,
+          "CDP_LOGIN_STATE_PARTIAL_FAILURE",
+          {
+            cookiesRequested: payload.cookies.length,
+            cookiesApplied,
+            originsRequested: expectedOriginsCount,
+            originsApplied,
+            originsSkipped
+          }
+        );
+      }
       deliveryMode = "launched_and_applied";
-      cookiesApplied = payload.cookies.length;
-      originsApplied = payload.origins.length;
     }
 
     let shreddedInput = false;
     if (parsed.shredInput) {
-      await shredLoginStateBundle(parsed.inPath);
+      await shredLoginStateBundle(parsed.inPath, bundleIdentity);
       shreddedInput = true;
     }
 
@@ -748,7 +963,7 @@ export async function runProfileStateCli(
       deliveryMode === "live_cdp"
         ? `已通过 CDP 实时注入 ${cookiesApplied} 条 Cookies 与 ${originsApplied} 个站点的 localStorage（模式：${parsed.replace ? "replace" : "merge"}）。`
         : deliveryMode === "launched_and_applied"
-          ? `已启动目标 Profile 并通过 CDP 注入加密暂存的 ${payload.cookies.length} 条 Cookies 与 ${payload.origins.length} 个站点的 localStorage，暂存文件已删除。`
+          ? `已启动目标 Profile 并通过 CDP 注入加密暂存的 ${cookiesApplied} 条 Cookies 与 ${originsApplied} 个站点的 localStorage，暂存文件已删除。`
           : `目标 Profile 当前未运行：已将 ${payload.cookies.length} 条 Cookies 与 ${payload.origins.length} 个站点的 localStorage 加密暂存（0600）；下次执行 ppilot browser profile start 时将自动经 CDP 注入并立即删除暂存文件。`;
 
     const summary = {

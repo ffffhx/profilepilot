@@ -94,6 +94,7 @@ export function normalizeProfile(profile: unknown): StoredProfile | null {
     typeof candidate.id !== "string" ||
     typeof candidate.name !== "string" ||
     typeof candidate.dirName !== "string" ||
+    !isSafePathSegment(candidate.dirName) ||
     typeof candidate.createdAt !== "string"
   ) {
     return null;
@@ -428,7 +429,21 @@ export function normalizeAccountSyncSourceFingerprints(input: unknown): Record<s
 // 必须防 ../、绝对路径等导致读/写/删到 Chrome 数据目录之外。 ----
 
 export function isSafePathSegment(value: string): boolean {
-  return Boolean(value) && !value.includes("/") && !value.includes("\\") && value !== "." && value !== "..";
+  return (
+    Boolean(value) &&
+    !value.includes("\0") &&
+    !value.includes("/") &&
+    !value.includes("\\") &&
+    value !== "." &&
+    value !== ".."
+  );
+}
+
+export function assertSafePathSegment(value: string, label = "目录名"): string {
+  if (typeof value !== "string" || !isSafePathSegment(value)) {
+    throw new ProfileManagerError(`${label}包含非法路径片段，已拒绝操作。`, "UNSAFE_PATH");
+  }
+  return value;
 }
 
 // 把一个相对路径解析到 base 内；若是绝对路径或会逃出 base，返回 null。
@@ -442,6 +457,76 @@ export function resolveWithinBase(base: string, relative: string): string | null
     return null;
   }
   return resolved;
+}
+
+function isRealPathWithin(rootReal: string, candidateReal: string): boolean {
+  if (candidateReal === rootReal) return true;
+  const prefix = rootReal.endsWith(path.sep) ? rootReal : `${rootReal}${path.sep}`;
+  return candidateReal.startsWith(prefix);
+}
+
+/**
+ * Verifies that `targetPath` is lexically and physically contained within `rootDir`,
+ * checking every path segment under `rootDir` with `lstat` + `realpath` so a symlink
+ * (e.g. a symlinked `Default` or parent directory) can never escape `rootDir`.
+ */
+export async function assertPathContainedNoSymlink(
+  rootDir: string,
+  targetPath: string,
+  options: { allowMissingTail?: boolean } = {}
+): Promise<string> {
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedTarget = path.resolve(targetPath);
+  const relative = path.relative(resolvedRoot, resolvedTarget);
+  if (
+    relative.startsWith("..") ||
+    path.isAbsolute(relative) ||
+    (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(resolvedRoot + path.sep))
+  ) {
+    throw new ProfileManagerError("目标路径超出允许的 Profile 根目录，已拒绝操作。", "UNSAFE_PATH");
+  }
+
+  let rootReal: string;
+  try {
+    const rootLstat = await fs.lstat(resolvedRoot);
+    if (rootLstat.isSymbolicLink() || !rootLstat.isDirectory()) {
+      throw new ProfileManagerError("Profile 根目录是符号链接或非目录，已拒绝操作。", "UNSAFE_PATH");
+    }
+    rootReal = await fs.realpath(resolvedRoot);
+  } catch (error) {
+    if (error instanceof ProfileManagerError) throw error;
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && options.allowMissingTail) {
+      return resolvedTarget;
+    }
+    throw new ProfileManagerError("无法验证 Profile 根目录安全性，已拒绝操作。", "UNSAFE_PATH");
+  }
+
+  const segments = relative ? relative.split(path.sep).filter(Boolean) : [];
+  let current = resolvedRoot;
+  for (const segment of segments) {
+    if (!isSafePathSegment(segment)) {
+      throw new ProfileManagerError("路径包含非法片段，已拒绝操作。", "UNSAFE_PATH");
+    }
+    current = path.join(current, segment);
+    let stat;
+    try {
+      stat = await fs.lstat(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT" && options.allowMissingTail) {
+        return resolvedTarget;
+      }
+      throw error;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new ProfileManagerError("检测到符号链接逃逸风险，已拒绝操作。", "UNSAFE_PATH");
+    }
+    const real = await fs.realpath(current);
+    if (!isRealPathWithin(rootReal, real)) {
+      throw new ProfileManagerError("检测到路径真实目标逃出 Profile 根目录，已拒绝操作。", "UNSAFE_PATH");
+    }
+  }
+
+  return resolvedTarget;
 }
 
 export function compareNumbers(a: number, b: number): number {

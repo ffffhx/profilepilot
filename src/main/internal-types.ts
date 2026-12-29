@@ -63,6 +63,7 @@ export interface CdpResponse<T> {
 }
 
 export interface CdpPendingRequest<T = unknown> {
+  method?: string;
   resolve: (value: T) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;

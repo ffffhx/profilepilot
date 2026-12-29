@@ -1,5 +1,17 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants as fsConstants, lstatSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  writeSync,
+  type Stats
+} from "node:fs";
 import path from "node:path";
 import type { StagedCookieCipher } from "./account-sync";
 import { ProfileManagerError } from "./profile-manager-error";
@@ -25,26 +37,42 @@ export function linuxStagedCookieKeyPath(
   return path.join(resolveProfilePilotDataDir(homeDir, env), "staged-cookie.key");
 }
 
-function assertKeyFileSafe(keyPath: string, platform: NodeJS.Platform): void {
-  const stat = lstatSync(keyPath);
-  if (stat.isSymbolicLink()) {
-    throw new ProfileManagerError(
-      `拒绝使用符号链接作为暂存 Cookie 密钥文件：${keyPath}`,
-      "STAGED_COOKIE_KEY_INSECURE"
-    );
+function withNoFollow(flags: number, platform: NodeJS.Platform): number {
+  if (platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number") {
+    return flags | fsConstants.O_NOFOLLOW;
   }
+  return flags;
+}
+
+function buildEffectiveAad(aad?: Buffer): Buffer {
+  if (aad && aad.byteLength > 0) {
+    return Buffer.concat([MAGIC_HEADER, aad]);
+  }
+  return MAGIC_HEADER;
+}
+
+function assertKeyStatSafe(stat: Stats, keyPath: string, platform: NodeJS.Platform): void {
   if (!stat.isFile()) {
     throw new ProfileManagerError(
       `暂存 Cookie 密钥路径不是普通文件：${keyPath}`,
       "STAGED_COOKIE_KEY_INSECURE"
     );
   }
-  if (platform !== "win32" && (stat.mode & 0o077) !== 0) {
-    const octal = (stat.mode & 0o777).toString(8).padStart(4, "0");
-    throw new ProfileManagerError(
-      `暂存 Cookie 密钥文件权限过宽（${octal}），要求 0600 或 0400：${keyPath}`,
-      "STAGED_COOKIE_KEY_INSECURE"
-    );
+  if (platform !== "win32") {
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      throw new ProfileManagerError(
+        `暂存 Cookie 密钥文件属主不匹配（uid=${stat.uid}）：${keyPath}`,
+        "STAGED_COOKIE_KEY_INSECURE"
+      );
+    }
+    const perm = stat.mode & 0o7777;
+    if (perm !== 0o600 && perm !== 0o400) {
+      const octal = perm.toString(8).padStart(4, "0");
+      throw new ProfileManagerError(
+        `暂存 Cookie 密钥文件权限不符合要求（${octal}），仅允许 0600 或 0400：${keyPath}`,
+        "STAGED_COOKIE_KEY_INSECURE"
+      );
+    }
   }
   if (stat.size !== KEY_BYTES) {
     throw new ProfileManagerError(
@@ -54,18 +82,60 @@ function assertKeyFileSafe(keyPath: string, platform: NodeJS.Platform): void {
   }
 }
 
-function loadOrCreateKey(keyPath: string, platform: NodeJS.Platform): Buffer {
+function openKeyFileReadOnlyNoFollow(keyPath: string, platform: NodeJS.Platform): number {
   try {
-    assertKeyFileSafe(keyPath, platform);
-    const existing = readFileSync(keyPath);
-    if (existing.byteLength !== KEY_BYTES) {
-      existing.fill(0);
+    return openSync(keyPath, withNoFollow(fsConstants.O_RDONLY, platform));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "ELOOP") {
       throw new ProfileManagerError(
-        `暂存 Cookie 密钥文件长度无效（期望 ${KEY_BYTES} 字节）：${keyPath}`,
+        `拒绝使用符号链接作为暂存 Cookie 密钥文件：${keyPath}`,
+        "STAGED_COOKIE_KEY_INSECURE"
+      );
+    }
+    throw error;
+  }
+}
+
+function verifyKeyFileViaFd(keyPath: string, platform: NodeJS.Platform): void {
+  const fd = openKeyFileReadOnlyNoFollow(keyPath, platform);
+  try {
+    const stat = fstatSync(fd);
+    assertKeyStatSafe(stat, keyPath, platform);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function readKeyViaFd(keyPath: string, platform: NodeJS.Platform): Buffer {
+  const fd = openKeyFileReadOnlyNoFollow(keyPath, platform);
+  const scratch = Buffer.alloc(KEY_BYTES + 1);
+  try {
+    const stat = fstatSync(fd);
+    assertKeyStatSafe(stat, keyPath, platform);
+
+    let totalRead = 0;
+    while (totalRead < scratch.byteLength) {
+      const n = readSync(fd, scratch, totalRead, scratch.byteLength - totalRead, totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    if (totalRead !== KEY_BYTES) {
+      throw new ProfileManagerError(
+        `暂存 Cookie 密钥文件长度无效（期望 ${KEY_BYTES} 字节，实际读取 ${totalRead} 字节）：${keyPath}`,
         "STAGED_COOKIE_KEY_INVALID"
       );
     }
-    return existing;
+    return Buffer.from(scratch.subarray(0, KEY_BYTES));
+  } finally {
+    scratch.fill(0);
+    closeSync(fd);
+  }
+}
+
+function loadOrCreateKey(keyPath: string, platform: NodeJS.Platform): Buffer {
+  try {
+    return readKeyViaFd(keyPath, platform);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code !== "ENOENT") {
@@ -86,18 +156,26 @@ function loadOrCreateKey(keyPath: string, platform: NodeJS.Platform): Buffer {
   const freshKey = randomBytes(KEY_BYTES);
   let fd: number | null = null;
   try {
-    // Atomic exclusive creation with 0o600 avoids TOCTOU races between concurrent processes.
-    const flags = fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY;
+    // Atomic exclusive creation with O_NOFOLLOW and fd-bound fchmod avoids TOCTOU races.
+    const flags = withNoFollow(
+      fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+      platform
+    );
     fd = openSync(keyPath, flags, 0o600);
+    if (platform !== "win32") {
+      fchmodSync(fd, 0o600);
+    }
     let offset = 0;
     while (offset < freshKey.byteLength) {
       offset += writeSync(fd, freshKey, offset, freshKey.byteLength - offset);
     }
+    try {
+      fsyncSync(fd);
+    } catch {
+      // Best-effort fsync on key creation.
+    }
     closeSync(fd);
     fd = null;
-    if (platform !== "win32") {
-      chmodSync(keyPath, 0o600);
-    }
     return freshKey;
   } catch (error) {
     if (fd !== null) {
@@ -108,17 +186,15 @@ function loadOrCreateKey(keyPath: string, platform: NodeJS.Platform): Buffer {
       }
     }
     freshKey.fill(0);
-    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
-      assertKeyFileSafe(keyPath, platform);
-      const winner = readFileSync(keyPath);
-      if (winner.byteLength !== KEY_BYTES) {
-        winner.fill(0);
-        throw new ProfileManagerError(
-          `暂存 Cookie 密钥文件长度无效（期望 ${KEY_BYTES} 字节）：${keyPath}`,
-          "STAGED_COOKIE_KEY_INVALID"
-        );
-      }
-      return winner;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      return readKeyViaFd(keyPath, platform);
+    }
+    if (code === "ELOOP") {
+      throw new ProfileManagerError(
+        `拒绝使用符号链接作为暂存 Cookie 密钥文件：${keyPath}`,
+        "STAGED_COOKIE_KEY_INSECURE"
+      );
     }
     throw error;
   }
@@ -136,7 +212,7 @@ export function createLinuxStagedCookieCipher(
     keyPath,
     isEncryptionAvailable(): boolean {
       try {
-        assertKeyFileSafe(keyPath, platform);
+        verifyKeyFileViaFd(keyPath, platform);
         return true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -145,12 +221,12 @@ export function createLinuxStagedCookieCipher(
         return false;
       }
     },
-    encryptString(plainText: string): Buffer {
+    encryptString(plainText: string, aad?: Buffer): Buffer {
       const key = loadOrCreateKey(keyPath, platform);
       try {
         const iv = randomBytes(IV_BYTES);
         const cipher = createCipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_BYTES });
-        cipher.setAAD(MAGIC_HEADER);
+        cipher.setAAD(buildEffectiveAad(aad));
         const ciphertext = Buffer.concat([cipher.update(plainText, "utf8"), cipher.final()]);
         const authTag = cipher.getAuthTag();
         return Buffer.concat([MAGIC_HEADER, iv, authTag, ciphertext]);
@@ -158,7 +234,7 @@ export function createLinuxStagedCookieCipher(
         key.fill(0);
       }
     },
-    decryptString(encrypted: Buffer): string {
+    decryptString(encrypted: Buffer, aad?: Buffer): string {
       if (!Buffer.isBuffer(encrypted) || encrypted.byteLength < MIN_CIPHERTEXT_BYTES) {
         throw new ProfileManagerError("暂存 Cookie 密文损坏或长度无效。", "STAGED_COOKIES_DECRYPT_FAILED");
       }
@@ -173,9 +249,10 @@ export function createLinuxStagedCookieCipher(
       );
       const ciphertext = encrypted.subarray(MAGIC_HEADER.length + IV_BYTES + AUTH_TAG_BYTES);
 
-      // Must exist and pass strict mode/integrity verification; never create a new key during decrypt.
+      // Must exist and pass strict fd-bound mode/uid/integrity verification; never create a new key during decrypt.
+      let key: Buffer;
       try {
-        assertKeyFileSafe(keyPath, platform);
+        key = readKeyViaFd(keyPath, platform);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
           throw new ProfileManagerError(
@@ -185,13 +262,9 @@ export function createLinuxStagedCookieCipher(
         }
         throw error;
       }
-      const key = readFileSync(keyPath);
       try {
-        if (key.byteLength !== KEY_BYTES) {
-          throw new ProfileManagerError("暂存 Cookie 密钥长度无效。", "STAGED_COOKIE_KEY_INVALID");
-        }
         const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_BYTES });
-        decipher.setAAD(MAGIC_HEADER);
+        decipher.setAAD(buildEffectiveAad(aad));
         decipher.setAuthTag(authTag);
         const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
         const text = plain.toString("utf8");
@@ -200,7 +273,7 @@ export function createLinuxStagedCookieCipher(
       } catch (error) {
         if (error instanceof ProfileManagerError) throw error;
         throw new ProfileManagerError(
-          "暂存 Cookie 解密失败（密钥不匹配或密文已被篡改）。",
+          "暂存 Cookie 解密失败（密钥不匹配、上下文不匹配或密文已被篡改）。",
           "STAGED_COOKIES_DECRYPT_FAILED"
         );
       } finally {

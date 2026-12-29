@@ -322,10 +322,10 @@ export async function executeProfileSync(
   }
   assertCliManageable(target);
   // States the Google policy of this run; whether Google cookies were actually present is in login_notice.
-  const linuxRunningCdpFilter = platform === "linux" && source.running && target.source === "isolated";
+  const linuxDefaultGoogleFilter = platform === "linux" && target.source === "isolated";
   const googleLogin = !syncAccountPart ? null
-    : !(needsLoginNotice(platform, source, target) || linuxRunningCdpFilter)
-      ? { policy: "not_filtered", note: "这对来源和目标不在默认跳过 Google 的范围内（只覆盖 macOS 系统 Chrome 到独立 Profile 或 Linux 运行中 CDP 同步），Google 登录照旧随账号数据处理。" }
+    : !(needsLoginNotice(platform, source, target) || linuxDefaultGoogleFilter)
+      ? { policy: "not_filtered", note: "这对来源和目标不在默认跳过 Google 的范围内（只覆盖 macOS 系统 Chrome 到独立 Profile 或 Linux 独立 Profile 同步），Google 登录照旧随账号数据处理。" }
       : includeGoogleLogin
         ? { policy: "included_on_request", note: `已按 --include-google 带上 Google 账号的登录。${googleSyncOptIn}` }
         : { policy: "skipped_by_default", note: `${googleSyncDefault}确实要带请加 --include-google。` };

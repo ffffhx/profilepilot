@@ -52,6 +52,7 @@ export type ManagementProfileManager = Pick<
   | "recycleIdleClones"
   | "launchClones"
   | "stageLoginState"
+  | "consumeLastStagedStateApplied"
 >>;
 
 export type ProfileManagementCommand = Extract<
@@ -284,8 +285,10 @@ async function executeProfileStart(
     };
   }
 
+  options.profileManager.consumeLastStagedStateApplied?.(profile.id);
   if (wantCdp) await options.profileManager.launchProfileWithCdp(profile.id, requestedPort);
   else await options.profileManager.launchProfile(profile.id);
+  const stagedStateApplied = options.profileManager.consumeLastStagedStateApplied?.(profile.id);
   const state = await options.profileManager.getState();
   const after = resolveProfile(state, profile.id);
   options.onMutation?.();
@@ -309,6 +312,7 @@ async function executeProfileStart(
     launch_mode_reason: launchModeReason,
     cdp_auto_enabled: cdpAutoEnabled,
     launch_mode_note: launchModeNote,
+    ...(stagedStateApplied ? { staged_state_applied: stagedStateApplied } : {}),
     profile: toManagementProfile(after)
   };
 }

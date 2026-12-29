@@ -7,6 +7,16 @@ import { ProfileManagerError } from "./profile-manager-error";
 import { gatewayHttpHeaders } from "./browser-gateway-client";
 import { getWindowsSystemSnapshot } from "./windows-platform";
 
+const SENSITIVE_CDP_ERROR_METHODS = new Set<string>([
+  "Storage.getCookies",
+  "Storage.setCookies",
+  "Storage.clearCookies",
+  "Network.getCookies",
+  "Network.getAllCookies",
+  "Network.setCookie",
+  "Network.setCookies"
+]);
+
 export class CdpBrowserClient {
   private nextId = 1;
   private readonly pending = new Map<number, CdpPendingRequest>();
@@ -80,6 +90,7 @@ export class CdpBrowserClient {
       }, timeoutMs);
 
       this.pending.set(id, {
+        method,
         resolve: resolve as (value: unknown) => void,
         reject,
         timer
@@ -129,6 +140,18 @@ export class CdpBrowserClient {
     this.pending.delete(message.id);
 
     if (message.error) {
+      if (pending.method && SENSITIVE_CDP_ERROR_METHODS.has(pending.method)) {
+        const codePart = typeof message.error.code === "number" && Number.isFinite(message.error.code)
+          ? `（code ${message.error.code}）`
+          : "";
+        pending.reject(
+          new ProfileManagerError(
+            `Chrome CDP 敏感存储调用 ${pending.method} 失败${codePart}，已省略原始协议错误详情。`,
+            "CDP_COMMAND_FAILED"
+          )
+        );
+        return;
+      }
       const detail = message.error.message || `CDP error ${message.error.code ?? ""}`.trim();
       pending.reject(new ProfileManagerError(detail, "CDP_COMMAND_FAILED"));
       return;

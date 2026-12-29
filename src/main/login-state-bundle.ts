@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt as scryptCallback } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs } from "node:fs";
 import path from "node:path";
 import { isGoogleLoginCookie } from "../shared/login-notice";
 import type { CdpCookieParam, LoginStateOriginEntry } from "./account-sync";
@@ -75,7 +75,7 @@ export function normalizeDomainFilters(domains?: readonly string[] | null): stri
   const seen = new Set<string>();
   for (const raw of domains) {
     for (const part of String(raw || "").split(",")) {
-      const cleaned = part.trim().toLowerCase().replace(/^\.+/, "");
+      const cleaned = part.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
       if (cleaned) seen.add(cleaned);
     }
   }
@@ -84,7 +84,7 @@ export function normalizeDomainFilters(domains?: readonly string[] | null): stri
 
 export function hostMatchesDomainFilters(host: string, normalizedFilters: readonly string[]): boolean {
   if (!normalizedFilters.length) return true;
-  const clean = String(host || "").trim().toLowerCase().replace(/^\.+/, "");
+  const clean = String(host || "").trim().toLowerCase().replace(/^\.+|\.+$/g, "");
   if (!clean) return false;
   return normalizedFilters.some((filter) => clean === filter || clean.endsWith(`.${filter}`));
 }
@@ -102,10 +102,17 @@ export function filterLoginState(
   origins: readonly LoginStateOriginEntry[],
   options: FilterLoginStateOptions = {}
 ): FilteredLoginStateResult {
-  const normalizedFilters = normalizeDomainFilters(options.domains);
+  const hasExplicitDomainFilter = options.domains !== undefined && options.domains !== null;
+  const normalizedFilters = hasExplicitDomainFilter ? normalizeDomainFilters(options.domains) : [];
+  if (hasExplicitDomainFilter && normalizedFilters.length === 0) {
+    throw new ProfileManagerError(
+      "域名白名单（--domains）无效：规范化后为空，已拒绝回退为全量导出。",
+      "INVALID_ARGUMENTS"
+    );
+  }
   const includeGoogle = options.includeGoogle === true;
 
-  const domainMatchedCookies = normalizedFilters.length
+  const domainMatchedCookies = hasExplicitDomainFilter
     ? cookies.filter((cookie) => hostMatchesDomainFilters(extractCookieHost(cookie), normalizedFilters))
     : [...cookies];
 
@@ -127,7 +134,8 @@ export function filterLoginState(
       return false;
     }
     const host = extractOriginHost(entry.origin);
-    return Boolean(host) && hostMatchesDomainFilters(host, normalizedFilters);
+    if (!host) return false;
+    return !hasExplicitDomainFilter || hostMatchesDomainFilters(host, normalizedFilters);
   });
 
   let excludedGoogleOriginCount = 0;
@@ -210,9 +218,9 @@ function deriveScryptKey(
 
 function normalizePassphraseBuffer(passphrase: string | Buffer): Buffer {
   const buf = Buffer.isBuffer(passphrase) ? Buffer.from(passphrase) : Buffer.from(String(passphrase ?? ""), "utf8");
-  if (buf.byteLength === 0) {
+  if (buf.byteLength === 0 || buf.toString("utf8").trim().length === 0) {
     buf.fill(0);
-    throw new ProfileManagerError("口令不能为空。", "LOGIN_STATE_EMPTY_PASSPHRASE");
+    throw new ProfileManagerError("口令不能为空或仅包含空白字符。", "LOGIN_STATE_EMPTY_PASSPHRASE");
   }
   return buf;
 }
@@ -467,25 +475,50 @@ export async function writeEncryptedLoginStateBundle(
   return resolved;
 }
 
-export async function readEncryptedLoginStateBundle(filePath: string): Promise<EncryptedLoginStateEnvelope> {
-  const resolved = path.resolve(filePath);
-  let stat;
+export interface LoginStateBundleFileIdentity {
+  path: string;
+  dev: number | bigint;
+  ino: number | bigint;
+  size: number;
+}
+
+function noFollowFlags(baseFlags: number): number {
+  if (process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number") {
+    return baseFlags | fsConstants.O_NOFOLLOW;
+  }
+  return baseFlags;
+}
+
+async function openBundleHandleNoFollow(
+  resolvedPath: string,
+  baseFlags: number
+): Promise<fs.FileHandle> {
   try {
-    stat = await fs.lstat(resolved);
+    return await fs.open(resolvedPath, noFollowFlags(baseFlags));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    throw new ProfileManagerError(
-      `无法读取登录态包文件：${resolved}${code ? ` (${code})` : ""}`,
-      "LOGIN_STATE_BUNDLE_UNREADABLE"
-    );
+    if (code === "ELOOP") {
+      throw new ProfileManagerError("拒绝操作符号链接目标路径。", "LOGIN_STATE_UNSAFE_PATH");
+    }
+    throw error;
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new ProfileManagerError("拒绝读取非普通文件或符号链接的登录态包。", "LOGIN_STATE_UNSAFE_PATH");
-  }
-  if (stat.size > MAX_BUNDLE_FILE_BYTES) {
+}
+
+async function readAndValidateEnvelopeFromHandle(
+  handle: fs.FileHandle,
+  fileSize: number
+): Promise<EncryptedLoginStateEnvelope> {
+  if (fileSize > MAX_BUNDLE_FILE_BYTES) {
     throw new ProfileManagerError("登录态包文件超过大小限制（64 MiB）。", "LOGIN_STATE_BUNDLE_TOO_LARGE");
   }
-  const rawText = await fs.readFile(resolved, "utf8");
+  const buf = Buffer.alloc(fileSize);
+  let offset = 0;
+  while (offset < fileSize) {
+    const { bytesRead } = await handle.read(buf, offset, fileSize - offset, offset);
+    if (bytesRead <= 0) break;
+    offset += bytesRead;
+  }
+  const rawText = buf.subarray(0, offset).toString("utf8");
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
@@ -495,34 +528,130 @@ export async function readEncryptedLoginStateBundle(filePath: string): Promise<E
   return validateEnvelopeStructure(parsed);
 }
 
-export async function shredLoginStateBundle(filePath: string): Promise<void> {
+export async function readEncryptedLoginStateBundleWithIdentity(
+  filePath: string
+): Promise<{ envelope: EncryptedLoginStateEnvelope; identity: LoginStateBundleFileIdentity }> {
   const resolved = path.resolve(filePath);
+  let handle: fs.FileHandle;
   try {
-    const stat = await fs.lstat(resolved);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
+    handle = await openBundleHandleNoFollow(resolved, fsConstants.O_RDONLY);
+  } catch (error) {
+    if (error instanceof ProfileManagerError) throw error;
+    const code = (error as NodeJS.ErrnoException)?.code;
+    throw new ProfileManagerError(
+      `无法读取登录态包文件：${resolved}${code ? ` (${code})` : ""}`,
+      "LOGIN_STATE_BUNDLE_UNREADABLE"
+    );
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new ProfileManagerError("拒绝读取非普通文件或符号链接的登录态包。", "LOGIN_STATE_UNSAFE_PATH");
+    }
+    const envelope = await readAndValidateEnvelopeFromHandle(handle, stat.size);
+    return {
+      envelope,
+      identity: {
+        path: resolved,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size
+      }
+    };
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export async function readEncryptedLoginStateBundle(filePath: string): Promise<EncryptedLoginStateEnvelope> {
+  const { envelope } = await readEncryptedLoginStateBundleWithIdentity(filePath);
+  return envelope;
+}
+
+export async function shredLoginStateBundle(
+  filePath: string,
+  expectedIdentity?: Pick<LoginStateBundleFileIdentity, "dev" | "ino">
+): Promise<void> {
+  const resolved = path.resolve(filePath);
+  let handle: fs.FileHandle | null = null;
+  try {
+    try {
+      handle = await openBundleHandleNoFollow(resolved, fsConstants.O_RDWR);
+    } catch (error) {
+      if (error instanceof ProfileManagerError) throw error;
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        if (expectedIdentity) {
+          throw new ProfileManagerError(
+            "待粉碎文件在导入期间消失或身份不匹配，已拒绝粉碎。",
+            "LOGIN_STATE_SHRED_IDENTITY_MISMATCH"
+          );
+        }
+        return;
+      }
+      throw error;
+    }
+
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
       throw new ProfileManagerError("拒绝粉碎非普通文件或符号链接。", "LOGIN_STATE_UNSAFE_PATH");
     }
+    if (stat.nlink > 1) {
+      throw new ProfileManagerError(
+        "拒绝粉碎存在硬链接（nlink > 1）的登录态包文件。",
+        "LOGIN_STATE_UNSAFE_PATH"
+      );
+    }
+    if (expectedIdentity && (stat.dev !== expectedIdentity.dev || stat.ino !== expectedIdentity.ino)) {
+      throw new ProfileManagerError(
+        "待粉碎文件身份已变更（dev/ino 不匹配），已拒绝粉碎。",
+        "LOGIN_STATE_SHRED_IDENTITY_MISMATCH"
+      );
+    }
+
+    // Validate the exact open descriptor is a genuine ProfilePilot login-state bundle before zeroing.
+    await readAndValidateEnvelopeFromHandle(handle, stat.size);
+
     if (stat.size > 0) {
-      const handle = await fs.open(resolved, "r+");
-      try {
-        const chunkSize = Math.min(stat.size, 64 * 1024);
-        const zeros = Buffer.alloc(chunkSize, 0);
-        let offset = 0;
-        while (offset < stat.size) {
-          const toWrite = Math.min(chunkSize, stat.size - offset);
-          await handle.write(zeros, 0, toWrite, offset);
-          offset += toWrite;
-        }
-        await handle.datasync().catch(() => undefined);
-      } finally {
-        await handle.close();
+      const chunkSize = Math.min(stat.size, 64 * 1024);
+      const zeros = Buffer.alloc(chunkSize, 0);
+      let offset = 0;
+      while (offset < stat.size) {
+        const toWrite = Math.min(chunkSize, stat.size - offset);
+        await handle.write(zeros, 0, toWrite, offset);
+        offset += toWrite;
       }
+      await handle.datasync().catch(() => undefined);
     }
-    await fs.unlink(resolved);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return;
+
+    const verifyUnlinkTarget = async (): Promise<void> => {
+      const current = await fs.lstat(resolved);
+      if (
+        current.isSymbolicLink() ||
+        !current.isFile() ||
+        current.nlink > 1 ||
+        current.dev !== stat.dev ||
+        current.ino !== stat.ino
+      ) {
+        throw new ProfileManagerError(
+          "待粉碎路径身份在删除前发生变更（dev/ino 或链接不匹配），已拒绝删除。",
+          "LOGIN_STATE_SHRED_IDENTITY_MISMATCH"
+        );
+      }
+    };
+
+    if (process.platform === "win32") {
+      await verifyUnlinkTarget();
+      await handle.close();
+      handle = null;
+      await verifyUnlinkTarget();
+      await fs.unlink(resolved);
+    } else {
+      await verifyUnlinkTarget();
+      await fs.unlink(resolved);
     }
-    throw error;
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => undefined);
+    }
   }
 }

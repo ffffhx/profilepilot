@@ -32,6 +32,7 @@ import {
   accountSyncRecordKey,
   applyAccountSyncRecordBaseline,
   assertAccountSyncDiskSpace,
+  clearStagedLoginState,
   collectAccountSyncPathStats,
   consumeStagedLoginState,
   copyAccountSyncPath,
@@ -77,6 +78,8 @@ import {
 } from "./chrome-launch";
 import { DefaultTargetStore } from "./default-targets";
 import {
+  assertPathContainedNoSymlink,
+  assertSafePathSegment,
   defaultDataDir,
   exists,
   makeSlug,
@@ -109,8 +112,37 @@ const COOKIE_RELATIVE_PATHS = new Set<string>([
   path.join("Network", "Cookies-wal")
 ]);
 
+const RAW_LOGIN_STORAGE_RELATIVE_PATHS = new Set<string>([
+  "Local Storage",
+  "Session Storage",
+  "IndexedDB",
+  "Storage",
+  "WebStorage",
+  "databases",
+  "SharedStorage",
+  "SharedStorage-wal",
+  "Account Web Data",
+  "Account Web Data-journal",
+  "Account Web Data-wal",
+  "Accounts",
+  "Sync Data",
+  "Sync App Settings",
+  "trusted_vault.pb",
+  "Trust Tokens",
+  "Trust Tokens-journal",
+  "GCM Store",
+  "DIPS",
+  "DIPS-wal",
+  "Web Data",
+  "Web Data-journal",
+  "Web Data-wal"
+]);
+
 const LINUX_NATIVE_KEYRING_WARNING =
   "Linux 桌面原生 Chrome（native:*）的 Cookie 可能由 GNOME Keyring / KWallet（v11）加密，直接复制目录到隔离/无头 Profile 时可能无法跨密钥环解密。若目标站点未保持登录，请在已运行的浏览器上使用 ppilot browser profile state export 导出加密登录态包导入，或在目标 Profile 中直接登录。";
+
+const LINUX_STOPPED_GOOGLE_EXCLUSION_NOTICE =
+  "源 Profile 当前未运行，无法按域名过滤原始 Cookie/登录存储库；为默认排除 Google/YouTube 登录态，本次已跳过原始 Cookie 与登录存储文件。如需同步其他站点登录态，请先启动源 Profile（开启 CDP）后再同步；如需全量包含 Google 原始数据，请显式传入 --include-google。";
 
 export interface HeadlessServiceOptions {
   homeDir?: string;
@@ -368,10 +400,15 @@ export class HeadlessProfileService {
             "PROFILE_CDP_PORT_MISMATCH"
           );
         }
+        let stagedStateApplied: { cookiesApplied: number; originsApplied: number; originsSkipped: string[] } | undefined;
         if (target.cdp_port !== null) {
-          await this.consumeStagedStateOverCdp(target.id, target.cdp_port);
+          stagedStateApplied = await this.consumeStagedStateOverCdp(target.id, target.cdp_port);
         }
-        return { changed: false, profile: target };
+        return {
+          changed: false,
+          profile: target,
+          ...(stagedStateApplied ? { staged_state_applied: stagedStateApplied } : {})
+        };
       }
 
       const registry = await this.loadRegistry();
@@ -413,8 +450,12 @@ export class HeadlessProfileService {
         throw new ProfileManagerError(`CDP 端口 ${cdpPort} 已被占用。`, "CDP_PORT_IN_USE");
       }
 
-      const profilePath = path.join(this.profilesDir, stored.dirName);
+      const safeDirName = assertSafePathSegment(stored.dirName, "Profile 目录名");
+      const profilePath = path.join(this.profilesDir, safeDirName);
+      await fs.mkdir(this.profilesDir, { recursive: true });
+      await assertPathContainedNoSymlink(this.profilesDir, profilePath, { allowMissingTail: true });
       await fs.mkdir(profilePath, { recursive: true });
+      await assertPathContainedNoSymlink(this.profilesDir, profilePath, { allowMissingTail: false });
       await cleanStaleSingletonLocks(profilePath);
 
       let xvfbRecord: XvfbRecord | null = null;
@@ -478,12 +519,13 @@ export class HeadlessProfileService {
       await this.saveRegistry(registry);
       await this.syncRuntimeProfiles(registry);
 
-      await this.consumeStagedStateOverCdp(makeIsolatedProfileId(stored.id), cdpPort);
+      const stagedStateApplied = await this.consumeStagedStateOverCdp(makeIsolatedProfileId(stored.id), cdpPort);
 
       const after = await this.collectProfiles();
       const startedView = this.resolveProfileView(after.profiles, target.id);
       return {
         changed: true,
+        staged_state_applied: stagedStateApplied,
         profile: {
           ...startedView,
           display_mode: displayResolution.mode,
@@ -535,11 +577,13 @@ export class HeadlessProfileService {
 
       const registry = await this.loadRegistry();
       const stored = this.findStoredProfile(registry, target.id);
+      const safeDirName = assertSafePathSegment(stored.dirName, "Profile 目录名");
+      const profilePath = path.join(this.profilesDir, safeDirName);
+      await assertPathContainedNoSymlink(this.profilesDir, profilePath, { allowMissingTail: true });
       registry.profiles = registry.profiles.filter((item) => item.id !== stored.id);
       await this.saveRegistry(registry);
-      const profilePath = path.join(this.profilesDir, stored.dirName);
       await fs.rm(profilePath, { recursive: true, force: true });
-      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
+      await clearStagedLoginState(this.dataDir, target.id);
       const defaults = new DefaultTargetStore(this.dataDir);
       if (defaults.profile()?.id === target.id) {
         defaults.setProfile(null);
@@ -589,16 +633,26 @@ export class HeadlessProfileService {
     throw new ProfileManagerError("无头 Linux 模式下不支持此管理命令。", "MANAGEMENT_COMMAND_UNSUPPORTED");
   }
 
-  private async consumeStagedStateOverCdp(profileId: string, cdpPort: number): Promise<{ cookies: number; origins: number }> {
-    return consumeStagedLoginState(
+  private async consumeStagedStateOverCdp(
+    profileId: string,
+    cdpPort: number
+  ): Promise<{ cookiesApplied: number; originsApplied: number; originsSkipped: string[] }> {
+    let applied = { cookiesApplied: 0, originsApplied: 0, originsSkipped: [] as string[] };
+    await consumeStagedLoginState(
       this.dataDir,
       profileId,
       async (state) => {
-        await injectLoginStateOverCdp(cdpPort, state, { homeDir: this.homeDir });
+        const result = await injectLoginStateOverCdp(cdpPort, state, { homeDir: this.homeDir });
+        applied = {
+          cookiesApplied: result.cookiesApplied,
+          originsApplied: result.originsApplied,
+          originsSkipped: result.originsSkipped
+        };
       },
       this.cookieCipher,
       { requireEncryption: true }
     );
+    return applied;
   }
 
   async stageLoginState(
@@ -622,7 +676,9 @@ export class HeadlessProfileService {
         );
       }
       const injected = await injectLoginStateOverCdp(target.cdp_port, stagedState, { homeDir: this.homeDir });
-      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
+      if (stagedState.replace === true) {
+        await clearStagedLoginState(this.dataDir, target.id);
+      }
       return {
         deliveryMode: "live_cdp",
         cookiesApplied: injected.cookiesApplied,
@@ -632,7 +688,8 @@ export class HeadlessProfileService {
     }
 
     await writeStagedLoginState(this.dataDir, target.id, stagedState, this.cookieCipher, {
-      requireEncryption: true
+      requireEncryption: true,
+      mergeExisting: stagedState.replace !== true
     });
     return {
       deliveryMode: "staged_encrypted",
@@ -833,21 +890,34 @@ export class HeadlessProfileService {
     ensureProfilePath: boolean
   ): Promise<AccountSyncDataLocation> {
     if (profile.source === "native") {
+      const safeNativeDir = assertSafePathSegment(profile.dirName, "原生 Profile 目录名");
+      const userDataPath = nativeChromeUserDataDir();
+      await assertPathContainedNoSymlink(userDataPath, profile.path, { allowMissingTail: false });
       return {
-        userDataPath: nativeChromeUserDataDir(),
+        userDataPath,
         profilePath: profile.path,
-        profileDirName: profile.dirName
+        profileDirName: safeNativeDir
       };
     }
 
-    const rootPath = profile.path;
+    assertSafePathSegment(profile.dirName, "Profile 目录名");
+    const rootPath = path.resolve(profile.path);
+    await assertPathContainedNoSymlink(this.profilesDir, rootPath, { allowMissingTail: ensureProfilePath });
+    if (ensureProfilePath) {
+      await fs.mkdir(rootPath, { recursive: true });
+      await assertPathContainedNoSymlink(this.profilesDir, rootPath, { allowMissingTail: false });
+    }
     const defaultProfilePath = path.join(rootPath, "Default");
+    await assertPathContainedNoSymlink(rootPath, defaultProfilePath, { allowMissingTail: true });
+
     const rootScore = await accountSyncDataScore(rootPath);
     const defaultScore = await accountSyncDataScore(defaultProfilePath);
     const profilePath = defaultScore > 0 || rootScore === 0 ? defaultProfilePath : rootPath;
 
+    await assertPathContainedNoSymlink(rootPath, profilePath, { allowMissingTail: true });
     if (ensureProfilePath) {
       await fs.mkdir(profilePath, { recursive: true });
+      await assertPathContainedNoSymlink(rootPath, profilePath, { allowMissingTail: false });
     }
 
     const relativeDir = path.relative(rootPath, profilePath);
@@ -954,7 +1024,7 @@ export class HeadlessProfileService {
       };
     }
 
-    const buildLoginNotice = (applied: boolean): LoginNotice | undefined => {
+    const buildLoginNotice = (applied: boolean, skippedRawGoogleStorage = false): LoginNotice | undefined => {
       if (protocolExport) {
         let notice = loginProgress(applied);
         if (protocolExport.excludedGoogleCount > 0 || protocolExport.excludedGoogleOriginCount > 0) {
@@ -963,6 +1033,14 @@ export class HeadlessProfileService {
           notice = googleLoginIncluded(notice);
         }
         return notice;
+      }
+      if (skippedRawGoogleStorage) {
+        const suffix = isLinuxNativeSource ? ` ${LINUX_NATIVE_KEYRING_WARNING}` : "";
+        return {
+          status: "unverified",
+          googleSkipped: true,
+          message: `${LINUX_STOPPED_GOOGLE_EXCLUSION_NOTICE}${suffix}`
+        };
       }
       if (isLinuxNativeSource) {
         return {
@@ -983,7 +1061,6 @@ export class HeadlessProfileService {
         { cookies: protocolExport.cookies, origins: protocolExport.origins },
         { homeDir: this.homeDir }
       );
-      await fs.rm(stagedCookiesFilePath(this.dataDir, targetProfile.id), { force: true }).catch(() => undefined);
 
       const copiedItems: AccountSyncCopiedItem[] = [
         {
@@ -1032,22 +1109,61 @@ export class HeadlessProfileService {
     const skippedItems: AccountSyncSkippedItem[] = [];
     const targetExtensionPreferences = await snapshotAccountSyncExtensionPreferences(targetLocation.profilePath);
     const copySpecs = accountSyncCopySpecs();
-    const skipCookieFiles = protocolExport !== null;
+    const skipCookieFiles = protocolExport !== null || skipGoogle;
+    const skipRawLocalStorage = protocolExport !== null || skipGoogle;
+    const skipRawGoogleStorage = skipGoogle;
+    let skippedRawGoogleStorageCount = 0;
     const copyPlans: AccountSyncCopyPlan[] = [];
 
     for (const [index, spec] of copySpecs.entries()) {
+      const sourcePath = path.join(sourceLocation.profilePath, spec.relativePath);
+      const diffItem = accountDiffByPath.get(spec.relativePath) || null;
+      const sourceExists = diffItem?.status !== "source_missing" && (await exists(sourcePath));
+
       if (skipCookieFiles && COOKIE_RELATIVE_PATHS.has(spec.relativePath)) {
+        if (sourceExists && protocolExport === null) {
+          skippedRawGoogleStorageCount += 1;
+        }
         skippedItems.push({
           label: spec.label,
           relativePath: spec.relativePath,
-          reason: "已改用协议级解密 Cookies 同步，跳过原始加密 Cookie 文件"
+          reason:
+            protocolExport !== null
+              ? "已改用协议级解密 Cookies 同步，跳过原始加密 Cookie 文件"
+              : "默认排除 Google/YouTube 登录态：源 Profile 未运行无法按域名过滤，已跳过原始 Cookie 文件（启动源 Profile 走 CDP 同步或加 --include-google）"
         });
         continue;
       }
 
-      const sourcePath = path.join(sourceLocation.profilePath, spec.relativePath);
-      const diffItem = accountDiffByPath.get(spec.relativePath) || null;
-      if (diffItem?.status === "source_missing" || !(await exists(sourcePath))) {
+      if (skipRawLocalStorage && spec.relativePath === "Local Storage") {
+        if (sourceExists && protocolExport === null) {
+          skippedRawGoogleStorageCount += 1;
+        }
+        skippedItems.push({
+          label: spec.label,
+          relativePath: spec.relativePath,
+          reason:
+            protocolExport !== null
+              ? "已改用协议级过滤后的 localStorage 同步，跳过未过滤的原始 Local Storage 目录"
+              : "默认排除 Google/YouTube 登录态：源 Profile 未运行无法按域名过滤，已跳过原始 Local Storage（启动源 Profile 走 CDP 同步或加 --include-google）"
+        });
+        continue;
+      }
+
+      if (skipRawGoogleStorage && RAW_LOGIN_STORAGE_RELATIVE_PATHS.has(spec.relativePath)) {
+        if (sourceExists) {
+          skippedRawGoogleStorageCount += 1;
+        }
+        skippedItems.push({
+          label: spec.label,
+          relativePath: spec.relativePath,
+          reason:
+            "默认排除 Google/YouTube 登录态：已跳过未过滤的原始登录存储数据（如需包含请显式传入 --include-google）"
+        });
+        continue;
+      }
+
+      if (!sourceExists) {
         skippedItems.push({
           label: spec.label,
           relativePath: spec.relativePath,
@@ -1065,7 +1181,9 @@ export class HeadlessProfileService {
         continue;
       }
 
+      await assertPathContainedNoSymlink(sourceLocation.profilePath, sourcePath, { allowMissingTail: false });
       const targetPath = path.join(targetLocation.profilePath, normalizeSafeRelativePath(spec.relativePath));
+      await assertPathContainedNoSymlink(targetLocation.profilePath, targetPath, { allowMissingTail: true });
       const stats = await collectAccountSyncPathStats(sourcePath);
       copyPlans.push({ spec, index, sourcePath, targetPath, stats });
     }
@@ -1080,7 +1198,8 @@ export class HeadlessProfileService {
         undefined,
         undefined,
         plan.stats,
-        (stagingPath) => prepareAccountSyncPreferences(stagingPath, plan.spec.relativePath, targetExtensionPreferences)
+        (stagingPath) => prepareAccountSyncPreferences(stagingPath, plan.spec.relativePath, targetExtensionPreferences),
+        targetLocation.profilePath
       );
       copiedItems.push({
         label: plan.spec.label,
@@ -1089,21 +1208,32 @@ export class HeadlessProfileService {
     }
 
     const localStateDiff = accountDiffByPath.get("Local State") || null;
-    const shouldMergeLocalState = shouldApplyAccountDiffItem(localStateDiff, onlyChanged);
-    const localStateMerged = shouldMergeLocalState
-      ? await mergeAccountLocalStateValues(sourceLocation, targetLocation)
-      : false;
-    if (localStateMerged || (shouldMergeLocalState && localStateDiff?.status === "target_missing")) {
-      copiedItems.push({
-        label: "浏览器账号状态",
-        relativePath: "Local State"
-      });
-    } else {
+    if (skipRawGoogleStorage) {
+      if (localStateDiff && localStateDiff.status !== "source_missing") {
+        skippedRawGoogleStorageCount += 1;
+      }
       skippedItems.push({
         label: "浏览器账号状态",
         relativePath: "Local State",
-        reason: localStateDiff?.reason || "源 Profile 中没有生成，本次无需同步"
+        reason: "默认排除 Google/YouTube 登录态：已跳过包含 Google 账号元数据的 Local State（如需包含请显式传入 --include-google）"
       });
+    } else {
+      const shouldMergeLocalState = shouldApplyAccountDiffItem(localStateDiff, onlyChanged);
+      const localStateMerged = shouldMergeLocalState
+        ? await mergeAccountLocalStateValues(sourceLocation, targetLocation)
+        : false;
+      if (localStateMerged || (shouldMergeLocalState && localStateDiff?.status === "target_missing")) {
+        copiedItems.push({
+          label: "浏览器账号状态",
+          relativePath: "Local State"
+        });
+      } else {
+        skippedItems.push({
+          label: "浏览器账号状态",
+          relativePath: "Local State",
+          reason: localStateDiff?.reason || "源 Profile 中没有生成，本次无需同步"
+        });
+      }
     }
 
     if (protocolExport !== null) {
@@ -1112,7 +1242,7 @@ export class HeadlessProfileService {
         targetProfile.id,
         { cookies: protocolExport.cookies, origins: protocolExport.origins },
         this.cookieCipher,
-        { requireEncryption: true }
+        { requireEncryption: true, mergeExisting: true }
       );
       copiedItems.push({
         label: "协议级登录态暂存（已加密）",
@@ -1144,7 +1274,7 @@ export class HeadlessProfileService {
       sourceFingerprints: await snapshotAccountSyncSourceFingerprints(sourceLocation)
     });
 
-    const loginNotice = buildLoginNotice(stagedApplied);
+    const loginNotice = buildLoginNotice(stagedApplied, skippedRawGoogleStorageCount > 0);
     return {
       sourceProfileId,
       targetProfileId,
@@ -1309,6 +1439,9 @@ export class HeadlessProfileService {
     const profiles: HeadlessProfileView[] = [];
 
     for (const stored of registry.profiles) {
+      if (!stored.dirName || stored.dirName.includes("/") || stored.dirName.includes("\\") || stored.dirName === "." || stored.dirName === "..") {
+        continue;
+      }
       const id = makeIsolatedProfileId(stored.id);
       const binding = activeById.get(id);
       profiles.push({

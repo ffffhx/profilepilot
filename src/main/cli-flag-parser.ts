@@ -18,9 +18,7 @@ export function extractFlagName(token: string): string {
     const eq = token.indexOf("=");
     return eq >= 0 ? token.slice(0, eq) : token;
   }
-  const eq = token.indexOf("=");
-  if (eq >= 0) return token.slice(0, eq);
-  return token.length > 2 ? token.slice(0, 2) : token;
+  return token.slice(0, 2);
 }
 
 /**

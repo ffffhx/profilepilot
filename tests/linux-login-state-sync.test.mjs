@@ -904,20 +904,33 @@ test("P1-01 shred-identity: rejects internal staged paths, symlinks, hardlinks, 
   assert.equal(JSON.parse(keyOverlapIo.output().stderr).error.code, "LOGIN_STATE_UNSAFE_PATH");
   assert.equal(fs.existsSync(keyPath), true, "staged-cookie.key must NOT be touched");
 
-  // 2. Symlink rejected via O_NOFOLLOW.
+  // 2. Symlink rejected BEFORE opening/overwriting (target contents remain 100% intact and decryptable).
   const realBundle = path.join(root, "real.enc");
   await writeEncryptedLoginStateBundle(realBundle, envelope);
-  if (process.platform !== "win32") {
-    const symBundle = path.join(root, "sym.enc");
+  const realBytesBefore = await fsp.readFile(realBundle);
+  const symBundle = path.join(root, "sym.enc");
+  let symlinkCreated = false;
+  try {
     await fsp.symlink(realBundle, symBundle);
+    symlinkCreated = true;
+  } catch (err) {
+    if (process.platform !== "win32" || (err?.code !== "EPERM" && err?.code !== "EACCES")) {
+      throw err;
+    }
+  }
+  if (symlinkCreated) {
+    await assert.rejects(() => readEncryptedLoginStateBundle(symBundle), { code: "LOGIN_STATE_UNSAFE_PATH" });
     await assert.rejects(() => shredLoginStateBundle(symBundle), { code: "LOGIN_STATE_UNSAFE_PATH" });
     assert.equal(fs.existsSync(realBundle), true);
-
+    assert.deepEqual(await fsp.readFile(realBundle), realBytesBefore, "symlink rejection MUST NOT zero-overwrite target");
+  }
+  if (process.platform !== "win32") {
     // 3. Hardlink (nlink > 1) rejected.
     const hardLink = path.join(root, "hard.enc");
     await fsp.link(realBundle, hardLink);
     await assert.rejects(() => shredLoginStateBundle(realBundle), { code: "LOGIN_STATE_UNSAFE_PATH" });
     assert.equal(fs.existsSync(realBundle), true);
+    assert.deepEqual(await fsp.readFile(realBundle), realBytesBefore, "hardlink rejection MUST NOT overwrite target");
     await fsp.unlink(hardLink);
   }
 
@@ -1322,16 +1335,19 @@ test("P1-09 cli-secret & hygiene: never echoes attached flag values, fails close
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
 
   const SECRET = "MY_SUPER_SECRET_VALUE_998877";
-  for (const args of [
-    ["export", "work", "--out", "/tmp/x.enc", `-p=${SECRET}`, "--json"],
-    ["export", "work", "--out", "/tmp/x.enc", `-p${SECRET}`, "--json"],
-    ["export", "work", "--out", "/tmp/x.enc", `--passphrase=${SECRET}`, "--json"],
-    ["import", "work", "--in", "/tmp/x.enc", `--unknown-flag=${SECRET}`, "--json"],
-    ["import", "work", "--in", "/tmp/x.enc", `--passphrase-stdin=${SECRET}`, "--json"]
+  for (const [args, expectedCode] of [
+    [["export", "work", "--out", "/tmp/x.enc", `-p=${SECRET}`, "--json"], "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN"],
+    [["export", "work", "--out", "/tmp/x.enc", `-p${SECRET}`, "--json"], "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN"],
+    [["export", "work", "--out", "/tmp/x.enc", `-p${SECRET}==`, "--json"], "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN"],
+    [["export", "work", "--out", "/tmp/x.enc", `--passphrase=${SECRET}`, "--json"], "LOGIN_STATE_PLAINTEXT_ARGV_FORBIDDEN"],
+    [["import", "work", "--in", "/tmp/x.enc", `--unknown-flag=${SECRET}`, "--json"], "INVALID_ARGUMENTS"],
+    [["import", "work", "--in", "/tmp/x.enc", `-x${SECRET}==`, "--json"], "INVALID_ARGUMENTS"],
+    [["import", "work", "--in", "/tmp/x.enc", `--passphrase-stdin=${SECRET}`, "--json"], "INVALID_ARGUMENTS"]
   ]) {
     const io = captureIo();
     const code = await runProfileStateCli(args, io.io, { homeDir: root, env: {}, platform: "linux" });
     assert.equal(code, 2);
+    assert.equal(JSON.parse(io.output().stderr).error.code, expectedCode);
     assert.equal(io.output().stderr.includes(SECRET), false, `stderr must NEVER echo secret for args ${args.join(" ")}`);
     assert.equal(io.output().stdout.includes(SECRET), false);
   }

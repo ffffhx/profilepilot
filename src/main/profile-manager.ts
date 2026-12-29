@@ -2302,16 +2302,11 @@ export class ProfileManager {
       : null;
     // Same scope as the login notice (macOS system Chrome), so every skip is reported.
     const skipGoogle = Boolean(executionOptions.skipGoogleLogin) || request.includeGoogleLogin !== true;
-    const filterGoogleProtocolCookies =
-      reportLogin ||
-      process.platform === "linux" ||
-      (process.platform === "win32" && sourceProfile.source === "native" && targetProfile.source === "isolated") ||
-      Boolean(executionOptions.skipGoogleLogin);
-    const protocolCookies = exportedCookies && filterGoogleProtocolCookies && skipGoogle
+    const protocolCookies = exportedCookies && skipGoogle
       ? { ...exportedCookies, cookies: exportedCookies.cookies.filter((cookie) => !isGoogleLoginCookie(cookie)) }
       : exportedCookies;
     const googleSkipped = Boolean(protocolCookies && exportedCookies && protocolCookies.cookies.length < exportedCookies.cookies.length);
-    const googleIncluded = Boolean(filterGoogleProtocolCookies && !skipGoogle && exportedCookies?.cookies.some((cookie) => isGoogleLoginCookie(cookie)));
+    const googleIncluded = Boolean(!skipGoogle && exportedCookies?.cookies.some((cookie) => isGoogleLoginCookie(cookie)));
     const noticeWithGoogle = (notice?: LoginNotice): LoginNotice | undefined =>
       !notice ? notice
         : googleSkipped ? googleLoginSkipped(notice, executionOptions.skipGoogleLogin ? "clone" : "sync")
@@ -2334,7 +2329,11 @@ export class ProfileManager {
 
     const isWindowsNativeProtocolSync =
       process.platform === "win32" && sourceProfile.source === "native" && protocolCookies !== null;
-    const skipCookieFiles = Boolean(isWindowsNativeProtocolSync || (protocolCookies !== null && sourceProfile.running));
+    const skipCookieFiles = Boolean(
+      isWindowsNativeProtocolSync ||
+      (protocolCookies !== null && sourceProfile.running) ||
+      (skipGoogle && targetProfile.source === "isolated")
+    );
     const cookieRelativePaths = new Set<string>([
       "Cookies",
       "Cookies-journal",
@@ -2435,7 +2434,10 @@ export class ProfileManager {
         skippedItems.push({
           label: spec.label,
           relativePath: spec.relativePath,
-          reason: "已改用协议级解密 Cookies 同步，跳过原始加密 Cookie 文件"
+          reason:
+            protocolCookies !== null
+              ? "已改用协议级解密 Cookies 同步，跳过原始加密 Cookie 文件"
+              : "默认排除 Google/YouTube 登录态：已跳过未过滤的原始 Cookie 文件（如需包含请显式加 --include-google）"
         });
         continue;
       }

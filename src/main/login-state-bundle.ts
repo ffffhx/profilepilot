@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes, scrypt as scryptCallback } from "node:crypto";
-import { constants as fsConstants, promises as fs } from "node:fs";
+import { constants as fsConstants, promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import { isGoogleLoginCookie } from "../shared/login-notice";
 import type { CdpCookieParam, LoginStateOriginEntry } from "./account-sync";
@@ -492,14 +492,34 @@ function noFollowFlags(baseFlags: number): number {
 async function openBundleHandleNoFollow(
   resolvedPath: string,
   baseFlags: number
-): Promise<fs.FileHandle> {
+): Promise<{ handle: fs.FileHandle; stat: Stats }> {
+  // Always pre-check lstat before open so platforms without O_NOFOLLOW (e.g. Windows)
+  // reject symlinks BEFORE opening or modifying the link target, then verify fd identity.
+  const preStat = await fs.lstat(resolvedPath);
+  if (preStat.isSymbolicLink() || !preStat.isFile()) {
+    throw new ProfileManagerError("拒绝操作符号链接或非普通文件目标路径。", "LOGIN_STATE_UNSAFE_PATH");
+  }
+  let handle: fs.FileHandle;
   try {
-    return await fs.open(resolvedPath, noFollowFlags(baseFlags));
+    handle = await fs.open(resolvedPath, noFollowFlags(baseFlags));
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     if (code === "ELOOP") {
       throw new ProfileManagerError("拒绝操作符号链接目标路径。", "LOGIN_STATE_UNSAFE_PATH");
     }
+    throw error;
+  }
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.dev !== preStat.dev || stat.ino !== preStat.ino) {
+      throw new ProfileManagerError(
+        "打开文件期间目标路径身份发生变更或指向符号链接，已拒绝操作。",
+        "LOGIN_STATE_UNSAFE_PATH"
+      );
+    }
+    return { handle, stat };
+  } catch (error) {
+    await handle.close().catch(() => undefined);
     throw error;
   }
 }
@@ -532,9 +552,9 @@ export async function readEncryptedLoginStateBundleWithIdentity(
   filePath: string
 ): Promise<{ envelope: EncryptedLoginStateEnvelope; identity: LoginStateBundleFileIdentity }> {
   const resolved = path.resolve(filePath);
-  let handle: fs.FileHandle;
+  let opened: { handle: fs.FileHandle; stat: Stats };
   try {
-    handle = await openBundleHandleNoFollow(resolved, fsConstants.O_RDONLY);
+    opened = await openBundleHandleNoFollow(resolved, fsConstants.O_RDONLY);
   } catch (error) {
     if (error instanceof ProfileManagerError) throw error;
     const code = (error as NodeJS.ErrnoException)?.code;
@@ -543,11 +563,8 @@ export async function readEncryptedLoginStateBundleWithIdentity(
       "LOGIN_STATE_BUNDLE_UNREADABLE"
     );
   }
+  const { handle, stat } = opened;
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
-      throw new ProfileManagerError("拒绝读取非普通文件或符号链接的登录态包。", "LOGIN_STATE_UNSAFE_PATH");
-    }
     const envelope = await readAndValidateEnvelopeFromHandle(handle, stat.size);
     return {
       envelope,
@@ -575,8 +592,11 @@ export async function shredLoginStateBundle(
   const resolved = path.resolve(filePath);
   let handle: fs.FileHandle | null = null;
   try {
+    let stat: Stats;
     try {
-      handle = await openBundleHandleNoFollow(resolved, fsConstants.O_RDWR);
+      const opened = await openBundleHandleNoFollow(resolved, fsConstants.O_RDWR);
+      handle = opened.handle;
+      stat = opened.stat;
     } catch (error) {
       if (error instanceof ProfileManagerError) throw error;
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
@@ -591,10 +611,6 @@ export async function shredLoginStateBundle(
       throw error;
     }
 
-    const stat = await handle.stat();
-    if (!stat.isFile()) {
-      throw new ProfileManagerError("拒绝粉碎非普通文件或符号链接。", "LOGIN_STATE_UNSAFE_PATH");
-    }
     if (stat.nlink > 1) {
       throw new ProfileManagerError(
         "拒绝粉碎存在硬链接（nlink > 1）的登录态包文件。",

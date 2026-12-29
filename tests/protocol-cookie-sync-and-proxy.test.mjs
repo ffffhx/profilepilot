@@ -333,6 +333,16 @@ test("ProfileManager supports isolated -> isolated syncAccount and protocol cook
           httpOnly: true,
           sameSite: "Lax",
           expires: 1950000000
+        },
+        {
+          name: "SID",
+          value: "google-secret-excluded-by-default",
+          domain: ".google.com",
+          path: "/",
+          secure: true,
+          httpOnly: true,
+          sameSite: "Lax",
+          expires: 1950000000
         }
       ],
       injectCdpCookies: async (port, cookies) => {
@@ -435,11 +445,22 @@ test("ProfileManager supports isolated -> isolated syncAccount and protocol cook
 
   // Simulate target Gateway launch consuming staged cookies
   const injectedCount = await pm.consumeStagedCookiesOverCdp(isoB.id, 9444);
-  assert.equal(injectedCount, 1);
+  assert.equal(injectedCount, 1, "Google cookie must be excluded by default on desktop isolated->isolated sync");
   assert.equal(injectedCalls.length, 1);
   assert.equal(injectedCalls[0].port, 9444);
   assert.equal(injectedCalls[0].cookies[0].name, "gateway_sid");
+  assert.equal(injectedCalls[0].cookies.some((c) => c.domain === ".google.com"), false);
   assert.equal(fs.existsSync(stagedPath), false, "staged cookies file must be deleted after injection");
+
+  // 1b) Explicit includeGoogleLogin: true includes Google cookies on desktop isolated->isolated sync.
+  await pm.syncAccount({
+    sourceProfileId: `isolated:${isoA.id}`,
+    targetProfileId: `isolated:${isoB.id}`,
+    includeGoogleLogin: true
+  });
+  const injectedWithGoogle = await pm.consumeStagedCookiesOverCdp(isoB.id, 9445);
+  assert.equal(injectedWithGoogle, 2);
+  assert.equal(injectedCalls[1].cookies.some((c) => c.name === "SID" && c.domain === ".google.com"), true);
 
   // 2) Extension-connected native:Default -> running Gateway target -> immediate CDP injection!
   runningPorts.set(`isolated:${isoB.id}`, 9555);
@@ -448,10 +469,10 @@ test("ProfileManager supports isolated -> isolated syncAccount and protocol cook
     sourceProfileId: "native:Default",
     targetProfileId: `isolated:${isoB.id}`
   });
-  assert.equal(injectedCalls.length, 2);
-  assert.equal(injectedCalls[1].port, 9555);
-  assert.equal(injectedCalls[1].cookies[0].name, "v20_auth");
-  assert.equal(injectedCalls[1].cookies[0].value, "decrypted-from-extension");
+  assert.equal(injectedCalls.length, 3);
+  assert.equal(injectedCalls[2].port, 9555);
+  assert.equal(injectedCalls[2].cookies[0].name, "v20_auth");
+  assert.equal(injectedCalls[2].cookies[0].value, "decrypted-from-extension");
 });
 
 test("extension-migration never mutates Secure Preferences when protection.super_mac is present, and Chrome 137+ flag is wired", async (t) => {

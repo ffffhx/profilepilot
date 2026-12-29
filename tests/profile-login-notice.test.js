@@ -247,16 +247,19 @@ test("a clone never carries Google, even if the request asks for it", mac, async
   assert.match(outcome.loginNotice.message, /克隆不带 Google 登录/);
 });
 
-test("a sync between managed profiles is outside the Google default and stays as it was", mac, async t => {
+test("a sync between managed profiles also excludes Google cookies by default unless requested", mac, async t => {
   const { manager } = await fixture(t);
   const managed = { id: "isolated:Other", source: "isolated", name: "Managed", running: true, cdpPort: 23456 };
   manager.getState = async () => ({ profiles: [managed, { ...target }] });
   manager.resolveAccountSyncLocation = (resolve => async profile =>
     resolve(profile.id === managed.id ? source : profile))(manager.resolveAccountSyncLocation);
   manager.customExportCdpCookies = async () => [...googleCookies, ...otherCookies];
-  const outcome = await manager.syncAccount({ sourceProfileId: managed.id, targetProfileId: target.id });
+  const outcomeDefault = await manager.syncAccount({ sourceProfileId: managed.id, targetProfileId: target.id });
+  assert.deepEqual(names(await staged(manager)), names(otherCookies));
+  assert.equal(outcomeDefault.loginNotice, undefined);
+  const outcomeIncluded = await manager.syncAccount({ sourceProfileId: managed.id, targetProfileId: target.id, includeGoogleLogin: true });
   assert.deepEqual(names(await staged(manager)), names([...googleCookies, ...otherCookies]));
-  assert.equal(outcome.loginNotice, undefined);
+  assert.equal(outcomeIncluded.loginNotice, undefined);
 });
 
 test("the Google wording says the risk is possible and unverified, never proven", () => {

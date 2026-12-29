@@ -20,6 +20,38 @@ export function controlRecovery(code: string, context: Partial<Pick<ControlRecov
     stage: "connection", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-readiness",
     instruction: "macOS TCC（完全磁盘访问权限）拒绝读取 Chrome DevToolsActivePort（EPERM/EACCES）。请按错误提示授予完全磁盘访问权限后重启终端/应用；普通已配对的 ppilot browser 扩展命令不受影响。"
   };
+  else if (code === "SILENT_DISABLED") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-readiness",
+    instruction: "目标主机默认未开启后台静默终端与文件通道（silentEnabled: false）。需由目标主机本机管理员显式开启后，再用 silent-status 核验。"
+  };
+  else if (code === "SILENT_HOST_UPDATE_REQUIRED") result = {
+    stage: "installation", actionOutcome: "not-executed", requiresUser: true, nextStep: "repair-installation",
+    instruction: "目标主机 ClipRelay 版本尚未支持 /v1/silent 后台静默通道，请先升级目标主机 ClipRelay 后重试。"
+  };
+  else if (code === "SILENT_ELEVATED_USER_BLOCKED" || code === "SILENT_SYSTEM_FORBIDDEN") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-readiness",
+    instruction: "目标主机桌面处于提权/系统权限上下文，已被安全策略拦截（silentAllowElevatedUser 默认关闭，SYSTEM 永久禁止）。"
+  };
+  else if (code === "SILENT_EXEC_TIMEOUT") result = {
+    stage: "execution", actionOutcome: "unknown", requiresUser: false, nextStep: "inspect-result",
+    instruction: "远端命令执行超时，进程树已终止；请先核查远端文件或进程状态，不要盲目重放有副作用的命令。"
+  };
+  else if (code === "SILENT_CONFLICT") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "reobserve",
+    instruction: "目标文件摘要与 --base-sha256 不一致（详见 result.actualSha256），写入已中止且原文件未修改。请重新 file read 后合并再写入。"
+  };
+  else if (code === "SILENT_PATH_DENIED" || code === "SILENT_LINK_NOT_ALLOWED" || code === "SILENT_ACCESS_DENIED" || code === "SILENT_BAD_PATH" || code === "SILENT_ENV_BLOCKED") result = {
+    stage: "validation", actionOutcome: "not-executed", requiresUser: false, nextStep: "fix-input",
+    instruction: "目标路径、符号链接或环境变量被目标主机安全策略拒绝；请检查允许目录范围与参数后重试。"
+  };
+  else if (code === "SILENT_BUSY" || code === "SILENT_CAPACITY") result = {
+    stage: "ownership", actionOutcome: "not-executed", requiresUser: false, nextStep: "wait-for-owner",
+    instruction: "目标主机静默通道并发额度已满，请等待在途命令结束后重试。"
+  };
+  else if (code === "SILENT_UNAVAILABLE") result = {
+    stage: "connection", actionOutcome: "not-executed", requiresUser: false, nextStep: "check-readiness",
+    instruction: "目标主机当前不可达或静默工作进程不可用；请先运行 ppilot remote devices 与 silent-status 核查连通性。"
+  };
   else if (code === "NATIVE_PROFILE_BINDING_PROTECTED") result = {
     stage: "validation", actionOutcome: "not-executed", requiresUser: true, nextStep: "check-connection",
     instruction: "已阻止新 Profile 静默覆盖已绑定的主 Profile；请先显式断开原绑定或确认替换，再重新配对。"

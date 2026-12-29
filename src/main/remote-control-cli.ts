@@ -8,6 +8,7 @@ import { observeAfterAction } from './action-feedback';
 import { commandGuidance, handleControlCliDiscovery, type ControlCliCommands } from './control-cli-contract';
 import { controlRecovery } from '../shared/control-recovery';
 import { resolveLongFlagValue, splitLongFlag } from './cli-flag-parser';
+import { isSilentSubcommand, runRemoteSilentCli, silentRemoteCommands, silentRemoteHelpLines } from './remote-silent-cli';
 
 export const remoteCommands: ControlCliCommands = {
   devices: { summary: '只读列出可发现及已配对的远程电脑', options: ['--json'], example: ['devices'] },
@@ -20,7 +21,8 @@ export const remoteCommands: ControlCliCommands = {
   windows: { summary: '只读查询远端电脑的窗口列表', options: ['--json', '--session'], required: ['--session'], example: ['windows', '--session', 'SESSION_ID'] },
   profile: { summary: '管理远端电脑的独立浏览器 Profile', options: ['--json', '--session', '--profile', '--name', '--hide-automation', '--yes'], required: ['--session'], example: ['profile', 'get', '--session', 'SESSION_ID', '--profile', 'PROFILE_ID'] },
   browser: { summary: '操作远端受控浏览器页面（open/observe/tabs/navigate/action/handoff/resume/close）', options: ['--json', '--session', '--profile', '--browser', '--tab', '--new-tab', '--url', '--params', '--params-file', '--params-stdin', '--no-observe', '--request-id'], required: ['--session'], example: ['browser', 'observe', '--session', 'SESSION_ID', '--browser', 'BROWSER_ID'] },
-  window: { summary: '操作远端电脑桌面窗口（observe/screenshot/action）', options: ['--json', '--session', '--window', '--output', '--params', '--params-file', '--params-stdin', '--no-observe', '--request-id'], required: ['--session'], example: ['window', 'observe', '--session', 'SESSION_ID', '--window', 'WINDOW_ID'] }
+  window: { summary: '操作远端电脑桌面窗口（observe/screenshot/action）', options: ['--json', '--session', '--window', '--output', '--params', '--params-file', '--params-stdin', '--no-observe', '--request-id'], required: ['--session'], example: ['window', 'observe', '--session', 'SESSION_ID', '--window', 'WINDOW_ID'] },
+  ...silentRemoteCommands
 };
 
 type Io = { stdout: { write(value: string): unknown }; stderr: { write(value: string): unknown } };
@@ -46,6 +48,7 @@ export const remoteCliHelp = () => `ProfilePilot 远程控制：ppilot remote <�
   browser action --session ID --browser ID --params-file action.json
   window <observe|screenshot> --session ID --window ID [--output 图片路径]
   window action --session ID --params-file action.json
+${silentRemoteHelpLines()}
 
 所有命令支持 --json；action 也可用 --params-stdin 读取 UTF-8 JSON。
 browser action/navigate 和 window action 默认附带操作后的观察；目标端未提供时，本机等待 500ms 后读取同一目标。
@@ -254,6 +257,7 @@ export async function runRemoteCli(args: string[], io: Io = process, runtime: Re
     }
   }
   if (!args.length || args.includes("--help") || args.includes("-h") || args[0] === "help") { io.stdout.write(remoteCliHelp()); return 0; }
+  if (isSilentSubcommand(args[0])) return runRemoteSilentCli(args, io, runtime);
   const home = runtime.homeDir || resolveProfilePilotHomeDir(undefined, runtime.env), store = new RemoteSessionStore(home, runtime.env), connection = new RemoteControlConnection(runtime.env);
   let command: RemoteCommand | undefined, saved: RemoteSession | undefined;
   const write = (value: unknown) => io.stdout.write(JSON.stringify(value, null, command?.json ? undefined : 2) + "\n");

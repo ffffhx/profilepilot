@@ -79,6 +79,7 @@ export class RemoteControlConnection {
   private socket?: net.Socket;
   private next = 0;
   private pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
+  public silentProtocol?: number;
   constructor(private env: NodeJS.ProcessEnv = process.env, private options: Omit<ResolveRemoteEndpointOptions, "env"> = {}) {}
   async start(session?: RemoteSession) {
     const platform = this.options.platform ?? process.platform;
@@ -119,7 +120,7 @@ export class RemoteControlConnection {
         const pending = this.pending.get(value.id); if (!pending) continue;
         this.pending.delete(value.id); clearTimeout(pending.timer);
         if (value.ok) pending.resolve(value.result);
-        else pending.reject(Object.assign(remoteError(value.code || "REMOTE_FAILED"), { requestId: value.requestId }));
+        else pending.reject(Object.assign(remoteError(value.code || "REMOTE_FAILED"), { requestId: value.requestId, ...(value.result !== undefined ? { result: value.result } : {}) }));
       }
     });
     await new Promise<void>((resolve, reject) => {
@@ -136,11 +137,13 @@ export class RemoteControlConnection {
     });
     const hello = await this.call({ token: endpoint.token, client: "cli", ...(session ? { session: session.session, leaseToken: session.leaseToken } : {}) });
     if (hello.cliLeaseProtocol !== 1) throw remoteError("REMOTE_UPDATE_REQUIRED", "请更新 ClipRelay 应用到支持 CLI 会话的版本。");
+    this.silentProtocol = typeof hello.silentProtocol === "number" ? hello.silentProtocol : undefined;
   }
-  call(message: Record<string, unknown>): Promise<any> {
+  call(message: Record<string, unknown>, timeoutMs = 75000): Promise<any> {
+    const boundedTimeout = Math.min(Math.max(Math.trunc(timeoutMs), 5000), 145000);
     return new Promise((resolve, reject) => {
       const id = ++this.next;
-      const timer = setTimeout(() => { this.pending.delete(id); reject(remoteError("REMOTE_OUTCOME_UNKNOWN", "操作超时；先观察状态，不要重放结果未知的操作。")); }, 75000);
+      const timer = setTimeout(() => { this.pending.delete(id); reject(remoteError("REMOTE_OUTCOME_UNKNOWN", "操作超时；先观察状态，不要重放结果未知的操作。")); }, boundedTimeout);
       this.pending.set(id, { resolve, reject, timer });
       this.socket!.write(JSON.stringify({ id, ...message }) + "\n");
     });

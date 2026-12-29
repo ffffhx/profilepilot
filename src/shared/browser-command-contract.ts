@@ -42,7 +42,7 @@ const extension: Record<string, CommandContract> = {
   fill: { usage: "fill REF TEXT [--version VER]", description: "快捷向当前观察到的输入框元素填充文本（复用 action {kind:'fill'} 协议，允许空字符串）。", example: "fill e2 'hello'" },
   screenshot: { usage: "screenshot [PNG_PATH] [--output|--out PNG_PATH] [--allow-activate] [--selector CSS] [--container CSS] [--context-padding PX] [--redline SPEC] [--redline-spec-file FILE] [--redline-title TEXT]", description: "保存当前标签页安全截图（支持元素裁剪、上下文留白与 Figma Dev Mode 风格 DOM 红线标注）；独立截图不授权坐标操作。", note: "内置并发抓图互斥、后台冷却保护与休眠/零尺寸/后台长图防崩校验；--redline 基于真实 getBoundingClientRect/getComputedStyle 绘制 CSP 安全 Shadow DOM 标注并在截图后自动清理；--allow-activate 仅在明确授权时经焦点互斥锁短暂切焦并立即恢复。" },
   network: { usage: "network [requests] [--filter URL] [--match GLOB] [--type fetch,xhr] [--method POST] [--status 4xx] [--failed] [--include-headers] [--include-body] [--full] [--capture-bodies] | network request ID | network clear | network har start|stop [PATH]", description: "按 URL/glob 过滤抓取当前标签页网络请求，--include-headers/--include-body/--full 输出状态码、请求/响应体与 x-tt-logid 等响应头。" },
-  route: { usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]", description: "基于 CDP Fetch 对当前标签页注入慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*/api/items*' --delay 2500" },
+  route: { usage: "route [--match GLOB|GLOB] [--req-headers JSON] [--req-header 'K: V'] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB|--id ID]", description: "基于 CDP Fetch 对当前标签页按域名/URL 规则注入请求头（--req-headers/--req-header，严格作用域不污染第三方域）、慢网延迟（--delay）、错态 mock（--status/--body）或断网（--abort），route clear 清除规则。", example: "route --match '*://*.example.internal/*' --req-headers '{\"x-use-ppe\":\"1\",\"x-tt-env\":\"test-lane\"}'" },
   wait: {
     usage: "wait --settled [--quiet-ms MS] [--max-ms MS] | wait SELECTOR [--visible|--state attached|detached|visible|hidden] [--timeout MS] | wait MS | wait --text TEXT | wait --url PATTERN | wait --fn JS",
     description: "执行事件驱动有界 settled 等待（监听 DOM 变更、动作触发的 fetch/XHR 与滚动稳定，自动忽略长定时心跳/SSE/WebSocket），或等待元素可见/存在、文本、URL、JS 条件满足。",
@@ -92,14 +92,14 @@ const gateway: Record<string, CommandContract> = {
     input: { action: "status | accept | dismiss", promptText: "可选 prompt 输入文本" }
   },
   network: {
-    usage: "network requests [--filter URL --match GLOB --type fetch,xhr --method POST --status 4xx --failed --include-headers --include-body --full --since N --limit N] | network request ID [--offset N --text-limit N --no-body] | network clear | network route URL [--delay MS --abort|--body TEXT --status CODE] | network unroute [URL] | network routes | network har start|stop [PATH]",
-    description: "在当前授权目标内查询网络请求、录制 HAR 或设置请求拦截规则。",
+    usage: "network requests [--filter URL --match GLOB --type fetch,xhr --method POST --status 4xx --failed --include-headers --include-body --full --since N --limit N] | network request ID [--offset N --text-limit N --no-body] | network clear | network route URL [--req-headers JSON --req-header 'K: V' --delay MS --abort|--body TEXT --status CODE] | network unroute [URL] | network routes | network har start|stop [PATH]",
+    description: "在当前授权目标内查询网络请求、录制 HAR 或设置域名级请求头/拦截规则。",
     input: { action: "requests | request | clear | route | unroute | routes | har" }
   },
   route: {
-    usage: "route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB]",
-    description: "在当前授权目标内注入慢网延迟、错态 mock 或断网规则。",
-    input: { match: "URL glob 模式", delayMs: "可选延迟毫秒数", status: "可选 HTTP 状态码", body: "可选响应体文本/JSON", abort: "可选布尔值" }
+    usage: "route [--match GLOB|GLOB] [--req-headers JSON] [--req-header 'K: V'] [--delay MS] [--status CODE] [--body JSON] [--content-type TYPE] [--headers JSON] [--type TYPES] [--abort] | route list | route clear [GLOB|--id ID]",
+    description: "在当前授权目标内按 URL/域名规则注入请求头（不泄漏到未匹配第三方域）、慢网延迟、错态 mock 或断网规则。",
+    input: { match: "URL glob 模式", reqHeaders: "可选请求头 JSON 对象（仅注入匹配域名，保留原有请求头）", delayMs: "可选延迟毫秒数", status: "可选 HTTP 状态码", body: "可选响应体文本/JSON", abort: "可选布尔值" }
   },
   assert: {
     usage: "assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--not-text STR] [--selector CSS] [--url PAT] [--title STR]",

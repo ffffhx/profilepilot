@@ -2369,7 +2369,7 @@ export class BrowserEngine {
       }
       case "geo": await context.setGeolocation({ latitude: number(1), longitude: number(2) }); await context.grantPermissions(["geolocation"], { origin: new URL(page.url()).origin }); break;
       case "offline": await context.setOffline(args[1] !== "off"); break;
-      case "headers": await context.setExtraHTTPHeaders(JSON.parse(required(args[1], "headers JSON"))); break;
+      case "headers": return this.configureHeaders(args.slice(1));
       case "credentials": await context.setHTTPCredentials({ username: required(args[1], "username"), password: required(args[2], "password") }); break;
       case "media":
         if (!["dark", "light", "no-preference"].includes(args[1])) throw new EngineError("Invalid color scheme");
@@ -2377,6 +2377,105 @@ export class BrowserEngine {
       default: throw new EngineError("Unknown browser setting", "BROWSER_INVALID_ARGUMENTS");
     }
     return {};
+  }
+  private async configureHeaders(args: string[]): Promise<any> {
+    const { context } = this.current();
+    const sub = args[0];
+    if (sub === "list") {
+      if (args.length > 1) throw new EngineError(`Unexpected set headers list arguments: ${args.slice(1).join(" ")}`, "BROWSER_INVALID_ARGUMENTS");
+      if (!this.debug || !this.debug.status().active) return { routes: [] };
+      const res = await this.debug.command("route", { action: "routes" });
+      return { routes: (res.routes || []).filter((r: any) => r.action === "headers") };
+    }
+    if (sub === "clear") {
+      const rest = args.slice(1);
+      let url: string | undefined;
+      let id: string | undefined;
+      while (rest.length) {
+        const arg = rest.shift()!;
+        const parsed = splitLongFlag(arg);
+        if (parsed) {
+          const takeVal = () => {
+            const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
+            if (!val) throw new EngineError(`${parsed.flag} requires a value`, "BROWSER_INVALID_ARGUMENTS");
+            return val;
+          };
+          if (parsed.flag === "--match" || parsed.flag === "--url") url = takeVal();
+          else if (parsed.flag === "--id") id = takeVal();
+          else throw new EngineError(`Unknown set headers clear option: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+        } else if (url === undefined) {
+          url = arg;
+        } else {
+          throw new EngineError(`Unexpected set headers clear argument: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+        }
+      }
+      if (!this.debug || !this.debug.status().active) return { routes: [] };
+      const res = await this.debug.command("route", {
+        action: "unroute",
+        onlyAction: "headers",
+        ...(url ? { url } : {}),
+        ...(id ? { id } : {})
+      });
+      return { routes: (res.routes || []).filter((r: any) => r.action === "headers") };
+    }
+    const hasScopedFlag = args.some(
+      a => a === "--match" || a.startsWith("--match=") || a === "--req-headers" || a.startsWith("--req-headers=") || a === "--req-header" || a.startsWith("--req-header=")
+    );
+    if (!hasScopedFlag) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(required(args[0], "headers JSON"));
+      } catch {
+        throw new EngineError("headers must be a valid JSON object", "BROWSER_INVALID_ARGUMENTS");
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new EngineError("headers must be a JSON object", "BROWSER_INVALID_ARGUMENTS");
+      }
+      await context.setExtraHTTPHeaders(parsed as Record<string, string>);
+      return {};
+    }
+    const rest = [...args];
+    const routeArgs: string[] = [];
+    let matchPattern: string | undefined;
+    let positionalHeaders: string | undefined;
+    let hasReqHeadersFlag = false;
+    while (rest.length) {
+      const arg = rest.shift()!;
+      const parsed = splitLongFlag(arg);
+      if (parsed) {
+        const takeVal = () => {
+          const val = parsed.hasInlineValue ? parsed.inlineValue : rest.shift();
+          if (val === undefined || val === "") throw new EngineError(`${parsed.flag} requires a value`, "BROWSER_INVALID_ARGUMENTS");
+          return val;
+        };
+        if (parsed.flag === "--match") {
+          matchPattern = takeVal();
+        } else if (parsed.flag === "--req-headers") {
+          hasReqHeadersFlag = true;
+          routeArgs.push(parsed.flag, takeVal());
+        } else if (parsed.flag === "--req-header" || parsed.flag === "--type" || parsed.flag === "--delay") {
+          routeArgs.push(parsed.flag, takeVal());
+        } else {
+          throw new EngineError(`Unknown set headers option: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+        }
+      } else if (positionalHeaders === undefined) {
+        positionalHeaders = arg;
+      } else {
+        throw new EngineError(`Unexpected set headers argument: ${arg}`, "BROWSER_INVALID_ARGUMENTS");
+      }
+    }
+    if (!matchPattern) {
+      throw new EngineError("Scoped set headers requires --match GLOB", "BROWSER_INVALID_ARGUMENTS");
+    }
+    if (hasReqHeadersFlag && positionalHeaders !== undefined) {
+      throw new EngineError("Do not specify both --req-headers and positional headers JSON", "BROWSER_INVALID_ARGUMENTS");
+    }
+    const finalRouteArgs = ["--match", matchPattern, ...routeArgs];
+    if (positionalHeaders !== undefined) {
+      finalRouteArgs.push("--req-headers", positionalHeaders);
+    }
+    const res = await this.debugCommand("route", finalRouteArgs);
+    return { routes: (res.routes || []).filter((r: any) => r.action === "headers") };
   }
   private async assertPage(args: string[]): Promise<any> {
     const { frame } = this.current();

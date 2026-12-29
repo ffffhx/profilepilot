@@ -80,6 +80,29 @@ ppilot browser --session devbox-task --cdp 9223 screenshot --output /tmp/page.pn
 ppilot browser --session devbox-task --cdp 9223 complete
 ```
 
+### 3.1 Domain-Scoped Request Header Injection (PPE / Swimlane Routing)
+
+Use `route --match <GLOB> --req-headers <JSON>` (or `set headers --match <GLOB> <JSON>`) to inject custom request headers **strictly** on matching origins/URL globs via CDP `Fetch.enable` + `Fetch.continueRequest`. Existing request headers are preserved, and non-matching third-party origins are never intercepted or sent injected headers (avoiding CORS preflight pollution):
+
+```bash
+# Inject swimlane/PPE headers strictly on matching internal domains
+ppilot browser --session devbox-task --cdp 9223 --json route \
+  --match "*://*.example.internal/*" \
+  --req-headers '{"x-use-ppe":"1","x-tt-env":"test-lane"}'
+
+# Equivalent shorthand via set headers --match (or repeatable --req-header "Name: Value")
+ppilot browser --session devbox-task --cdp 9223 --json set headers \
+  --match "*://*.example.internal/*" \
+  '{"x-use-ppe":"1","x-tt-env":"test-lane"}'
+
+# Inspect active rules and clear by pattern, ID, or all
+ppilot browser --session devbox-task --cdp 9223 --json route list
+ppilot browser --session devbox-task --cdp 9223 --json route clear "*://*.example.internal/*"
+ppilot browser --session devbox-task --cdp 9223 --json route clear
+```
+
+> Global `set headers '{"x-global":"1"}'` (without `--match`) remains unchanged for backward compatibility.
+
 ### 4. One-Time Interactive Login (`--headed` / `$DISPLAY` / `Xvfb`)
 
 If you need a one-time interactive SSO login (e.g., ByteDance SSO) into a persistent profile:

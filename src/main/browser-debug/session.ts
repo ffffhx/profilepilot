@@ -1,13 +1,24 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { Body, RequestRecord, limits, invalid, integer, string, bytes, short, headerMap, preview, requestPredicate, requestSummary, harEntry, opaqueId, globToRegExp } from './records';
+import { Body, RequestRecord, limits, invalid, integer, string, bytes, short, headerMap, preview, requestPredicate, requestSummary, harEntry, opaqueId, urlGlobToMatcher, parseHeaderEntries, mergeRequestHeaders } from './records';
 
 export interface DebugEvent { method: string; params?: any; sessionId?: string }
 export interface DebugTransport {
   send(method: string, params: Record<string, unknown>, sessionId?: string): Promise<any>;
   check(): void;
 }
-type Route = { id: string; url: string; match: RegExp; types: string[]; action: 'abort' | 'fulfill' | 'delay'; delayMs: number; status: number; body: string; headers: Array<{name:string;value:string}> };
+type Route = {
+  id: string;
+  url: string;
+  match: (url: string) => boolean;
+  types: string[];
+  action: 'abort' | 'fulfill' | 'delay' | 'headers';
+  delayMs: number;
+  status: number;
+  body: string;
+  headers: Array<{name:string;value:string}>;
+  reqHeaders: Array<{name:string;value:string}>;
+};
 type LogRecord = { id: string; sequence: number; type: string; text: string; at: string; target: string; session: string; args?: any[]; stack?: any; url?: string; line?: number; column?: number };
 /** One owned task's debug data. No global browser history, page injections or model calls. */
 export class BrowserDebugSession {
@@ -306,7 +317,7 @@ export class BrowserDebugSession {
     if(normalizedMethod!=='network')invalid('Unsupported debug command');
     const action=p.action==='clear-routes' ? 'unroute' : (p.action||'requests');
     if(action==='har')return this.harCommand(p);
-    if(action==='routes'||action==='list')return{routes:this.routes.map(({match,...r})=>({...r,body:undefined}))};
+    if(action==='routes'||action==='list')return{routes:this.routes.map(r=>this.formatRoute(r))};
     if(action==='route'||action==='unroute'){
       if(!this.active)await this.start();
       const previous=[...this.routes];
@@ -316,13 +327,17 @@ export class BrowserDebugSession {
         const delayMs = p.delayMs !== undefined || p.delay !== undefined ? integer(p.delayMs ?? p.delay, 0, 120000, 'delay') : 0;
         const hasBody = p.body !== undefined;
         const hasStatus = p.status !== undefined;
-        if(p.abort!==true && !hasBody && !hasStatus && delayMs <= 0)invalid('route needs --abort, --body, --status, or --delay');
-        if(p.abort===true && (hasBody || hasStatus))invalid('abort cannot be combined with body or status');
+        const reqHeaders = p.reqHeaders !== undefined ? parseHeaderEntries(p.reqHeaders, 'reqHeaders') : [];
+        if(p.reqHeaders !== undefined && reqHeaders.length === 0)invalid('reqHeaders must be a non-empty JSON object');
+        const hasReqHeaders = reqHeaders.length > 0;
+        if(p.abort!==true && !hasBody && !hasStatus && delayMs <= 0 && !hasReqHeaders)invalid('route needs --abort, --body, --status, --delay, or --req-headers');
+        if(p.abort===true && (hasBody || hasStatus || hasReqHeaders))invalid('abort cannot be combined with body, status, or reqHeaders');
+        if((hasBody || hasStatus) && hasReqHeaders)invalid('reqHeaders cannot be combined with body or status');
         const body=p.body===undefined?'':typeof p.body==='string'?string(p.body,'body',limits.bodyBytes):string(JSON.stringify(p.body),'body',limits.bodyBytes);
         const status=hasStatus ? integer(p.status,200,599,'status') : 200;
         if(status<200)invalid('mock status must be 200..599');
-        const routeAction: Route['action'] = p.abort === true ? 'abort' : (hasBody || hasStatus) ? 'fulfill' : 'delay';
-        let parsedHeaders: Record<string, string> = {'Content-Type': p.contentType || 'application/json'};
+        const routeAction: Route['action'] = p.abort === true ? 'abort' : (hasBody || hasStatus) ? 'fulfill' : hasReqHeaders ? 'headers' : 'delay';
+        let parsedHeaders: Record<string, string> = routeAction === 'fulfill' ? {'Content-Type': p.contentType || 'application/json'} : {};
         if (p.headers !== undefined) {
           if (typeof p.headers === 'string') {
             try { const h = JSON.parse(p.headers); if (!h || typeof h !== 'object' || Array.isArray(h)) throw 0; parsedHeaders = { ...parsedHeaders, ...headerMap(h) }; }
@@ -334,17 +349,23 @@ export class BrowserDebugSession {
           }
         }
         if(this.routes.length>=50)invalid('Too many routes');
-        this.routes.push({id:opaqueId('route'),url,match:globToRegExp(url),types:p.type?string(p.type,'type',256).toLowerCase().split(',').map(v=>v.trim()):[],
-          action:routeAction,delayMs,status,body,headers:Object.entries(headerMap(parsedHeaders)).map(([name,value])=>({name,value}))});
+        this.routes.push({id:opaqueId('route'),url,match:urlGlobToMatcher(url),types:p.type?string(p.type,'type',256).toLowerCase().split(',').map(v=>v.trim()):[],
+          action:routeAction,delayMs,status,body,headers:Object.entries(headerMap(parsedHeaders)).map(([name,value])=>({name,value})),reqHeaders});
       }else{
         const targetUrl = p.url ?? p.match;
         if(p.id!==undefined)string(p.id,'id');
         if(targetUrl!==undefined)string(targetUrl,'url');
-        this.routes=this.routes.filter(r=>p.id?r.id!==p.id:targetUrl?r.url!==targetUrl:false);
+        const onlyAction = p.onlyAction === undefined ? undefined : string(p.onlyAction, 'onlyAction', 32);
+        this.routes=this.routes.filter(r=>{
+          if(onlyAction && r.action !== onlyAction)return true;
+          if(p.id)return r.id!==p.id;
+          if(targetUrl)return r.url!==targetUrl;
+          return false;
+        });
       }
       try{for(const session of this.targets)await this.applyRoutes(session);}
       catch(error){this.routes=previous;for(const session of this.targets)try{await this.applyRoutes(session);}catch(rollback){this.issue(rollback);}throw error;}
-      return{routes:this.routes.map(({match,body,...r})=>r)};
+      return{routes:this.routes.map(r=>this.formatRoute(r))};
     }
     if(!['requests','request','clear'].includes(action))invalid('network supports requests, request, clear, route, unroute, routes, har');
     if(!this.active)await this.start(undefined, { captureBodies: p.captureBodies === true ? true : undefined });
@@ -371,16 +392,28 @@ export class BrowserDebugSession {
     }
     return{requests:result.items.map(r => requestSummary(r, { includeHeaders, includeBody, textLimit })),cursor:result.cursor,hasMore:result.hasMore,dropped:this.dropped,tracking:this.active};
   }
+  private formatRoute(r: Route) {
+    const { match: _match, body: _body, reqHeaders, ...rest } = r;
+    return {
+      ...rest,
+      ...(reqHeaders.length ? { reqHeaders: Object.fromEntries(reqHeaders.map(h => [h.name, h.value])) } : {})
+    };
+  }
   private async applyRoutes(session:string):Promise<void>{
-    if(this.routes.length)await this.send('Fetch.enable',{patterns:this.routes.map(r=>({urlPattern:r.url,requestStage:'Request'}))},session);
-    else await this.send('Fetch.disable',{},session);
+    if(this.routes.length){
+      const patterns=[...new Set(this.routes.map(r=>r.url))].map(urlPattern=>({urlPattern,requestStage:'Request'}));
+      await this.send('Fetch.enable',{patterns},session);
+    }else await this.send('Fetch.disable',{},session);
   }
   private async routeRequest(p:any,session:string,generation:number):Promise<void>{
     if(!this.active||generation!==this.generation){
       if(p?.requestId){this.transport.check();await this.send('Fetch.continueRequest',{requestId:p.requestId},session);}
       return;
     }
-    const route=[...this.routes].reverse().find(r=>r.match.test(p.request?.url||'')&&(!r.types.length||r.types.includes(String(p.resourceType).toLowerCase())));
+    const url=p.request?.url||'';
+    const resourceType=String(p.resourceType||'').toLowerCase();
+    const matched=this.routes.filter(r=>r.match(url)&&(!r.types.length||r.types.includes(resourceType)));
+    const route=matched.at(-1);
     if(!route){await this.send('Fetch.continueRequest',{requestId:p.requestId},session);return;}
     if(route.delayMs > 0){
       await new Promise<void>(resolve => { const t = setTimeout(resolve, route.delayMs); t.unref?.(); });
@@ -389,9 +422,17 @@ export class BrowserDebugSession {
         return;
       }
     }
-    if(route.action==='delay')await this.send('Fetch.continueRequest',{requestId:p.requestId},session);
-    else if(route.action==='abort')await this.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'},session);
-    else await this.send('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:route.status,responseHeaders:route.headers,body:Buffer.from(route.body).toString('base64')},session);
+    if(route.action==='abort'){await this.send('Fetch.failRequest',{requestId:p.requestId,errorReason:'BlockedByClient'},session);return;}
+    if(route.action==='fulfill'){await this.send('Fetch.fulfillRequest',{requestId:p.requestId,responseCode:route.status,responseHeaders:route.headers,body:Buffer.from(route.body).toString('base64')},session);return;}
+    const injected=matched
+      .filter(r=>(r.action==='headers'||r.action==='delay')&&r.reqHeaders.length>0)
+      .flatMap(r=>r.reqHeaders);
+    if(injected.length>0){
+      const headers=mergeRequestHeaders(p.request?.headers,injected);
+      await this.send('Fetch.continueRequest',{requestId:p.requestId,headers},session);
+    }else{
+      await this.send('Fetch.continueRequest',{requestId:p.requestId},session);
+    }
   }
   private async harCommand(p:any):Promise<any>{
     if(p.operation==='start'){

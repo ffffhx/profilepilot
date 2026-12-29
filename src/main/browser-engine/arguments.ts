@@ -123,8 +123,8 @@ record start|stop|status|run [PATH] [--output|--out PATH] [--format mp4|webm|gif
 eval JS | eval --stdin | eval -b BASE64
 download SELECTOR PATH | cookies [set NAME VALUE|clear]
 storage local|session [KEY|set KEY VALUE|clear]
-route [--match GLOB|GLOB] [--delay MS] [--status CODE] [--body TEXT] [--abort] | route list | route clear [GLOB]
-network route PATTERN [--delay MS] [--abort|--body TEXT] | network unroute PATTERN
+route [--match GLOB|GLOB] [--req-headers JSON] [--req-header 'K: V'] [--delay MS] [--status CODE] [--body TEXT] [--abort] | route list | route clear [GLOB|--id ID]
+network route PATTERN [--req-headers JSON|--delay MS|--abort|--body TEXT] | network unroute [PATTERN]
 assert [--no-console-errors] [--no-page-errors] [--no-network-errors] [--no-horizontal-overflow] [--text STR] [--selector CSS]
 debug start|status|stop
 network requests [--filter TEXT --match GLOB --type fetch,xhr --method POST --status 4xx --failed --include-headers --include-body --full --since N --limit N]
@@ -134,7 +134,7 @@ profiler start | profiler stop [PATH] (Chrome performance trace JSON)
 console | errors [--filter TEXT --level error --since N --limit N --clear]
 dialog accept [TEXT] | dialog dismiss
 set viewport W H | set geo LAT LON | set offline on|off
-set headers JSON | set credentials USER PASSWORD | set media dark|light
+set headers [--match GLOB] JSON | set headers list | set headers clear [GLOB] | set credentials USER PASSWORD | set media dark|light
 state save PATH | state load PATH [--replace] (merges by default; --replace clears existing cookies first)
 console | errors | trace start|stop [PATH]
 batch --stdin [--bail] [--observe-each] | batch [--bail] [--observe-each] "COMMAND"...

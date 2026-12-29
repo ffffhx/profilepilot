@@ -42,6 +42,87 @@ export function globToRegExp(pattern: string): RegExp {
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
   return new RegExp(`^${escaped}$`);
 }
+function escapeGlobSegment(segment: string, wildcard: string, single: string): string {
+  return segment.replace(/[.+^${}()|[\]\\*?]/g, (ch) => (ch === '*' ? wildcard : ch === '?' ? single : `\\${ch}`));
+}
+export function urlGlobToMatcher(pattern: string): (url: string) => boolean {
+  const parsed = pattern.match(/^(\*|https?|wss?):\/\/([^/?#]+)(\/.*)$/i);
+  if (parsed) {
+    const [, schemeGlob, hostGlob, pathGlob] = parsed;
+    const schemeRe = new RegExp(
+      `^${schemeGlob === '*' ? '[a-z][a-z0-9+.-]*' : escapeGlobSegment(schemeGlob.toLowerCase(), '[a-z0-9+.-]*', '[a-z0-9+.-]')}$`,
+      'i'
+    );
+    const hostRe = new RegExp(`^${escapeGlobSegment(hostGlob.toLowerCase(), '[^/?#]*', '[^/?#]')}$`, 'i');
+    const pathRe = new RegExp(`^${escapeGlobSegment(pathGlob, '.*', '.')}$`);
+    return (url: string) => {
+      const m = url.match(/^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(\/.*)?$/i);
+      if (!m) return false;
+      const [, scheme, host, rest = ''] = m;
+      return schemeRe.test(scheme) && hostRe.test(host) && pathRe.test(rest);
+    };
+  }
+  const re = globToRegExp(pattern);
+  return (url: string) => re.test(url);
+}
+const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_UNSAFE_VALUE_RE = /[\r\n\0]/;
+export function parseHeaderEntries(raw: unknown, label = 'headers'): Array<{ name: string; value: string }> {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    try { obj = JSON.parse(raw); }
+    catch { invalid(`${label} must be a JSON object`); }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    invalid(`${label} must be a JSON object`);
+  }
+  const entries = Object.entries(obj as Record<string, unknown>);
+  if (entries.length > 200) invalid(`${label} supports at most 200 headers`);
+  const deduped: Array<{ name: string; value: string }> = [];
+  const indexByLower = new Map<string, number>();
+  for (const [rawName, rawValue] of entries) {
+    const name = rawName.trim();
+    if (!name || name.length > 256 || name.startsWith(':') || !HEADER_NAME_RE.test(name)) {
+      invalid(`Invalid header name in ${label}: ${short(rawName, 64)}`);
+    }
+    if (rawValue === null || rawValue === undefined || typeof rawValue === 'object') {
+      invalid(`Header value for ${name} in ${label} must be a string`);
+    }
+    const value = String(rawValue);
+    if (value.length > 8192 || HEADER_UNSAFE_VALUE_RE.test(value)) {
+      invalid(`Invalid header value for ${name} in ${label}`);
+    }
+    const lower = name.toLowerCase();
+    const existingIdx = indexByLower.get(lower);
+    if (existingIdx !== undefined) deduped[existingIdx] = { name, value };
+    else { indexByLower.set(lower, deduped.length); deduped.push({ name, value }); }
+  }
+  return deduped;
+}
+export function mergeRequestHeaders(
+  existing: Record<string, string> | undefined,
+  injected: ReadonlyArray<{ name: string; value: string }>
+): Array<{ name: string; value: string }> {
+  const result: Array<{ name: string; value: string }> = [];
+  const indexByLower = new Map<string, number>();
+  for (const [rawName, rawValue] of Object.entries(existing || {})) {
+    const name = rawName.trim();
+    if (!name || name.startsWith(':') || HEADER_UNSAFE_VALUE_RE.test(name)) continue;
+    const value = String(rawValue ?? '');
+    if (HEADER_UNSAFE_VALUE_RE.test(value)) continue;
+    const lower = name.toLowerCase();
+    const idx = indexByLower.get(lower);
+    if (idx !== undefined) result[idx] = { name, value };
+    else { indexByLower.set(lower, result.length); result.push({ name, value }); }
+  }
+  for (const header of injected) {
+    const lower = header.name.toLowerCase();
+    const idx = indexByLower.get(lower);
+    if (idx !== undefined) result[idx] = { name: header.name, value: header.value };
+    else { indexByLower.set(lower, result.length); result.push({ name: header.name, value: header.value }); }
+  }
+  return result;
+}
 export function findResponseLogId(headers?: Record<string, string>): string | undefined {
   if (!headers) return undefined;
   const targets = ['x-tt-logid', 'x-request-id', 'x-trace-id', 'x-b3-traceid'];

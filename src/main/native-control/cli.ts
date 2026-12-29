@@ -116,8 +116,8 @@ ppilot browser [--profile native:Default] [--session NAME] METHOD [--params JSON
   network request ID             Request detail; --offset N --text-limit N --no-body
   network clear                  Clear the query list; active HAR keeps its records
   network har start|stop [PATH]   --content text|all|none; proactively retain response bodies
-  route [--match GLOB|GLOB]      --delay MS (slow net) --status CODE --body JSON --headers JSON --abort
-  route list | route clear [GLOB]  List or clear active request routes (alias: network route/unroute)
+  route [--match GLOB|GLOB]      --req-headers JSON --req-header 'K: V' --delay MS --status CODE --body JSON --headers JSON --abort
+  route list | route clear [GLOB|--id ID]  List or clear active request routes (alias: network route/unroute)
   console | errors               --filter TEXT --level error --since CURSOR --limit N --clear
   profiler start|stop [PATH]      CDP performance trace JSON (trace is an alias)
   events --params JSON           Read events after {since:cursor,limit:100}

@@ -20,13 +20,15 @@ export function parseDebugArgs(method:string,input:string[],initial:Record<strin
   const strings:Record<string,string>={
     '--filter':'filter','--match':'match','--type':'type','--method':'method','--status':'status',
     '--level':'level','--body':'body','--content-type':'contentType','--content':'content',
-    '--output':'path','--out':'path','--id':'id','--headers':'headers'
+    '--output':'path','--out':'path','--id':'id','--headers':'headers','--req-headers':'reqHeaders'
   };
   const numbers:Record<string,string>={'--limit':'limit','--since':'since','--offset':'offset','--text-limit':'textLimit','--delay':'delayMs'};
   const bools:Record<string,string>={
     '--clear':'clear','--failed':'failed','--abort':'abort','--details':'details',
     '--include-headers':'includeHeaders','--include-body':'includeBody','--full':'full','--capture-bodies':'captureBodies'
   };
+  const reqHeaderPairs:Record<string,string>={};
+  let hasReqHeaderPairs=false;
   const positionals:string[]=[];
   while(args.length){
     const arg=args.shift()!;
@@ -35,12 +37,37 @@ export function parseDebugArgs(method:string,input:string[],initial:Record<strin
       const key=parsed.flag;
       if(bools[key]){if(parsed.hasInlineValue)invalid(`${key} does not accept a value`);p[bools[key]]=true;}
       else if(key==='--no-body'){if(parsed.hasInlineValue)invalid('--no-body does not accept a value');p.body=false;}
+      else if(key==='--req-header'){
+        const value=parsed.hasInlineValue?parsed.inlineValue:args.shift();
+        if(value===undefined||value==='')invalid('--req-header requires a value in "Name: Value" format');
+        const colon=value.indexOf(':');
+        if(colon<=0)invalid('--req-header must use "Name: Value" format');
+        const name=value.slice(0,colon).trim();
+        const headerVal=value.slice(colon+1).trim();
+        if(!name)invalid('--req-header requires a non-empty header name');
+        reqHeaderPairs[name]=headerVal;
+        hasReqHeaderPairs=true;
+      }
       else if(strings[key]||numbers[key]){
         const value=parsed.hasInlineValue?parsed.inlineValue:args.shift();
         if(value===undefined||value==='')invalid(`${key} requires a value`);
         p[strings[key]||numbers[key]]=numbers[key]?Number(value):value;
       }else invalid(`Unknown debug option ${arg}`);
     }else positionals.push(arg);
+  }
+  if(hasReqHeaderPairs){
+    let base:Record<string,unknown>={};
+    if(p.reqHeaders!==undefined){
+      if(typeof p.reqHeaders==='string'){
+        let parsedHeaders:unknown;
+        try{parsedHeaders=JSON.parse(p.reqHeaders);}catch{invalid('reqHeaders must be a JSON object');}
+        if(!parsedHeaders||typeof parsedHeaders!=='object'||Array.isArray(parsedHeaders))invalid('reqHeaders must be a JSON object');
+        base={...(parsedHeaders as Record<string,unknown>)};
+      }else if(p.reqHeaders&&typeof p.reqHeaders==='object'&&!Array.isArray(p.reqHeaders)){
+        base={...p.reqHeaders};
+      }else invalid('reqHeaders must be a JSON object');
+    }
+    p.reqHeaders={...base,...reqHeaderPairs};
   }
   if(method==='route'){
     const sub=positionals[0];

@@ -46,19 +46,22 @@ export writes an artifact. Export paths use exclusive creation and never
 silently replace an existing file. HAR may contain the selected requests'
 headers, request data and response bodies; choose the task's scope accordingly.
 
-## Reproduce failures & slow networks (`route`)
+## Reproduce failures, slow networks & domain-scoped headers (`route`)
 
 ```text
+route --match "*://*.example.internal/*" --req-headers '{"x-use-ppe":"1","x-tt-env":"test-lane"}'
+route --match "*://*.example.internal/*" --req-header "x-use-ppe: 1" --req-header "x-tt-env: test-lane"
 route --match "*/api/example*" --delay 2500
 route --match "*/api/example*" --status 409 --body '{"error":"conflict"}' --headers '{"x-tt-logid":"mock-1"}'
 route --match "*/api/example*" --status 501
 route --match "*/api/example*" --abort
 route list
 route clear "*/api/example*"
+route clear --id ROUTE_ID
 route clear
 ```
 
-`network route` / `network routes` / `network unroute` remain fully compatible aliases. URL patterns support `*` and `?`. `--delay <ms>` (0–120000 ms) injects slow-network latency alone (forwarding to the real backend via `Fetch.continueRequest` after the delay) or combined with `--status`/`--body`/`--abort`. Optional `--type` restricts resource types. The newest matching route wins. `route clear` without a pattern removes all routes. These intercept requests from the selected tab and attached child frames, not browser-wide traffic. Service Worker/cache paths that do not reach the network may bypass interception. Use fresh requests when validating mocks.
+`network route` / `network routes` / `network unroute` remain fully compatible aliases. On Gateway/Electron, `set headers --match GLOB JSON` (plus `set headers list` / `set headers clear [GLOB]`) delegates to the same domain-scoped Fetch route mechanism while plain `set headers JSON` preserves legacy global `setExtraHTTPHeaders` behavior. URL patterns support `*` and `?`; scheme+host+path patterns (e.g. `*://*.example.internal/*`) scope host matching strictly to the URL authority so third-party URLs carrying the domain in query parameters are never matched. `--req-headers <JSON>` / repeatable `--req-header "Name: Value"` merges headers into matching requests via `Fetch.continueRequest` (preserving existing request headers with case-insensitive override) without pausing or leaking headers to non-matching origins (zero CORS preflight pollution). Multiple matching forwarding rules merge their `reqHeaders` in oldest-to-newest order. `--delay <ms>` (0–120000 ms) injects slow-network latency alone (or combined with `--req-headers`/`--status`/`--body`/`--abort`). Optional `--type` restricts resource types. For terminal actions (`--abort`/`--status`/`--body`), the newest matching route wins. `route clear` without a pattern removes all routes. These intercept requests from the selected tab and attached child frames, not browser-wide traffic. Service Worker/cache paths that do not reach the network may bypass interception. Use fresh requests when validating mocks.
 
 ## Performance and lifecycle
 

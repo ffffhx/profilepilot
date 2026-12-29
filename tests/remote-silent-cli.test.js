@@ -413,6 +413,13 @@ test('cross-repo wire contract smoke: ProfilePilot CLI -> ClipRelay AiServer/AiC
   assert.equal(execRes.code, 0);
   assert.match(execRes.data.result.stdout, /echo/);
 
+  // 64 KiB raw --stdin-file (~87 KiB base64) passes cleanly through AiServer/AiController/mTLS (Minor #9).
+  const stdinFile = path.join(workDir, 'stdin-64k.bin');
+  await fs.writeFile(stdinFile, Buffer.alloc(64 * 1024, 0x42));
+  const largeStdinExecRes = await runCli(['exec', '--device', dev, '--stdin-file', stdinFile, '--', 'cmd', '/c', 'echo', 'stdin-ok']);
+  assert.equal(largeStdinExecRes.code, 0);
+  assert.match(largeStdinExecRes.data.result.stdout, /stdin-ok/);
+
   // Zero GUI leases created during the entire silent workflow!
   assert.equal(aiServer.cli.entries.size, 0);
   assert.equal(controller.sessions.size, 0);

@@ -15,6 +15,7 @@ import { runMobileCli } from "./mobile/cli";
 import { runGpuiCli } from "./gpui/cli";
 import { runFlowCli } from "./flow/cli";
 import { runVaultCli } from "./vault/cli";
+import { runProfileStateCli } from "./profile-state-cli";
 import { parseScheduleCliArgs, runScheduleCli } from "./schedule-cli";
 import { parseReviewCliArgs, runReviewCli } from "./review-cli";
 import { parseSettingsCliArgs, runSettingsCli } from "./settings-cli";
@@ -201,6 +202,19 @@ async function runProfilePilotCommand(
     });
   }
   args = normalizeCliArgs(args);
+  if ((args[0] === "profile" || args[0] === "profiles") && args[1] === "state") {
+    return runProfileStateCli(args.slice(2), io, {
+      homeDir: effectiveHomeDir,
+      env: effectiveEnv,
+      stdin: runtime.stdin,
+      requestManagement: runtime.request || ((command) => requestProfilePilotManagement(
+        command,
+        effectiveHomeDir,
+        effectiveEnv,
+        profilePilotManagementCommandTimeoutMs(command, REQUEST_TIMEOUT_MS)
+      ))
+    });
+  }
   if (isProfileHelpInvocation(args)) {
     io.stdout.write(profileCliHelpText());
     return 0;

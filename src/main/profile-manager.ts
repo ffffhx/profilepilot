@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { normalizeQuickLaunchShortcut, normalizeQuickLaunchShortcuts } from "../shared/quick-launch-shortcut";
 import type { AccountSyncCopiedItem, AccountSyncDiffResult, AccountSyncRecord, AccountSyncRequest, AccountSyncResult, AccountSyncSkippedItem, AgentControlNotice, AgentControlNoticeReason, AgentOverlayRevealEvent, AgentTakeoverEvent, AppState, BifrostSnapshot, BrowserKind, CdpClientInfo, CdpPortSuggestion, CloneProfilesRequest, CloneProfilesResult, ClonedProfileInfo, CreateProfileInput, DeleteProfileOptions, DeleteProfileResult, ExtensionDeleteResult, ExtensionMigrationCopiedExtension, ExtensionMigrationDataCopy, ExtensionMigrationDiffItem, ExtensionMigrationDiffResult, ExtensionMigrationLoadedExtension, ExtensionMigrationManualLoadExtension, ExtensionMigrationRequest, ExtensionMigrationResult, ExtensionMigrationSkippedExtension, ExtensionScanResult, ExternalChromeInstance, LaunchClonesResult, LaunchProfileOptions, OperationPauseSignal, OperationProgressUpdate, ProfileAgentSettings, ProfileBifrostProxyConfig, ProfileExtensionInfo, ProfileProxyConfig, PublicProfile, RecycleIdleClonesResult, RefreshClonesResult, Registry, StoredMigratedExtension, StoredProfile, TakeoverAgentConnectionsResult } from "../shared/types";
-import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, collectAccountSyncPathStats, consumeStagedCookies, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, isGoogleLoginCookie, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher } from "./account-sync";
+import { accountSyncCopySpecs, accountSyncDataScore, accountSyncRecordKey, applyAccountSyncRecordBaseline, assertAccountSyncDiskSpace, chromeCookieToCdpCookieParam, collectAccountSyncPathStats, consumeStagedCookies, consumeStagedLoginState, copyAccountSyncPath, copyWindowsLegacyOsCryptKey, filterCookiesByDomains, inspectAccountLocalStateDiff, inspectAccountSyncPathDiff, isGoogleLoginCookie, mergeAccountLocalStateValues, prepareAccountSyncPreferences, pruneServiceWorkerCacheStorage, recoverInterruptedAccountSyncArtifactsForProfile, shouldApplyAccountDiffItem, snapshotAccountSyncExtensionPreferences, snapshotAccountSyncSourceFingerprints, stagedCookiesFilePath, summarizeAccountSyncDiff, writeStagedCookies, writeStagedLoginState, type CdpCookieParam, type CdpCookieRecord, type ChromeCookieRecord, type StagedCookieCipher, type StagedLoginState } from "./account-sync";
+import { injectLoginStateOverCdp } from "./cdp-login-state";
+import { createLinuxStagedCookieCipher } from "./linux-staged-cookie-cipher";
 import { releaseAgentBrowserProfileLeaseSync, releaseAgentBrowserProfileLeasesForSessionSync, setAgentBrowserProfileLeasesDelegatedSync } from "./agent-browser-lease";
 import { agentBrowserSessionActivityPaths, clearAgentBrowserCommandStateSync, clearAgentBrowserControlWaitStateSync, waitForAgentBrowserCommandSettled } from "./agent-browser-session";
 import { AgentOverlayManager, type AgentOverlayCompleteRequest, type AgentOverlayResumeRequest, type AgentOverlayRevealRequest, type AgentOverlayStopRequest } from "./agent-overlay";
@@ -225,7 +227,9 @@ export class ProfileManager {
   ) {
     this.profilesDir = path.join(dataDir, "profiles");
     this.registryPath = path.join(dataDir, "profiles.json");
-    this.cookieCipher = options.cookieCipher !== undefined ? options.cookieCipher : electronSafeStorageCipher();
+    this.cookieCipher = options.cookieCipher !== undefined
+      ? options.cookieCipher
+      : defaultStagedCookieCipher(process.platform);
     this.customExportExtensionCookies = options.exportExtensionCookies;
     this.customExportCdpCookies = options.exportCdpCookies;
     this.customInjectCdpCookies = options.injectCdpCookies;
@@ -3968,19 +3972,94 @@ export class ProfileManager {
     }
   }
 
+  async stageLoginState(
+    profileId: string,
+    stagedState: StagedLoginState
+  ): Promise<{
+    deliveryMode: "live_cdp" | "staged_encrypted";
+    cookiesApplied: number;
+    originsApplied: number;
+    originsSkipped: string[];
+  }> {
+    const state = await this.getState();
+    const target = state.profiles.find((profile) => profile.id === profileId);
+    if (!target) {
+      throw new ProfileManagerError("没有找到目标 Profile。", "PROFILE_NOT_FOUND");
+    }
+    if (target.source !== "isolated") {
+      throw new ProfileManagerError(
+        "只允许向 ProfilePilot 独立 Profile 导入登录态。",
+        "PROFILE_CLI_MANAGED_ONLY"
+      );
+    }
+    if (target.running) {
+      if (target.cdpPort === null) {
+        throw new ProfileManagerError(
+          `Profile“${target.name}”正在以普通模式运行，未开启 CDP。请先停止后再导入，或改用 --cdp 启动。`,
+          "PROFILE_CDP_REQUIRED"
+        );
+      }
+      const injected = await this.injectStagedStateOverCdp(target.cdpPort, stagedState);
+      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
+      return {
+        deliveryMode: "live_cdp",
+        cookiesApplied: injected.cookiesApplied,
+        originsApplied: injected.originsApplied,
+        originsSkipped: injected.originsSkipped
+      };
+    }
+    await writeStagedLoginState(this.dataDir, target.id, stagedState, this.cookieCipher, {
+      requireEncryption: process.platform === "linux"
+    });
+    return {
+      deliveryMode: "staged_encrypted",
+      cookiesApplied: 0,
+      originsApplied: 0,
+      originsSkipped: []
+    };
+  }
+
+  private async injectStagedStateOverCdp(
+    cdpPort: number,
+    state: StagedLoginState
+  ): Promise<{ cookiesApplied: number; originsApplied: number; originsSkipped: string[] }> {
+    if (this.customInjectCdpCookies && (!state.origins || state.origins.length === 0) && !state.replace) {
+      if (state.cookies.length > 0) {
+        await this.customInjectCdpCookies(cdpPort, state.cookies);
+      }
+      return { cookiesApplied: state.cookies.length, originsApplied: 0, originsSkipped: [] };
+    }
+    return injectLoginStateOverCdp(cdpPort, state);
+  }
+
   private async consumeStagedCookiesOverCdp(profileId: string, cdpPort: number, reportLogin = false): Promise<number> {
     try {
-      return await consumeStagedCookies(
+      const result = await consumeStagedLoginState(
         this.dataDir,
         profileId,
-        (cookies) => this.injectCookiesOverCdp(cdpPort, cookies),
-        this.cookieCipher
+        async (state) => {
+          await this.injectStagedStateOverCdp(cdpPort, state);
+        },
+        this.cookieCipher,
+        { requireEncryption: process.platform === "linux" }
       );
+      return result.cookies;
     } catch (error) {
       if (!reportLogin) throw error;
       throw new ProfileManagerError(loginFailure("apply_failed").message, "LOGIN_APPLY_FAILED");
     }
   }
+}
+
+function defaultStagedCookieCipher(platform: NodeJS.Platform): StagedCookieCipher | null {
+  const safe = electronSafeStorageCipher();
+  if (safe && safe.isEncryptionAvailable()) {
+    return safe;
+  }
+  if (platform === "linux") {
+    return createLinuxStagedCookieCipher();
+  }
+  return safe;
 }
 
 function electronSafeStorageCipher(): StagedCookieCipher | null {

@@ -51,6 +51,7 @@ export type ManagementProfileManager = Pick<
   | "resetClone"
   | "recycleIdleClones"
   | "launchClones"
+  | "stageLoginState"
 >>;
 
 export type ProfileManagementCommand = Extract<
@@ -80,7 +81,8 @@ const PROFILE_MANAGEMENT_ACTIONS = new Set<string>([
   "profile.delete",
   "profile.clone",
   "profile.import",
-  "profile.sync"
+  "profile.sync",
+  "profile.state.stage"
 ]);
 
 export function isProfileManagementAction(action: string): boolean {
@@ -158,6 +160,25 @@ export async function executeProfileManagementCommand(
   if (command.action === "profile.clone") return executeProfileClone(command, options, platform);
   if (command.action === "profile.import") return executeProfileImport(command, options, platform);
   if (command.action === "profile.sync") return executeProfileSync(command, options, platform);
+  if (command.action === "profile.state.stage") {
+    const state = await manager.getState();
+    const target = resolveProfile(state, command.selector);
+    assertCliManageable(target);
+    if (!manager.stageLoginState) {
+      throw new ProfileManagerError("当前 Profile 管理服务不支持登录态导入，请更新并重启 ProfilePilot。", "PROFILE_STATE_STAGE_UNAVAILABLE");
+    }
+    const result = await manager.stageLoginState(target.id, {
+      cookies: Array.isArray(command.cookies) ? command.cookies : [],
+      origins: Array.isArray(command.origins) ? command.origins : [],
+      ...(command.replace === true ? { replace: true } : {})
+    });
+    options.onMutation?.();
+    const after = await manager.getState();
+    return {
+      profile: toManagementProfile(resolveProfile(after, target.id)),
+      ...result
+    };
+  }
 
   const before = await manager.getState();
   const profile = resolveProfile(before, command.selector);

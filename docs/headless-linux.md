@@ -103,7 +103,54 @@ ppilot browser --session devbox-task --cdp 9223 --json route clear
 
 > Global `set headers '{"x-global":"1"}'` (without `--match`) remains unchanged for backward compatibility.
 
-### 4. One-Time Interactive Login (`--headed` / `$DISPLAY` / `Xvfb`)
+### 4. Local Profile Clone & Sync (`clone` / `sync` / `sync-diff` / `import`)
+
+Headless Linux supports local profile cloning and incremental sync without Electron:
+
+```bash
+# Preview diff before syncing
+ppilot browser profile sync-diff work staging --json
+
+# Clone an isolated profile (or import a Linux native Chrome profile)
+ppilot browser profile clone work --name worker --count 1 --base-port 9224 --json
+ppilot browser profile import "native:Default" --name imported --json
+
+# Sync from source to target (stopped source uses atomic whitelisted file copy;
+# running CDP source exports cookies + localStorage over official CDP)
+ppilot browser profile sync work staging --json
+ppilot browser profile sync work staging --include-google --launch --json
+```
+
+- **Stopped source**: atomic whitelisted staging copy of `user-data-dir` (excluding `LOCK`, `-shm`, and `Service Worker/CacheStorage`, preserving target extension settings, and merging `Local State`).
+- **Running source (CDP)**: exports cookies via official CDP `Storage.getCookies` + per-origin `localStorage`. If the target is running, state is hot-injected via CDP without restarting; if the target is stopped, state is encrypted on disk (`0o600`, AES-256-GCM using an auto-generated 32-byte key at `$PROFILEPILOT_HOME/.profilepilot/staged-cookie.key`, never plaintext) and automatically injected + deleted on the next `ppilot browser profile start`.
+- **Google/YouTube guardrail**: Google/YouTube login cookies are excluded by default during CDP sync/clone unless `--include-google` is explicitly passed on `profile sync`.
+- **Linux `native:*` note**: Desktop Linux Chrome cookies encrypted with GNOME Keyring / KWallet (`v11`) may not decrypt across keyrings in headless mode. If sites are not signed in after copying `native:*`, export from a running session with `profile state export` instead.
+
+### 4.1 Cross-Machine Encrypted Login-State Bundles (`profile state export` / `import`)
+
+Transfer cookies and per-origin `localStorage` between machines (e.g., macOS/Windows desktop → Linux DevBox) using an encrypted zero-plaintext bundle (`scrypt` + `AES-256-GCM` with AAD, written atomically at `0o600`, decrypted strictly in memory on import):
+
+```bash
+# Export from a running isolated profile (or --cdp PORT, or connected native:* extension)
+export PPILOT_STATE_PASSPHRASE='your-strong-passphrase'
+ppilot browser profile state export work \
+  --out /tmp/work-state.enc \
+  --domains "example.internal,app.example.com" \
+  --passphrase-env PPILOT_STATE_PASSPHRASE --json
+
+# Or supply passphrase via stdin (never via CLI argv; --passphrase/--password are rejected)
+printf '%s\n' "$PPILOT_STATE_PASSPHRASE" | \
+  ppilot browser profile state import target-profile \
+    --in /tmp/work-state.enc \
+    --passphrase-stdin --shred-input --json
+```
+
+- Passphrases are accepted **only** via `--passphrase-stdin`, `--passphrase-env <VAR>`, or an interactive hidden TTY prompt. Plaintext argv flags (`--passphrase`, `--password`, `--secret`) are strictly refused.
+- `--domains` restricts export to matching domain suffixes (recommended least-privilege scope); Google/YouTube login cookies are excluded by default unless `--include-google` is passed.
+- Import defaults to **merge** (`Storage.setCookies` + per-origin `localStorage` merge without wiping other sites); pass `--replace` to clear cookies/origin storage first. When the target is stopped, state is encrypted-staged (`0o600`) and applied + deleted on next `profile start` (or pass `--launch` to start immediately).
+- Bundles contain cookies and per-origin `localStorage` only (no SessionStorage/IndexedDB, and no hardware-bound DBSC/ABE/TPM sessions). `live_web_auth_verified` is always `false`.
+
+### 5. One-Time Interactive Login (`--headed` / `$DISPLAY` / `Xvfb`)
 
 If you need a one-time interactive SSO login (e.g., ByteDance SSO) into a persistent profile:
 

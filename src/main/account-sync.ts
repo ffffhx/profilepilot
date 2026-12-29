@@ -1147,7 +1147,37 @@ export function cdpCookieToChromeCookieDetails(cookie: CdpCookieRecord): ChromeC
   return details;
 }
 
-export function filterCookiesByDomains<T extends { domain?: string }>(
+export interface LoginStateOriginEntry {
+  origin: string;
+  localStorage: Array<{ name: string; value: string }>;
+}
+
+export interface StagedLoginState {
+  cookies: CdpCookieParam[];
+  origins: LoginStateOriginEntry[];
+  replace?: boolean;
+}
+
+export interface StagedCookieIoOptions {
+  requireEncryption?: boolean;
+}
+
+export function extractCookieHost(cookie: { domain?: string; url?: string }): string {
+  const rawDomain = typeof cookie.domain === "string" ? cookie.domain.trim() : "";
+  if (rawDomain) {
+    return rawDomain.toLowerCase().replace(/^\.+/, "");
+  }
+  if (typeof cookie.url === "string" && cookie.url.trim()) {
+    try {
+      return new URL(cookie.url).hostname.toLowerCase();
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+export function filterCookiesByDomains<T extends { domain?: string; url?: string }>(
   cookies: readonly T[],
   domains?: readonly string[] | null
 ): T[] {
@@ -1161,10 +1191,7 @@ export function filterCookiesByDomains<T extends { domain?: string }>(
     return [...cookies];
   }
   return cookies.filter((cookie) => {
-    const cookieHost = String(cookie.domain || "")
-      .trim()
-      .toLowerCase()
-      .replace(/^\.+/, "");
+    const cookieHost = extractCookieHost(cookie);
     if (!cookieHost) return false;
     return normalizedFilters.some(
       (filterHost) => cookieHost === filterHost || cookieHost.endsWith(`.${filterHost}`)
@@ -1189,37 +1216,24 @@ export function stagedCookiesFilePath(dataDir: string, profileId: string): strin
 }
 
 interface StagedCookieEnvelope {
-  version: 1;
+  version: 1 | 2;
   encrypted: boolean;
   createdAt: string;
   payload?: string;
   cookies?: CdpCookieParam[];
+  origins?: LoginStateOriginEntry[];
+  replace?: boolean;
 }
 
-export async function writeStagedCookies(
+async function writeStagedEnvelopeAtomic(
   dataDir: string,
   profileId: string,
-  cookies: readonly CdpCookieParam[],
-  cipher?: StagedCookieCipher | null
+  envelope: StagedCookieEnvelope
 ): Promise<string> {
   const filePath = stagedCookiesFilePath(dataDir, profileId);
   const dirPath = path.dirname(filePath);
   await fs.mkdir(dirPath, { recursive: true, mode: 0o700 });
-
-  const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
-  const envelope: StagedCookieEnvelope = canEncrypt
-    ? {
-        version: 1,
-        encrypted: true,
-        createdAt: new Date().toISOString(),
-        payload: cipher!.encryptString(JSON.stringify(cookies)).toString("base64")
-      }
-    : {
-        version: 1,
-        encrypted: false,
-        createdAt: new Date().toISOString(),
-        cookies: [...cookies]
-      };
+  await fs.chmod(dirPath, 0o700).catch(() => undefined);
 
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
   const serialized = `${JSON.stringify(envelope, null, 2)}\n`;
@@ -1234,11 +1248,81 @@ export async function writeStagedCookies(
   return filePath;
 }
 
-export async function readStagedCookies(
+export async function writeStagedCookies(
   dataDir: string,
   profileId: string,
-  cipher?: StagedCookieCipher | null
-): Promise<CdpCookieParam[] | null> {
+  cookies: readonly CdpCookieParam[],
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<string> {
+  const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
+  if (options.requireEncryption && !canEncrypt) {
+    throw new ProfileManagerError(
+      "禁止以明文暂存 Cookies：加密器不可用。",
+      "STAGED_COOKIES_ENCRYPTION_REQUIRED"
+    );
+  }
+  const envelope: StagedCookieEnvelope = canEncrypt
+    ? {
+        version: 1,
+        encrypted: true,
+        createdAt: new Date().toISOString(),
+        payload: cipher!.encryptString(JSON.stringify(cookies)).toString("base64")
+      }
+    : {
+        version: 1,
+        encrypted: false,
+        createdAt: new Date().toISOString(),
+        cookies: [...cookies]
+      };
+
+  return writeStagedEnvelopeAtomic(dataDir, profileId, envelope);
+}
+
+export async function writeStagedLoginState(
+  dataDir: string,
+  profileId: string,
+  state: StagedLoginState,
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<string> {
+  const normalized: StagedLoginState = {
+    cookies: [...state.cookies],
+    origins: Array.isArray(state.origins) ? state.origins : [],
+    ...(state.replace ? { replace: true } : {})
+  };
+  const canEncrypt = Boolean(cipher && cipher.isEncryptionAvailable());
+  if (options.requireEncryption && !canEncrypt) {
+    throw new ProfileManagerError(
+      "禁止以明文暂存登录态数据：加密器不可用。",
+      "STAGED_COOKIES_ENCRYPTION_REQUIRED"
+    );
+  }
+  const envelope: StagedCookieEnvelope = canEncrypt
+    ? {
+        version: 2,
+        encrypted: true,
+        createdAt: new Date().toISOString(),
+        payload: cipher!.encryptString(JSON.stringify(normalized)).toString("base64")
+      }
+    : {
+        version: 2,
+        encrypted: false,
+        createdAt: new Date().toISOString(),
+        cookies: normalized.cookies,
+        origins: normalized.origins,
+        ...(normalized.replace ? { replace: true } : {})
+      };
+
+  return writeStagedEnvelopeAtomic(dataDir, profileId, envelope);
+}
+
+export async function readStagedLoginState(
+  dataDir: string,
+  profileId: string,
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<StagedLoginState | null> {
   const filePath = stagedCookiesFilePath(dataDir, profileId);
   let raw: string;
   try {
@@ -1251,8 +1335,15 @@ export async function readStagedCookies(
   }
 
   const parsed = JSON.parse(raw) as Partial<StagedCookieEnvelope>;
-  if (!isRecord(parsed) || parsed.version !== 1) {
+  if (!isRecord(parsed) || (parsed.version !== 1 && parsed.version !== 2)) {
     throw new ProfileManagerError("暂存的 Cookies 格式无效。", "INVALID_STAGED_COOKIES");
+  }
+
+  if (options.requireEncryption && parsed.encrypted !== true) {
+    throw new ProfileManagerError(
+      "拒绝读取明文暂存的 Cookies（当前模式要求加密存储）。",
+      "STAGED_COOKIES_PLAINTEXT_FORBIDDEN"
+    );
   }
 
   if (parsed.encrypted === true) {
@@ -1260,27 +1351,76 @@ export async function readStagedCookies(
       throw new ProfileManagerError("无法解密暂存的 Cookies（safeStorage 不可用）。", "STAGED_COOKIES_DECRYPT_UNAVAILABLE");
     }
     const decrypted = cipher.decryptString(Buffer.from(parsed.payload, "base64"));
-    const cookies = JSON.parse(decrypted) as unknown;
-    return Array.isArray(cookies) ? (cookies as CdpCookieParam[]) : [];
+    const payload = JSON.parse(decrypted) as unknown;
+    if (parsed.version === 1) {
+      return {
+        cookies: Array.isArray(payload) ? (payload as CdpCookieParam[]) : [],
+        origins: []
+      };
+    }
+    if (isRecord(payload)) {
+      return {
+        cookies: Array.isArray(payload.cookies) ? (payload.cookies as CdpCookieParam[]) : [],
+        origins: Array.isArray(payload.origins) ? (payload.origins as LoginStateOriginEntry[]) : [],
+        ...(payload.replace === true ? { replace: true } : {})
+      };
+    }
+    return { cookies: [], origins: [] };
   }
 
-  return Array.isArray(parsed.cookies) ? (parsed.cookies as CdpCookieParam[]) : [];
+  return {
+    cookies: Array.isArray(parsed.cookies) ? (parsed.cookies as CdpCookieParam[]) : [],
+    origins: Array.isArray(parsed.origins) ? (parsed.origins as LoginStateOriginEntry[]) : [],
+    ...(parsed.replace === true ? { replace: true } : {})
+  };
+}
+
+export async function readStagedCookies(
+  dataDir: string,
+  profileId: string,
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<CdpCookieParam[] | null> {
+  const state = await readStagedLoginState(dataDir, profileId, cipher, options);
+  return state ? state.cookies : null;
+}
+
+export async function consumeStagedLoginState(
+  dataDir: string,
+  profileId: string,
+  apply: (state: StagedLoginState) => Promise<void>,
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
+): Promise<{ cookies: number; origins: number }> {
+  const filePath = stagedCookiesFilePath(dataDir, profileId);
+  const state = await readStagedLoginState(dataDir, profileId, cipher, options);
+  if (state === null) {
+    return { cookies: 0, origins: 0 };
+  }
+  if (state.cookies.length > 0 || state.origins.length > 0 || state.replace === true) {
+    await apply(state);
+  }
+  await fs.rm(filePath, { force: true });
+  return { cookies: state.cookies.length, origins: state.origins.length };
 }
 
 export async function consumeStagedCookies(
   dataDir: string,
   profileId: string,
   inject: (cookies: CdpCookieParam[]) => Promise<void>,
-  cipher?: StagedCookieCipher | null
+  cipher?: StagedCookieCipher | null,
+  options: StagedCookieIoOptions = {}
 ): Promise<number> {
-  const filePath = stagedCookiesFilePath(dataDir, profileId);
-  const cookies = await readStagedCookies(dataDir, profileId, cipher);
-  if (cookies === null) {
-    return 0;
-  }
-  if (cookies.length > 0) {
-    await inject(cookies);
-  }
-  await fs.rm(filePath, { force: true });
-  return cookies.length;
+  const result = await consumeStagedLoginState(
+    dataDir,
+    profileId,
+    async (state) => {
+      if (state.cookies.length > 0) {
+        await inject(state.cookies);
+      }
+    },
+    cipher,
+    options
+  );
+  return result.cookies;
 }

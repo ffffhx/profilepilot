@@ -102,6 +102,8 @@ export function profileCliHelpText(): string {
   ppilot browser profile import <原生名称|ID>|--all [--name <前缀>] [--base-port <端口>] [--include-extensions] [--launch] [--dry-run] [--json]
   ppilot browser profile sync <源名称|ID> <目标名称|ID> [--all] [--include-extensions] [--only-extensions] [--include-google] [--launch] [--dry-run] [--json]
   ppilot browser profile account-sync <源名称|ID> <目标名称|ID> [...]
+  ppilot browser profile state export [<源名称|ID>] --out <文件> [--domains <d1,d2>] [--include-google] [--passphrase-stdin|--passphrase-env <VAR>] [--cdp <端口>] [--json]
+  ppilot browser profile state import <目标名称|ID> --in <文件> [--replace] [--launch] [--shred-input] [--passphrase-stdin|--passphrase-env <VAR>] [--json]
   ppilot browser profile rename <名称|ID> <新名称> [--json]
   ppilot browser profile configure <名称|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--background] [--json]
@@ -164,6 +166,7 @@ export function topLevelCliHelpText(version: string): string {
   ppilot browser profile clone <源名称|ID> [--name <前缀>] [--count <1-20>] [--base-port <端口>] [--include-extensions] [--launch] [--dry-run] [--json]
   ppilot browser profile import <原生名称|ID>|--all [--name <前缀>] [--base-port <端口>] [--include-extensions] [--launch] [--dry-run] [--json]
   ppilot browser profile sync <源名称|ID> <目标名称|ID> [--all] [--include-extensions] [--only-extensions] [--include-google] [--launch] [--dry-run] [--json]
+  ppilot browser profile state <export|import> --help                         跨机加密登录态包导出与导入（scrypt + AES-256-GCM，零明文落盘）
   ppilot browser profile rename <名称|ID> <新名称> [--json]
   ppilot browser profile configure <名称|ID> --hide-automation <on|off> [--json]
   ppilot browser profile start <名称|ID> [--cdp [端口]] [--background] [--json]

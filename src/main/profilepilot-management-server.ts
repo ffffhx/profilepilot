@@ -151,7 +151,10 @@ export async function startProfilePilotManagementServer(
         const { command } = JSON.parse(line);
         const follow = command?.action === "phone" && command.method === "follow-command";
         const isInstructions = typeof command?.action === "string" && command.action.startsWith("settings.instructions.");
-        const maxRequestBytes = isInstructions ? PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
+        const isStateStage = command?.action === "profile.state.stage";
+        const maxRequestBytes = isStateStage
+          ? 8 * 1024 * 1024
+          : isInstructions ? PROFILEPILOT_INSTRUCTIONS_MAX_MESSAGE_BYTES : PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES;
         if (!follow && Buffer.byteLength(line, "utf8") > maxRequestBytes) {
           writeResponse(socket, errorResponse("unknown", "MANAGEMENT_REQUEST_TOO_LARGE", "管理请求超过大小限制。")); return;
         }
@@ -340,7 +343,7 @@ async function handleRequestLine(
       ...(error instanceof WirelessFailure ? { wireless: error.details.wireless } : {}),
       // Task, phone, mobile, settings instruction, and native bridge errors can contain model text,
       // user answers, instruction content, or pairing credentials. Diagnostic logs only record the error code.
-      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action === "mobile" || request.command.action.startsWith("browser.native.") || isSettingsRedactedErrorAction(request.command.action) ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
+      ...(request.command.action.startsWith("task.") || request.command.action.startsWith("schedule.") || request.command.action.startsWith("review.") || request.command.action.startsWith("material.") || request.command.action.startsWith("template.") || request.command.action === "phone" || request.command.action === "mobile" || request.command.action.startsWith("browser.native.") || request.command.action === "profile.state.stage" || isSettingsRedactedErrorAction(request.command.action) ? {} : { error: scrubProxySecretsInText(typeof candidate?.message === "string" ? candidate.message : String(error)) })
     });
     return responseFromError(id, error);
   } finally {
@@ -432,6 +435,15 @@ function managementCommandMetadata(command: ProfilePilotManagementCommand): Reco
       include_extensions: command.includeExtensions === true,
       only_extensions: command.onlyExtensions === true,
       include_google: command.includeGoogleLogin === true
+    };
+  }
+  if (command.action === "profile.state.stage") {
+    return {
+      action: command.action,
+      profile_selector: command.selector,
+      cookie_count: Array.isArray(command.cookies) ? command.cookies.length : 0,
+      origin_count: Array.isArray(command.origins) ? command.origins.length : 0,
+      replace: command.replace === true
     };
   }
   if (isProfileAdvancedAction(command.action)) {

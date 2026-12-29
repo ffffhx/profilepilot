@@ -3,7 +3,52 @@ import { randomUUID } from "node:crypto";
 import { existsSync, promises as fs, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import packageMetadata from "../../package.json";
-import type { BrowserKind, Registry, StoredProfile } from "../shared/types";
+import {
+  googleLoginIncluded,
+  googleLoginSkipped,
+  isGoogleLoginCookie,
+  loginProgress,
+  type LoginNotice
+} from "../shared/login-notice";
+import type {
+  AccountSyncCopiedItem,
+  AccountSyncDiffResult,
+  AccountSyncRecord,
+  AccountSyncRequest,
+  AccountSyncResult,
+  AccountSyncSkippedItem,
+  AppState,
+  BrowserKind,
+  ClonedProfileInfo,
+  CloneProfilesRequest,
+  CloneProfilesResult,
+  PublicProfile,
+  Registry,
+  StoredProfile
+} from "../shared/types";
+import {
+  accountSyncCopySpecs,
+  accountSyncDataScore,
+  accountSyncRecordKey,
+  applyAccountSyncRecordBaseline,
+  assertAccountSyncDiskSpace,
+  collectAccountSyncPathStats,
+  consumeStagedLoginState,
+  copyAccountSyncPath,
+  inspectAccountLocalStateDiff,
+  inspectAccountSyncPathDiff,
+  mergeAccountLocalStateValues,
+  prepareAccountSyncPreferences,
+  recoverInterruptedAccountSyncArtifactsForProfile,
+  shouldApplyAccountDiffItem,
+  snapshotAccountSyncExtensionPreferences,
+  snapshotAccountSyncSourceFingerprints,
+  stagedCookiesFilePath,
+  summarizeAccountSyncDiff,
+  writeStagedLoginState,
+  type StagedCookieCipher,
+  type StagedLoginState
+} from "./account-sync";
 import { writeAgentBrowserRuntimeProfilesSync, type AgentBrowserRuntimeProfile } from "./agent-browser-lease";
 import {
   browserGatewayRoot,
@@ -14,12 +59,14 @@ import {
 } from "./browser-gateway-client";
 import type { GatewayProfileBinding } from "./browser-gateway-control";
 import { findAvailableCdpPort, isPortAvailable, normalizeCdpPortInput, waitForCdp } from "./cdp-client";
+import { exportLoginStateOverCdp, injectLoginStateOverCdp } from "./cdp-login-state";
 import {
   browserKindDisplayName,
   buildLinuxChromeLaunchArgs,
   cleanStaleSingletonLocks,
   makeIsolatedProfileId,
   makeNativeProfileId,
+  nativeChromeUserDataDir,
   normalizeBrowserKind,
   parseProfileId,
   resolveBrowserExecutable,
@@ -31,13 +78,20 @@ import {
 import { DefaultTargetStore } from "./default-targets";
 import {
   defaultDataDir,
+  exists,
   makeSlug,
   normalizeProfile,
   normalizeProfileName,
+  normalizeSafeRelativePath,
   readJsonFile,
   sleep,
   writeJsonFileAtomic
 } from "./fs-util";
+import type { AccountSyncCopyPlan, AccountSyncDataLocation } from "./internal-types";
+import { createLinuxStagedCookieCipher } from "./linux-staged-cookie-cipher";
+import { executeProfileClone, executeProfileImport, executeProfileSync } from "./profile-clone-sync-commands";
+import { executeProfileFleetCommand } from "./profile-fleet-commands";
+import type { ManagementProfileManager, ProfileManagementContext } from "./profile-management-commands";
 import { ProfileManagerError } from "./profile-manager-error";
 import { resolveProfilePilotHomeDir } from "./profilepilot-home";
 import {
@@ -46,11 +100,24 @@ import {
   type ProfilePilotManagementResponse
 } from "./profilepilot-management-protocol";
 
+const COOKIE_RELATIVE_PATHS = new Set<string>([
+  "Cookies",
+  "Cookies-journal",
+  "Cookies-wal",
+  path.join("Network", "Cookies"),
+  path.join("Network", "Cookies-journal"),
+  path.join("Network", "Cookies-wal")
+]);
+
+const LINUX_NATIVE_KEYRING_WARNING =
+  "Linux 桌面原生 Chrome（native:*）的 Cookie 可能由 GNOME Keyring / KWallet（v11）加密，直接复制目录到隔离/无头 Profile 时可能无法跨密钥环解密。若目标站点未保持登录，请在已运行的浏览器上使用 ppilot browser profile state export 导出加密登录态包导入，或在目标 Profile 中直接登录。";
+
 export interface HeadlessServiceOptions {
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   dataDir?: string;
+  cookieCipher?: StagedCookieCipher;
 }
 
 interface XvfbRecord {
@@ -102,7 +169,12 @@ export function supportsHeadlessManagementCommand(command: ProfilePilotManagemen
     command.action === "profile.configure" ||
     command.action === "profile.start" ||
     command.action === "profile.stop" ||
-    command.action === "profile.delete"
+    command.action === "profile.delete" ||
+    command.action === "profile.clone" ||
+    command.action === "profile.import" ||
+    command.action === "profile.sync" ||
+    command.action === "profile.sync_diff" ||
+    command.action === "profile.state.stage"
   );
 }
 
@@ -113,6 +185,7 @@ export class HeadlessProfileService {
   private readonly profilesDir: string;
   private readonly registryPath: string;
   private readonly effectivePlatform: NodeJS.Platform;
+  private readonly cookieCipher: StagedCookieCipher;
 
   constructor(options: HeadlessServiceOptions = {}) {
     this.env = options.env || process.env;
@@ -131,6 +204,13 @@ export class HeadlessProfileService {
       (this.env.PROFILEPILOT_HEADLESS_MODE === "1" || this.env.PROFILEPILOT_HEADLESS_MODE === "true"
         ? "linux"
         : process.platform);
+    this.cookieCipher =
+      options.cookieCipher ??
+      createLinuxStagedCookieCipher({
+        homeDir: this.homeDir,
+        env: this.env,
+        platform: this.effectivePlatform
+      });
   }
 
   async execute(command: ProfilePilotManagementCommand): Promise<ProfilePilotManagementResponse> {
@@ -288,6 +368,9 @@ export class HeadlessProfileService {
             "PROFILE_CDP_PORT_MISMATCH"
           );
         }
+        if (target.cdp_port !== null) {
+          await this.consumeStagedStateOverCdp(target.id, target.cdp_port);
+        }
         return { changed: false, profile: target };
       }
 
@@ -395,6 +478,8 @@ export class HeadlessProfileService {
       await this.saveRegistry(registry);
       await this.syncRuntimeProfiles(registry);
 
+      await this.consumeStagedStateOverCdp(makeIsolatedProfileId(stored.id), cdpPort);
+
       const after = await this.collectProfiles();
       const startedView = this.resolveProfileView(after.profiles, target.id);
       return {
@@ -454,6 +539,7 @@ export class HeadlessProfileService {
       await this.saveRegistry(registry);
       const profilePath = path.join(this.profilesDir, stored.dirName);
       await fs.rm(profilePath, { recursive: true, force: true });
+      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
       const defaults = new DefaultTargetStore(this.dataDir);
       if (defaults.profile()?.id === target.id) {
         defaults.setProfile(null);
@@ -468,7 +554,702 @@ export class HeadlessProfileService {
       };
     }
 
+    if (command.action === "profile.clone") {
+      return executeProfileClone(command, this.createManagementContext(), this.effectivePlatform);
+    }
+
+    if (command.action === "profile.import") {
+      return executeProfileImport(command, this.createManagementContext(), this.effectivePlatform);
+    }
+
+    if (command.action === "profile.sync") {
+      return executeProfileSync(command, this.createManagementContext(), this.effectivePlatform);
+    }
+
+    if (command.action === "profile.sync_diff") {
+      return executeProfileFleetCommand(command, this.createManagementContext());
+    }
+
+    if (command.action === "profile.state.stage") {
+      const { profiles } = await this.collectProfiles();
+      const target = this.resolveProfileView(profiles, command.selector);
+      this.assertManageable(target);
+      const staged = await this.stageLoginState(target.id, {
+        cookies: Array.isArray(command.cookies) ? command.cookies : [],
+        origins: Array.isArray(command.origins) ? command.origins : [],
+        ...(command.replace === true ? { replace: true } : {})
+      });
+      const after = await this.collectProfiles();
+      return {
+        profile: this.resolveProfileView(after.profiles, target.id),
+        ...staged
+      };
+    }
+
     throw new ProfileManagerError("无头 Linux 模式下不支持此管理命令。", "MANAGEMENT_COMMAND_UNSUPPORTED");
+  }
+
+  private async consumeStagedStateOverCdp(profileId: string, cdpPort: number): Promise<{ cookies: number; origins: number }> {
+    return consumeStagedLoginState(
+      this.dataDir,
+      profileId,
+      async (state) => {
+        await injectLoginStateOverCdp(cdpPort, state, { homeDir: this.homeDir });
+      },
+      this.cookieCipher,
+      { requireEncryption: true }
+    );
+  }
+
+  async stageLoginState(
+    profileId: string,
+    stagedState: StagedLoginState
+  ): Promise<{
+    deliveryMode: "live_cdp" | "staged_encrypted";
+    cookiesApplied: number;
+    originsApplied: number;
+    originsSkipped: string[];
+  }> {
+    const { profiles } = await this.collectProfiles();
+    const target = this.resolveProfileView(profiles, profileId);
+    this.assertManageable(target);
+
+    if (target.running) {
+      if (target.cdp_port === null) {
+        throw new ProfileManagerError(
+          `Profile“${target.name}”正在运行但未开启 CDP，无法直接注入登录态。`,
+          "PROFILE_CDP_REQUIRED"
+        );
+      }
+      const injected = await injectLoginStateOverCdp(target.cdp_port, stagedState, { homeDir: this.homeDir });
+      await fs.rm(stagedCookiesFilePath(this.dataDir, target.id), { force: true }).catch(() => undefined);
+      return {
+        deliveryMode: "live_cdp",
+        cookiesApplied: injected.cookiesApplied,
+        originsApplied: injected.originsApplied,
+        originsSkipped: injected.originsSkipped
+      };
+    }
+
+    await writeStagedLoginState(this.dataDir, target.id, stagedState, this.cookieCipher, {
+      requireEncryption: true
+    });
+    return {
+      deliveryMode: "staged_encrypted",
+      cookiesApplied: 0,
+      originsApplied: 0,
+      originsSkipped: []
+    };
+  }
+
+  private createManagementContext(): ProfileManagementContext {
+    return {
+      profileManager: this.createManagementProfileManager(),
+      platform: this.effectivePlatform
+    };
+  }
+
+  private createManagementProfileManager(): ManagementProfileManager {
+    return {
+      getState: () => this.getAppState(),
+      setDefaultProfile: async (profileId) => {
+        await this.dispatch({ action: "profile.default", selector: profileId });
+      },
+      createProfile: async (input) => {
+        const name = typeof input === "string" ? input : input.name;
+        const browserKind = typeof input === "string" ? undefined : input.browserKind;
+        return this.createStoredProfile(name, browserKind);
+      },
+      renameProfile: async (profileId, name) => {
+        await this.dispatch({ action: "profile.rename", selector: profileId, name });
+      },
+      configureProfileBrowser: async (profileId, hideAutomation) => {
+        await this.dispatch({ action: "profile.configure", selector: profileId, hideAutomation });
+      },
+      launchProfile: async (profileId) => {
+        await this.dispatch({ action: "profile.start", selector: profileId, cdp: true });
+      },
+      launchProfileWithCdp: async (profileId, portInput) => {
+        await this.dispatch({
+          action: "profile.start",
+          selector: profileId,
+          cdp: true,
+          ...(portInput !== null && portInput !== undefined ? { cdpPort: portInput } : {})
+        });
+      },
+      closeProfile: async (profileId) => {
+        await this.dispatch({ action: "profile.stop", selector: profileId });
+      },
+      deleteProfile: async (profileId) => {
+        const stateBefore = await this.getAppState();
+        const deletedProfile = stateBefore.profiles.find((p) => p.id === profileId);
+        await this.dispatch({ action: "profile.delete", selector: profileId, confirmed: true });
+        const stateAfter = await this.getAppState();
+        if (!deletedProfile) {
+          throw new ProfileManagerError(`没有找到 Profile“${profileId}”。`, "PROFILE_NOT_FOUND");
+        }
+        return { deletedProfile, trashPath: null, state: stateAfter };
+      },
+      cloneProfiles: (request) => this.cloneProfiles(request),
+      inspectAccountSyncDiff: (request) => this.inspectAccountSyncDiff(request),
+      syncAccount: (request) => this.syncAccount(request),
+      stageLoginState: (profileId, state) => this.stageLoginState(profileId, state)
+    };
+  }
+
+  private async getAppState(): Promise<AppState> {
+    const registry = await this.loadRegistry();
+    const { profiles: views, defaultProfile } = await this.collectProfiles();
+    const cloneCounts = new Map<string, number>();
+    const storedById = new Map<string, StoredProfile>();
+    for (const stored of registry.profiles) {
+      storedById.set(makeIsolatedProfileId(stored.id), stored);
+      if (stored.clonedFromProfileId) {
+        cloneCounts.set(stored.clonedFromProfileId, (cloneCounts.get(stored.clonedFromProfileId) || 0) + 1);
+      }
+    }
+
+    const nameById = new Map<string, string>();
+    for (const view of views) {
+      nameById.set(view.id, view.name);
+    }
+
+    const publicProfiles: PublicProfile[] = views.map((view) => {
+      const stored = storedById.get(view.id);
+      const userDataDir = view.source === "native" ? nativeChromeUserDataDir() : view.path;
+      const profileDataPath = view.source === "native" ? view.path : path.join(view.path, "Default");
+      const clonedFromId = stored?.clonedFromProfileId ?? null;
+      return {
+        id: view.id,
+        name: view.name,
+        source: view.source,
+        browserKind: view.browser_kind,
+        dirName: view.dir_name,
+        path: view.path,
+        userDataDir,
+        profileDataPath,
+        createdAt: view.created_at,
+        lastLaunchedAt: view.last_launched_at,
+        userName: null,
+        isDefault: view.source === "native" && view.dir_name === "Default",
+        deletable: view.manageable,
+        running: view.running,
+        windowActivation: "not_running",
+        pids: [],
+        cdpPort: view.cdp_port,
+        cdpUrl: view.cdp_port ? `http://127.0.0.1:${view.cdp_port}` : null,
+        fixedCdpPort: view.fixed_cdp_port,
+        bifrostProxy: null,
+        upstreamProxy: null,
+        directConnection: false,
+        listeningPorts: view.cdp_port ? [view.cdp_port] : [],
+        pinnedToMini: false,
+        quickLaunchShortcut: null,
+        clonedFromProfileId: clonedFromId,
+        clonedFromName: clonedFromId ? nameById.get(clonedFromId) ?? null : null,
+        cloneCount: cloneCounts.get(view.id) ?? 0,
+        projectTag: stored?.projectTag ?? null,
+        agentAccessDisabled: view.agent_access === "blocked",
+        hideAutomation: view.hide_automation,
+        cdpClients: [],
+        gatewayControl: null,
+        agentBrowserOccupancy: null,
+        livePrimaryUrl: null,
+        liveTabCount: null,
+        cdpContention: null,
+        agentActivity: null
+      };
+    });
+
+    const accountSyncRecords = Object.values(registry.accountSyncRecords || {});
+    const runningProfiles = publicProfiles.filter((p) => p.running);
+    const nativeCount = publicProfiles.filter((p) => p.source === "native").length;
+    const isolatedCount = publicProfiles.filter((p) => p.source === "isolated").length;
+    return {
+      defaultProfile,
+      platform: this.effectivePlatform,
+      appTitle: "ProfilePilot",
+      dataDir: this.dataDir,
+      profilesDir: this.profilesDir,
+      profiles: publicProfiles,
+      nativeProfileCount: nativeCount,
+      isolatedProfileCount: isolatedCount,
+      nativeChromeProfiles: [],
+      runningProfiles,
+      currentProfile: runningProfiles[0] ?? null,
+      chromeLauncher: resolveBrowserExecutable("chrome", this.env, this.effectivePlatform) || "",
+      accountSyncRecords,
+      externalInstances: [],
+      miniProfileIds: [],
+      miniProfileOrder: [],
+      mainProfileOrder: [],
+      agentOverlayEnabled: false,
+      shellIntegration: {
+        supported: false,
+        installed: false,
+        managed: false,
+        path: "",
+        error: null
+      }
+    };
+  }
+
+  private async createStoredProfile(
+    rawName: string,
+    rawBrowserKind?: BrowserKind,
+    cloneMeta?: { clonedFromProfileId: string; fixedCdpPort?: number }
+  ): Promise<StoredProfile> {
+    const name = normalizeProfileName(rawName);
+    const browserKind = normalizeBrowserKind(rawBrowserKind);
+    await fs.mkdir(this.profilesDir, { recursive: true });
+    const registry = await this.loadRegistry();
+    const id = randomUUID();
+    const dirName = `${makeSlug(name)}-${id.slice(0, 8)}`;
+    const profilePath = path.join(this.profilesDir, dirName);
+    const stored: StoredProfile = {
+      id,
+      name,
+      dirName,
+      browserKind,
+      createdAt: new Date().toISOString(),
+      lastLaunchedAt: null,
+      ...(cloneMeta?.fixedCdpPort ? { fixedCdpPort: cloneMeta.fixedCdpPort } : {}),
+      ...(cloneMeta?.clonedFromProfileId ? { clonedFromProfileId: cloneMeta.clonedFromProfileId } : {})
+    };
+    await fs.mkdir(profilePath, { recursive: false });
+    try {
+      registry.profiles.push(stored);
+      await this.saveRegistry(registry);
+    } catch (error) {
+      await fs.rm(profilePath, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
+    }
+    await this.syncRuntimeProfiles(registry);
+    return stored;
+  }
+
+  private async resolveAccountSyncLocation(
+    profile: PublicProfile,
+    ensureProfilePath: boolean
+  ): Promise<AccountSyncDataLocation> {
+    if (profile.source === "native") {
+      return {
+        userDataPath: nativeChromeUserDataDir(),
+        profilePath: profile.path,
+        profileDirName: profile.dirName
+      };
+    }
+
+    const rootPath = profile.path;
+    const defaultProfilePath = path.join(rootPath, "Default");
+    const rootScore = await accountSyncDataScore(rootPath);
+    const defaultScore = await accountSyncDataScore(defaultProfilePath);
+    const profilePath = defaultScore > 0 || rootScore === 0 ? defaultProfilePath : rootPath;
+
+    if (ensureProfilePath) {
+      await fs.mkdir(profilePath, { recursive: true });
+    }
+
+    const relativeDir = path.relative(rootPath, profilePath);
+    const profileDirName =
+      !relativeDir || relativeDir === "." || relativeDir.startsWith("..") ? "Default" : path.basename(profilePath);
+    return {
+      userDataPath: rootPath,
+      profilePath,
+      profileDirName
+    };
+  }
+
+  async inspectAccountSyncDiff(request: AccountSyncRequest): Promise<AccountSyncDiffResult> {
+    const sourceProfileId = String(request.sourceProfileId || "");
+    const targetProfileId = String(request.targetProfileId || "");
+    if (!sourceProfileId || !targetProfileId || sourceProfileId === targetProfileId) {
+      throw new ProfileManagerError("请选择两个不同的 Profile 进行账号同步。", "INVALID_ACCOUNT_SYNC_PROFILES");
+    }
+
+    const state = await this.getAppState();
+    const sourceProfile = state.profiles.find((p) => p.id === sourceProfileId);
+    const targetProfile = state.profiles.find((p) => p.id === targetProfileId);
+    if (!sourceProfile || !targetProfile) {
+      throw new ProfileManagerError("没有找到源 Profile 或目标 Profile。", "PROFILE_NOT_FOUND");
+    }
+
+    const sourceLocation = await this.resolveAccountSyncLocation(sourceProfile, false);
+    const targetLocation = await this.resolveAccountSyncLocation(targetProfile, false);
+    const accountSyncRecord =
+      request.onlyChanged !== false
+        ? state.accountSyncRecords.find(
+            (record) => record.sourceProfileId === sourceProfileId && record.targetProfileId === targetProfileId
+          ) || null
+        : null;
+
+    const fileItems = await Promise.all(
+      accountSyncCopySpecs().map((spec) => inspectAccountSyncPathDiff(sourceLocation, targetLocation, spec))
+    );
+    const localStateItem = await inspectAccountLocalStateDiff(sourceLocation, targetLocation);
+    const items = accountSyncRecord
+      ? await applyAccountSyncRecordBaseline([...fileItems, localStateItem], sourceLocation, accountSyncRecord)
+      : [...fileItems, localStateItem];
+
+    return {
+      sourceProfileId,
+      targetProfileId,
+      items,
+      summary: summarizeAccountSyncDiff(items)
+    };
+  }
+
+  async syncAccount(
+    request: AccountSyncRequest,
+    executionOptions: { skipGoogleLogin?: boolean } = {}
+  ): Promise<AccountSyncResult> {
+    const sourceProfileId = String(request.sourceProfileId || "");
+    const targetProfileId = String(request.targetProfileId || "");
+    const launchTarget = Boolean(request.launchTarget);
+    const onlyChanged = request.onlyChanged !== false;
+
+    if (!sourceProfileId || !targetProfileId || sourceProfileId === targetProfileId) {
+      throw new ProfileManagerError("请选择两个不同的 Profile 进行账号同步。", "INVALID_ACCOUNT_SYNC_PROFILES");
+    }
+
+    const state = await this.getAppState();
+    const sourceProfile = state.profiles.find((p) => p.id === sourceProfileId);
+    const targetProfile = state.profiles.find((p) => p.id === targetProfileId);
+    if (!sourceProfile || !targetProfile) {
+      throw new ProfileManagerError("没有找到源 Profile 或目标 Profile。", "PROFILE_NOT_FOUND");
+    }
+    if (targetProfile.source !== "isolated") {
+      throw new ProfileManagerError(
+        "只允许向 ProfilePilot 独立 Profile 同步账号数据。",
+        "PROFILE_CLI_MANAGED_ONLY"
+      );
+    }
+
+    const skipGoogle = Boolean(executionOptions.skipGoogleLogin) || request.includeGoogleLogin !== true;
+    const isLinuxNativeSource = this.effectivePlatform === "linux" && sourceProfile.source === "native";
+
+    let protocolExport: {
+      cookies: StagedLoginState["cookies"];
+      origins: StagedLoginState["origins"];
+      excludedGoogleCount: number;
+      excludedGoogleOriginCount: number;
+      hasGoogleIncluded: boolean;
+    } | null = null;
+
+    if (sourceProfile.running && sourceProfile.cdpPort !== null) {
+      const exported = await exportLoginStateOverCdp(sourceProfile.cdpPort, {
+        homeDir: this.homeDir,
+        includeGoogle: !skipGoogle
+      });
+      const hasGoogleIncluded =
+        !skipGoogle &&
+        (exported.cookies.some((cookie) => isGoogleLoginCookie(cookie)) ||
+          exported.origins.some((entry) => isGoogleLoginCookie({ url: entry.origin })));
+      protocolExport = {
+        cookies: exported.cookies,
+        origins: exported.origins,
+        excludedGoogleCount: exported.excludedGoogleCount,
+        excludedGoogleOriginCount: exported.excludedGoogleOriginCount,
+        hasGoogleIncluded
+      };
+    }
+
+    const buildLoginNotice = (applied: boolean): LoginNotice | undefined => {
+      if (protocolExport) {
+        let notice = loginProgress(applied);
+        if (protocolExport.excludedGoogleCount > 0 || protocolExport.excludedGoogleOriginCount > 0) {
+          notice = googleLoginSkipped(notice, executionOptions.skipGoogleLogin ? "clone" : "sync");
+        } else if (protocolExport.hasGoogleIncluded) {
+          notice = googleLoginIncluded(notice);
+        }
+        return notice;
+      }
+      if (isLinuxNativeSource) {
+        return {
+          status: "unverified",
+          message: `${loginProgress(true).message} ${LINUX_NATIVE_KEYRING_WARNING}`
+        };
+      }
+      return undefined;
+    };
+
+    const sourceLocation = await this.resolveAccountSyncLocation(sourceProfile, false);
+
+    // Running source (CDP) + running target (CDP): hot-inject decrypted cookies + localStorage
+    // directly over CDP without restarting target.
+    if (protocolExport !== null && targetProfile.running && targetProfile.cdpPort !== null) {
+      await injectLoginStateOverCdp(
+        targetProfile.cdpPort,
+        { cookies: protocolExport.cookies, origins: protocolExport.origins },
+        { homeDir: this.homeDir }
+      );
+      await fs.rm(stagedCookiesFilePath(this.dataDir, targetProfile.id), { force: true }).catch(() => undefined);
+
+      const copiedItems: AccountSyncCopiedItem[] = [
+        {
+          label: "协议级登录态同步（CDP Cookies + localStorage）",
+          relativePath: "Protocol / Storage.getCookies"
+        }
+      ];
+      const skippedItems: AccountSyncSkippedItem[] = [];
+      await this.recordAccountSync({
+        sourceProfileId,
+        targetProfileId,
+        syncedAt: new Date().toISOString(),
+        copiedCount: copiedItems.length,
+        skippedCount: skippedItems.length,
+        launchedTarget: false,
+        sourceFingerprints: await snapshotAccountSyncSourceFingerprints(sourceLocation)
+      });
+      const loginNotice = buildLoginNotice(true);
+      return {
+        sourceProfileId,
+        targetProfileId,
+        copiedItems,
+        skippedItems,
+        launchedTarget: false,
+        restoredTargetTabs: 0,
+        ...(loginNotice ? { loginNotice } : {}),
+        state: await this.getAppState()
+      };
+    }
+
+    const accountDiff = await this.inspectAccountSyncDiff(request);
+    const accountDiffByPath = new Map(accountDiff.items.map((item) => [item.relativePath, item]));
+    const hasDiskSourceItems = accountDiff.items.some((item) => item.status !== "source_missing");
+    if (!hasDiskSourceItems && protocolExport === null) {
+      throw new ProfileManagerError("源 Profile 里没有找到可同步的账号数据。", "ACCOUNT_SYNC_SOURCE_EMPTY");
+    }
+
+    if (targetProfile.running) {
+      await this.dispatch({ action: "profile.stop", selector: targetProfile.id });
+    }
+
+    const targetLocation = await this.resolveAccountSyncLocation(targetProfile, true);
+    await recoverInterruptedAccountSyncArtifactsForProfile(targetLocation.profilePath);
+
+    const copiedItems: AccountSyncCopiedItem[] = [];
+    const skippedItems: AccountSyncSkippedItem[] = [];
+    const targetExtensionPreferences = await snapshotAccountSyncExtensionPreferences(targetLocation.profilePath);
+    const copySpecs = accountSyncCopySpecs();
+    const skipCookieFiles = protocolExport !== null;
+    const copyPlans: AccountSyncCopyPlan[] = [];
+
+    for (const [index, spec] of copySpecs.entries()) {
+      if (skipCookieFiles && COOKIE_RELATIVE_PATHS.has(spec.relativePath)) {
+        skippedItems.push({
+          label: spec.label,
+          relativePath: spec.relativePath,
+          reason: "已改用协议级解密 Cookies 同步，跳过原始加密 Cookie 文件"
+        });
+        continue;
+      }
+
+      const sourcePath = path.join(sourceLocation.profilePath, spec.relativePath);
+      const diffItem = accountDiffByPath.get(spec.relativePath) || null;
+      if (diffItem?.status === "source_missing" || !(await exists(sourcePath))) {
+        skippedItems.push({
+          label: spec.label,
+          relativePath: spec.relativePath,
+          reason: diffItem?.reason || "源 Profile 中没有生成，本次无需同步"
+        });
+        continue;
+      }
+
+      if (onlyChanged && diffItem?.status === "same") {
+        skippedItems.push({
+          label: spec.label,
+          relativePath: spec.relativePath,
+          reason: "已一致，本次无需同步"
+        });
+        continue;
+      }
+
+      const targetPath = path.join(targetLocation.profilePath, normalizeSafeRelativePath(spec.relativePath));
+      const stats = await collectAccountSyncPathStats(sourcePath);
+      copyPlans.push({ spec, index, sourcePath, targetPath, stats });
+    }
+
+    await assertAccountSyncDiskSpace(targetLocation.profilePath, copyPlans);
+
+    for (const plan of copyPlans) {
+      await copyAccountSyncPath(
+        plan.sourcePath,
+        plan.targetPath,
+        undefined,
+        undefined,
+        undefined,
+        plan.stats,
+        (stagingPath) => prepareAccountSyncPreferences(stagingPath, plan.spec.relativePath, targetExtensionPreferences)
+      );
+      copiedItems.push({
+        label: plan.spec.label,
+        relativePath: plan.spec.relativePath
+      });
+    }
+
+    const localStateDiff = accountDiffByPath.get("Local State") || null;
+    const shouldMergeLocalState = shouldApplyAccountDiffItem(localStateDiff, onlyChanged);
+    const localStateMerged = shouldMergeLocalState
+      ? await mergeAccountLocalStateValues(sourceLocation, targetLocation)
+      : false;
+    if (localStateMerged || (shouldMergeLocalState && localStateDiff?.status === "target_missing")) {
+      copiedItems.push({
+        label: "浏览器账号状态",
+        relativePath: "Local State"
+      });
+    } else {
+      skippedItems.push({
+        label: "浏览器账号状态",
+        relativePath: "Local State",
+        reason: localStateDiff?.reason || "源 Profile 中没有生成，本次无需同步"
+      });
+    }
+
+    if (protocolExport !== null) {
+      await writeStagedLoginState(
+        this.dataDir,
+        targetProfile.id,
+        { cookies: protocolExport.cookies, origins: protocolExport.origins },
+        this.cookieCipher,
+        { requireEncryption: true }
+      );
+      copiedItems.push({
+        label: "协议级登录态暂存（已加密）",
+        relativePath: "Protocol / Storage.getCookies"
+      });
+    }
+
+    skippedItems.push({
+      label: "插件安装状态",
+      relativePath: "Preferences / Secure Preferences",
+      reason: "账号同步已保留目标 Profile 原有插件状态，未复制源 Profile 的插件安装记录"
+    });
+
+    let launchedTarget = false;
+    let stagedApplied = false;
+    if (launchTarget) {
+      await this.dispatch({ action: "profile.start", selector: targetProfile.id, cdp: true });
+      launchedTarget = true;
+      stagedApplied = protocolExport !== null;
+    }
+
+    await this.recordAccountSync({
+      sourceProfileId,
+      targetProfileId,
+      syncedAt: new Date().toISOString(),
+      copiedCount: copiedItems.length,
+      skippedCount: skippedItems.length,
+      launchedTarget,
+      sourceFingerprints: await snapshotAccountSyncSourceFingerprints(sourceLocation)
+    });
+
+    const loginNotice = buildLoginNotice(stagedApplied);
+    return {
+      sourceProfileId,
+      targetProfileId,
+      copiedItems,
+      skippedItems,
+      launchedTarget,
+      restoredTargetTabs: 0,
+      ...(loginNotice ? { loginNotice } : {}),
+      state: await this.getAppState()
+    };
+  }
+
+  async cloneProfiles(request: CloneProfilesRequest): Promise<CloneProfilesResult> {
+    const sourceProfileId = String(request.sourceProfileId || "");
+    const count = Math.floor(Number(request.count));
+    if (!Number.isInteger(count) || count < 1 || count > 20) {
+      throw new ProfileManagerError("副本份数必须是 1-20 之间的整数。", "INVALID_CLONE_COUNT");
+    }
+    if (request.includeExtensions === true) {
+      throw new ProfileManagerError(
+        "无头 Linux 模式暂不支持插件迁移（--include-extensions）。请省略该参数后重试。",
+        "HEADLESS_EXTENSIONS_UNSUPPORTED"
+      );
+    }
+    const launchAfter = Boolean(request.launchAfter);
+
+    const state = await this.getAppState();
+    const source = state.profiles.find((p) => p.id === sourceProfileId);
+    if (!source) {
+      throw new ProfileManagerError("没有找到作为模板或副本来源的 Profile。", "PROFILE_NOT_FOUND");
+    }
+
+    const prefix = normalizeProfileName(request.namePrefix || source.name).slice(0, 70);
+    let nextPortSeed = normalizeCdpPortInput(request.basePort) ?? 9223;
+    const usedNames = new Set(state.profiles.map((p) => p.name));
+    const created: ClonedProfileInfo[] = [];
+
+    for (let i = 0; i < count; i += 1) {
+      let n = 1;
+      let name = `${prefix}-${n}`;
+      while (usedNames.has(name)) {
+        n += 1;
+        name = `${prefix}-${n}`;
+      }
+      usedNames.add(name);
+
+      const registry = await this.loadRegistry();
+      const reserved = new Set<number>();
+      for (const candidate of registry.profiles) {
+        if (candidate.fixedCdpPort) reserved.add(candidate.fixedCdpPort);
+      }
+      const port = await this.pickFreeUnreservedPort(nextPortSeed, reserved);
+      nextPortSeed = port + 1;
+
+      const createdProfile = await this.createStoredProfile(name, normalizeBrowserKind(source.browserKind), {
+        clonedFromProfileId: source.id,
+        fixedCdpPort: port
+      });
+      const targetId = makeIsolatedProfileId(createdProfile.id);
+
+      try {
+        const sync = await this.syncAccount(
+          { sourceProfileId: source.id, targetProfileId: targetId, launchTarget: false, onlyChanged: false },
+          { skipGoogleLogin: true }
+        );
+        let launched = false;
+        let loginNotice = sync.loginNotice;
+        if (launchAfter) {
+          await this.dispatch({ action: "profile.start", selector: targetId, cdp: true, cdpPort: port });
+          launched = true;
+          if (loginNotice && loginNotice.status === "pending") {
+            const refreshed = loginProgress(true);
+            loginNotice = loginNotice.googleSkipped
+              ? googleLoginSkipped(refreshed, "clone")
+              : loginNotice.googleIncluded
+                ? googleLoginIncluded(refreshed)
+                : refreshed;
+          }
+        }
+        created.push({
+          profileId: targetId,
+          name,
+          port,
+          launched,
+          ...(loginNotice ? { loginNotice } : {})
+        });
+      } catch (error) {
+        await this.dispatch({ action: "profile.delete", selector: targetId, confirmed: true }).catch(() => undefined);
+        throw error;
+      }
+    }
+
+    return {
+      sourceProfileId: source.id,
+      created,
+      state: await this.getAppState()
+    };
+  }
+
+  private async recordAccountSync(record: AccountSyncRecord): Promise<void> {
+    const registry = await this.loadRegistry();
+    const records = { ...(registry.accountSyncRecords || {}) };
+    records[accountSyncRecordKey(record.sourceProfileId, record.targetProfileId)] = record;
+    registry.accountSyncRecords = records;
+    await this.saveRegistry(registry);
   }
 
   private async probeGatewayStatus(): Promise<{

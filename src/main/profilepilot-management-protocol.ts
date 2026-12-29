@@ -11,6 +11,7 @@ import { profileAdvancedCommandTimeoutMs, type ProfileAdvancedManagementCommand 
 import type { BrowserExtensionManagementCommand } from "./browser-extensions-management";
 import type { ProfilePilotSettingsCommand } from "./settings-management";
 import type { MobileManagementCommand } from "./mobile/management";
+import type { CdpCookieParam, LoginStateOriginEntry } from "./account-sync";
 
 export const PROFILEPILOT_MANAGEMENT_PROTOCOL_VERSION = 1;
 export const PROFILEPILOT_MANAGEMENT_MAX_MESSAGE_BYTES = 1024 * 1024;
@@ -46,6 +47,7 @@ export function profilePilotManagementCommandTimeoutMs(
     command?.action === "profile.clone" ||
     command?.action === "profile.import" ||
     command?.action === "profile.sync" ||
+    command?.action === "profile.state.stage" ||
     command?.action === "browser.extension.migrate"
   ) {
     return Math.max(defaultTimeoutMs, 180_000);
@@ -185,6 +187,13 @@ export type ProfilePilotManagementCommand = ProfilePilotTaskCommand | PhoneManag
       includeGoogleLogin?: boolean;
       launchTarget?: boolean;
       dryRun?: boolean;
+    }
+  | {
+      action: "profile.state.stage";
+      selector: string;
+      cookies: CdpCookieParam[];
+      origins?: LoginStateOriginEntry[];
+      replace?: boolean;
     };
 
 export interface ProfilePilotManagementRequest {
